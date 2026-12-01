@@ -15,6 +15,98 @@ use crate::step::FinishPhase;
 use crate::{Codec, DrainCodec, DrainProgress, Error, ErrorKind, Progress, TransferCounts};
 
 // ----
+// How the conversion works
+// ----
+//
+// Terms
+//
+// - Inner codec: the `encoding_rs` decoder or encoder.
+// - Input atomic unit: the smallest input that the inner codec
+//   converts. For the encoder, it is one UTF-8 character. A decoder
+//   takes any bytes.
+// - Output atomic unit: the bytes that the inner codec writes as a
+//   whole, for example one character, a numeric character reference,
+//   or an escape sequence.
+// - Held bytes (`in_held`): an incomplete input atomic unit at the end
+//   of an input. Only the encoder holds bytes. A decoder keeps a split
+//   byte sequence inside the `encoding_rs` decoder.
+// - Staged bytes (`out_staged`): output that the inner codec wrote, but
+//   that did not fit into the output of the caller.
+//
+// Why the adapter needs held and staged bytes
+//
+// To fulfill the `Codec` contract, the adapter must accept the input
+// and the output split at any byte. The inner codec cannot accept
+// every split:
+//
+// - The encoder reads `&str`. An input can end inside a UTF-8
+//   character. The adapter holds these bytes until the next input
+//   completes the character.
+// - The inner codec writes only whole output atomic units. If the next
+//   output atomic unit does not fit, the inner codec stops, even if
+//   some bytes of output are free. With a small output, it makes no
+//   progress. The adapter then converts into the staging buffer, and
+//   copies from there.
+//
+// Data flow
+//
+//   input --+-- completes the held unit --> inner codec --> staging --> output
+//           |
+//           +-- the rest ------------------> inner codec -------------> output
+//           |                                     |
+//           |                                     +-- overflow --> staging
+//           |
+//           +-- incomplete unit at the end --> held
+//
+// One call
+//
+// `process` and `finish` call `Adapter::convert`. It has four steps.
+// Each step can end the call.
+//
+// 1. Write the staged bytes. If they do not all fit, report
+//    `OutputFilled` with nothing consumed.
+// 2. If bytes are held, take bytes from the input to complete the
+//    input atomic unit. Convert the unit into the staging buffer, then
+//    write the staged bytes. If the input ends before the unit is
+//    complete, the held bytes take all of the input.
+// 3. Convert the rest of the input into the output. If the next output
+//    atomic unit does not fit into the rest of the output, convert into
+//    the staging buffer, and write what fits.
+// 4. Hold an incomplete character at the end of the input. Other bytes
+//    that are not valid UTF-8 give an error.
+//
+// The held input atomic unit always goes into the staging buffer,
+// never into the output. Step 1 empties the staging buffer, and the
+// output for one input atomic unit always fits into it. Thus between
+// calls, the held bytes are never a complete input atomic unit.
+//
+// The end of the stream
+//
+// `finish` uses the same steps, with empty input and `last` set. A held
+// input atomic unit cannot complete any more: it is an error. Step 3
+// calls the inner codec with `last`. The inner codec then writes the
+// output that it still keeps, such as U+FFFD for a truncated byte
+// sequence, or the ISO-2022-JP escape sequence back to ASCII. After
+// that, the adapter does not call the inner codec again. Later
+// `finish` calls only write the staged bytes.
+//
+// Example
+//
+// The Shift_JIS encoder. "日" is E6 97 A5 in UTF-8, and 93 FA in
+// Shift_JIS. "a" is 61, "b" is 62.
+//
+//   Call  Input     Output size  Written  Result               Held  Staged
+//   1     61 E6     2            61       InputConsumed { 1 }  E6    -
+//   2     97 A5 62  1            93       OutputFilled { 2 }   -     FA
+//   3     62        2            FA 62    InputConsumed { 2 }  -     -
+//
+// Call 1 converts "a" and holds the first byte of "日". Call 2
+// completes "日" with two bytes, and converts it into the staging
+// buffer. One byte fits into the output. The output is full, so "b" is
+// not consumed. Call 3 gets "b" again. It first writes the staged FA,
+// then converts "b".
+
+// ----
 // Error modes and subcodes
 // ----
 
