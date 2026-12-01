@@ -286,6 +286,37 @@ trait Inner {
     fn start_call(&mut self) {}
 }
 
+/// Call the inner codec once, with the staging buffer as the output.
+/// `staged` must be empty.
+///
+/// The counts of the result are relative to `src`, and `written` counts
+/// the staged bytes. The result is one of:
+///
+/// - a contract violation, if the inner codec claims more bytes than
+///   `src` or the staging buffer has. Then `staged` stays empty;
+/// - `InputEmpty`, if the inner codec read all of `src`;
+/// - a contract violation, if the inner codec reported `InputEmpty`
+///   but did not read all of `src`;
+/// - `NextDoesNotFit` or `Failed`, as the inner codec reported.
+fn step_into_staged<C: Inner>(
+    inner: &mut C,
+    src: &C::Input,
+    last: bool,
+    staged: &mut Staged,
+) -> InnerStep {
+    let step = inner.step(src, &mut staged.buf, last);
+    let TransferCounts { consumed, written } = step.counts;
+    if consumed > src.len() || written > STAGING_LEN {
+        return InnerStep::contract_violation(Error::SUBCODE_BYTE_COUNT_CLAIM, 0, 0);
+    }
+    staged.pos = 0;
+    staged.len = written;
+    match step.stop {
+        InnerStop::InputEmpty => check_map_input_empty(consumed, src.len(), written),
+        InnerStop::NextDoesNotFit | InnerStop::Failed { .. } => step,
+    }
+}
+
 /// Convert `input` into `output`, and the output that does not fit
 /// into `staged`. `staged` must be empty.
 ///
@@ -340,15 +371,13 @@ fn inner_step<C: Inner>(
     let Some(rest) = input.tail(consumed) else {
         return InnerStep::contract_violation(SUBCODE_NOT_CHAR_BOUNDARY, consumed, written);
     };
-    let refill = inner.step(rest, &mut staged.buf, last);
-    if refill.counts.consumed > input_len - consumed || refill.counts.written > STAGING_LEN {
-        return InnerStep::contract_violation(Error::SUBCODE_BYTE_COUNT_CLAIM, consumed, written);
-    }
-    staged.pos = 0;
-    staged.len = refill.counts.written;
+    let refill = step_into_staged(inner, rest, last, staged);
+    // The counts of `refill` are relative to `rest`. Its `written`
+    // counts staged bytes, not bytes in `output`. Thus only `consumed`
+    // adds up.
     let consumed = consumed + refill.counts.consumed;
     match refill.stop {
-        InnerStop::InputEmpty => check_map_input_empty(consumed, input_len, written),
+        InnerStop::InputEmpty => InnerStep::new(InnerStop::InputEmpty, consumed, written),
         InnerStop::Failed { .. } => InnerStep::new(refill.stop, consumed, written),
         InnerStop::NextDoesNotFit => {
             // A unit that did not fit into the rest of `output` must
@@ -574,28 +603,20 @@ impl<C: Inner> Adapter<C> {
         // The step is never the last one: the rest of the input follows.
         let (unit, _) = C::split(self.in_held.bytes());
         let unit_len = unit.len();
-        let step = self.inner.step(unit, &mut self.out_staged.buf, false);
-        let TransferCounts { consumed, written } = step.counts;
-        if consumed > unit_len || written > STAGING_LEN {
-            return Err(error(
-                ErrorKind::ContractViolation,
-                Error::SUBCODE_BYTE_COUNT_CLAIM,
-                0,
-                0,
-            ));
-        }
-        self.out_staged.pos = 0;
-        self.out_staged.len = written;
-        let whole = consumed == unit_len;
+        let step = step_into_staged(&mut self.inner, unit, false, &mut self.out_staged);
+        let whole = step.counts.consumed == unit_len;
         if whole {
             self.in_held.len = 0;
         }
-        let violation = |codec_subcode| error(ErrorKind::ContractViolation, codec_subcode, 0, 0);
         match step.stop {
-            InnerStop::InputEmpty if whole => Ok(Some(taken)),
-            InnerStop::InputEmpty => Err(violation(SUBCODE_INPUT_LEFT)),
+            InnerStop::InputEmpty => Ok(Some(taken)),
             // One unit fits into the empty staging buffer.
-            InnerStop::NextDoesNotFit => Err(violation(SUBCODE_NO_PROGRESS)),
+            InnerStop::NextDoesNotFit => Err(error(
+                ErrorKind::ContractViolation,
+                SUBCODE_NO_PROGRESS,
+                0,
+                0,
+            )),
             InnerStop::Failed {
                 kind,
                 codec_subcode,
