@@ -494,10 +494,10 @@ impl<C: Inner> Adapter<C> {
                 return Ok(Progress::InputConsumed { written });
             };
             taken = t;
-            written += self.out_staged.drain(&mut output[written..]);
-            if !self.out_staged.is_empty() {
+            let Some(drained) = self.out_staged.drain_all(&mut output[written..]) else {
                 return Ok(Progress::OutputFilled { consumed: taken });
-            }
+            };
+            written += drained;
         }
 
         //
@@ -529,10 +529,10 @@ impl<C: Inner> Adapter<C> {
                     if last {
                         self.inner_finished = true;
                     }
-                    written += self.out_staged.drain(&mut output[written..]);
-                    if !self.out_staged.is_empty() {
+                    let Some(drained) = self.out_staged.drain_all(&mut output[written..]) else {
                         return Ok(Progress::OutputFilled { consumed });
-                    }
+                    };
+                    written += drained;
                 }
             }
         }
