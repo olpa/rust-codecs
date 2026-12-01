@@ -405,12 +405,29 @@ fn check_map_input_empty(consumed: usize, input_len: usize, written: usize) -> I
 // ----
 
 /// The shared part of [`ToUtf8AsCodec`] and [`FromUtf8AsCodec`].
+///
+/// # Invariants
+///
+/// - After a call that did not fail, `in_held` is empty or holds an
+///   incomplete unit. It never holds a complete unit.
+/// - Only the encoder holds bytes. For the decoder, `in_held` is always
+///   empty.
+/// - After a call that reported `InputConsumed` or `Done`, the staging
+///   buffer is empty.
+/// - `convert` writes into the staging buffer only when it is empty.
+///   Step 1 of `convert` empties it, or the call ends.
+/// - After `inner_finished` is set, the adapter does not call the inner
+///   codec again.
 #[derive(Debug)]
 struct Adapter<C> {
     inner: C,
     out_staged: Staged,
-    /// Always empty or an incomplete unit: a complete unit goes to the
-    /// staging buffer at once.
+    /// An incomplete unit at the end of the last input.
+    ///
+    /// A completed unit goes into the empty staging buffer, not into
+    /// `output`. If it went into `output`, a full output could leave a
+    /// complete unit here. Then `process` and `finish` would need extra
+    /// cases for it.
     in_held: Held,
     phase: FinishPhase,
     /// The inner codec reported the end of the stream. Do not call it
@@ -474,28 +491,47 @@ impl<C: Inner> Adapter<C> {
     /// When `output` becomes full, the staged bytes stay for the next
     /// call, and the call ends. After an error, the staged bytes also
     /// stay.
+    ///
+    /// Each `OutputFilled` result comes with a full `output`. Each
+    /// `InputConsumed` result comes with all of `input` converted or
+    /// held.
+    ///
+    /// The counts in the result are relative to `input` and `output`.
+    /// `held_taken` counts the bytes of `input` that complete the held
+    /// unit.
+    ///
+    /// `finish` calls `convert` with empty `input` and `last` set. Then
+    /// step 2 only fails on an incomplete held unit, and step 4 does
+    /// nothing. Step 3 ends the stream of the inner codec and sets
+    /// `inner_finished`. If the staged bytes do not fit, later `finish`
+    /// calls only write them: step 3 does not call the inner codec again.
     fn convert(&mut self, input: &[u8], output: &mut [u8], last: bool) -> Result<Progress, Error> {
         //
         // Write the staged bytes
         //
         let Some(mut written) = self.out_staged.drain_all(output) else {
+            // `output` is full, and staged bytes are left.
             return Ok(Progress::OutputFilled { consumed: 0 });
         };
 
         //
         // Convert the held unit
         //
-        let mut taken = 0;
+        let mut held_taken = 0;
         if self.in_held.len > 0 {
             let Some(t) = self
                 .convert_held(input, last)
                 .map_err(|e| shift_error(e, 0, written))?
             else {
+                // The held unit took all of `input`.
                 return Ok(Progress::InputConsumed { written });
             };
-            taken = t;
+            held_taken = t;
             let Some(drained) = self.out_staged.drain_all(&mut output[written..]) else {
-                return Ok(Progress::OutputFilled { consumed: taken });
+                // `output` is full, and staged bytes are left.
+                return Ok(Progress::OutputFilled {
+                    consumed: held_taken,
+                });
             };
             written += drained;
         }
@@ -503,8 +539,11 @@ impl<C: Inner> Adapter<C> {
         //
         // Convert the rest of the input
         //
-        let (rest, tail) = C::split(&input[taken..]);
+        let (rest, tail) = C::split(&input[held_taken..]);
         let rest_len = rest.len();
+        // Without `last`, empty input has nothing to convert. With
+        // `last`, call the inner codec once to end its stream, and
+        // never again.
         if (rest_len > 0 || last) && !self.inner_finished {
             let step = inner_step(
                 &mut self.inner,
@@ -513,7 +552,7 @@ impl<C: Inner> Adapter<C> {
                 last,
                 &mut self.out_staged,
             );
-            let consumed = taken + step.counts.consumed;
+            let consumed = held_taken + step.counts.consumed;
             written += step.counts.written;
             match step.stop {
                 InnerStop::Failed {
@@ -530,6 +569,7 @@ impl<C: Inner> Adapter<C> {
                         self.inner_finished = true;
                     }
                     let Some(drained) = self.out_staged.drain_all(&mut output[written..]) else {
+                        // `output` is full, and staged bytes are left.
                         return Ok(Progress::OutputFilled { consumed });
                     };
                     written += drained;
@@ -541,7 +581,9 @@ impl<C: Inner> Adapter<C> {
         // Hold an incomplete unit, or fail
         //
         match tail {
+            // All of `input` is converted.
             Tail::Empty => Ok(Progress::InputConsumed { written }),
+            // All of `input` is converted or held.
             Tail::Incomplete(bytes) => {
                 self.in_held.set(bytes);
                 Ok(Progress::InputConsumed { written })
@@ -549,7 +591,7 @@ impl<C: Inner> Adapter<C> {
             Tail::Invalid => Err(error(
                 ErrorKind::CorruptStream,
                 C::SUBCODE_INVALID,
-                taken + rest_len,
+                held_taken + rest_len,
                 written,
             )),
         }
@@ -557,6 +599,9 @@ impl<C: Inner> Adapter<C> {
 
     /// Complete the held unit with bytes from `input`, and convert it
     /// into the staging buffer. The staging buffer must be empty.
+    ///
+    /// The unit goes into the staging buffer, not into `output`: see
+    /// `in_held`.
     ///
     /// Return the number of bytes taken from `input`. Return `None` if
     /// `input` ends before the unit is complete. Then the unit holds all
