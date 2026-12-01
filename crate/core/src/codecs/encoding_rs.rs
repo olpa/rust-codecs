@@ -430,7 +430,7 @@ impl<C: Inner> Adapter<C> {
     }
 
     /// Convert `input` into `output`. `last` marks the end of the
-    /// stream.
+    /// stream. With `last`, `input` must be empty.
     ///
     /// The steps:
     ///
@@ -497,7 +497,9 @@ impl<C: Inner> Adapter<C> {
                     return Ok(Progress::OutputFilled { consumed });
                 }
                 InnerStop::InputEmpty => {
-                    self.inner_finished = last;
+                    if last {
+                        self.inner_finished = true;
+                    }
                     written += self.out_staged.drain(&mut output[written..]);
                     if !self.out_staged.is_empty() {
                         return Ok(Progress::OutputFilled { consumed });
@@ -1243,6 +1245,41 @@ mod tests {
                 0
             ))
         );
+    }
+
+    #[test]
+    fn encoder_rejects_an_incomplete_character_at_each_finish() {
+        let mut enc = FromUtf8AsCodec::new(SHIFT_JIS.new_encoder(), ErrorMode::Replace);
+        let mut out = [0u8; 64];
+        assert_eq!(
+            enc.process(b"\xE6", &mut out),
+            Ok(Progress::InputConsumed { written: 0 })
+        );
+        let incomplete = Err(error(
+            ErrorKind::CorruptStream,
+            SUBCODE_INCOMPLETE_UTF8,
+            0,
+            0,
+        ));
+        assert_eq!(enc.finish(&mut out), incomplete);
+        assert_eq!(enc.finish(&mut out), incomplete);
+    }
+
+    #[test]
+    fn encoder_holds_an_incomplete_character_when_the_output_is_exactly_full() {
+        let mut enc = FromUtf8AsCodec::new(WINDOWS_1252.new_encoder(), ErrorMode::Fatal);
+        let mut out = [0u8; 64];
+        // "é" is 0xC3 0xA9 in UTF-8, and 0xE9 in windows-1252.
+        assert_eq!(
+            enc.process(b"ab\xC3", &mut out[..2]),
+            Ok(Progress::InputConsumed { written: 2 })
+        );
+        assert_eq!(&out[..2], b"ab");
+        assert_eq!(
+            enc.process(b"\xA9", &mut out),
+            Ok(Progress::InputConsumed { written: 1 })
+        );
+        assert_eq!(out[0], 0xE9);
     }
 
     #[test]
