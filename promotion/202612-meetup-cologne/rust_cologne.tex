@@ -1,0 +1,624 @@
+\documentclass[aspectratio=169,11pt]{beamer}
+\usetheme{default}
+\usecolortheme{seahorse}
+\setbeamertemplate{navigation symbols}{}
+\setbeamertemplate{footline}[frame number]
+\setbeamertemplate{itemize items}[circle]
+\usepackage{fontspec}
+\usepackage{tikz}
+\usepackage{fancyvrb}
+\usepackage{qrcode}
+\setmonofont{DejaVu Sans Mono}[Scale=0.85]
+\newcommand{\hl}[1]{\colorbox{yellow}{#1}}
+\newcommand{\surprise}[1]{\colorbox{orange!25}{#1}}
+\newcommand{\notetag}[1]{~\colorbox{orange!25}{\small\textit{#1}}}
+\newcommand{\todo}[1]{{\color{red}\emph{#1}}}
+\newcommand{\vhi}[1]{\mbox{\colorbox{yellow}{#1}}}
+% QR code as a clickable link. xdvipdfmx drops \href links over rules-only
+% content (the QR code), so place the link annotation explicitly.
+\newsavebox{\qrbox}
+\newcommand{\qrlink}[2][3.5cm]{\sbox{\qrbox}{\qrcode[nolink,height=#1]{#2}}%
+  \leavevmode\special{pdf:ann width \the\wd\qrbox\space height \the\ht\qrbox\space depth \the\dp\qrbox\space
+  <</Type/Annot/Subtype/Link/Border[0 0 0]/A<</S/URI/URI(#2)>>>>}\usebox{\qrbox}}
+
+\title{Rust codecs: streaming byte transformations}
+\author{Oleg Parashchenko}
+\date{Rust Cologne meetup\\2 December 2026}
+
+\begin{document}
+\begin{frame}\titlepage\end{frame}
+\begin{frame}{Contents}\tableofcontents\end{frame}
+
+\section{Introduction}
+\frame{\sectionpage}
+\begin{frame}[fragile]{What's going on? Bytes in, transform, bytes out}
+\newlength{\vw}\setlength{\vw}{0.52\textwidth}
+\begin{minipage}[c]{\vw}
+\mbox{\special{pdf:ann width \the\vw\space height \the\dimexpr0.4874\vw\relax\space << /Type /Annot /Subtype /Movie /Border [0 0 0] /T (rot13) /Movie << /F (rot13.mp4) /Aspect [597 291] /Poster true >> /A << /Start 0 /Mode /Repeat >> >>}%
+  \includegraphics[width=\vw]{rot13_poster.png}%
+  \sbox0{\fcolorbox{white}{black!70}{\color{white}\small\,{\fontspec{DejaVu Sans}\char"25B6}\ click to play\,}}%
+  \hspace{-\vw}\makebox[\vw][c]{\raisebox{\dimexpr0.2437\vw-0.5\ht0-0.5\dp0\relax}{\usebox0}}}
+\end{minipage}\hfill
+\begin{minipage}[c]{0.44\textwidth}
+\begin{Verbatim}[fontsize=\scriptsize,commandchars=\\\{\}]
+let mut source = BufReadSource::new(
+    io::stdin().lock(),
+);
+let mut sink = StdSink::new(
+    io::stdout(), vec![0u8; 4096],
+)?;
+\hl{stream_to_stream}(
+    &mut source, // Any Source
+    \hl{rot13()},
+    &mut sink, // Any Sink
+)?;
+\end{Verbatim}
+\end{minipage}
+\end{frame}
+
+\begin{frame}[fragile]{Why codecs? My use case}
+Streaming JSON (crate \texttt{scan\_json}): process through a sliding window.
+
+\medskip
+\begin{Verbatim}[fontsize=\scriptsize]
+{
+  "image": "iVBORw0KGgoAAAANS...",
+  "url":   "https%3A%2F%2Fexample.com%2Fpath",
+  "text":  "Line 1\nLine 2\t\"quoted\""
+}
+\end{Verbatim}
+
+\medskip
+Streaming transformations are needed. A standard interface?
+\end{frame}
+
+\begin{frame}{Prior art}
+ChatGPT research mode:
+\begin{quote}\small
+Rust has had many serious pieces of groundwork, but almost all of them
+optimized either framing, compression, or format-specific ergonomics.
+
+\medskip
+A \hl{general} standard for stateful, composable, allocation-light streaming
+byte rewriters \hl{remains a visible gap}.
+\end{quote}
+\medskip
+Full report: \small\url{https://github.com/olpa/rust-codecs/blob/master/deep-research-report.md}
+\end{frame}
+
+\begin{frame}{About the author}
+\textbf{Oleg Parashchenko}
+
+\smallskip
+\url{https://uucode.com/}\\
+\url{https://github.com/olpa/}\\
+\url{https://www.linkedin.com/in/olepar/}
+
+\medskip
+Background: Linux, system programming, math
+
+\medskip
+Quietly useful:
+\begin{itemize}
+\item bbAntiSpam
+\item CALS tables for \LaTeX
+\end{itemize}
+
+\medskip
+And now working on: Streaming JSON, codecs
+\end{frame}
+
+\begin{frame}{About the talk}
+\begin{itemize}
+\item A design story, not an API reference
+\item Four insights you (and prior art) wouldn't predict:
+  \begin{itemize}
+  \item early end
+  \item full consume
+  \item \texttt{Source} and \texttt{Sink}
+  \item \texttt{base64} is adversarial
+  \end{itemize}
+\item A glimpse at what else becomes possible
+\end{itemize}
+\end{frame}
+
+\section{Derivation}
+\frame{\sectionpage}
+\begin{frame}{Requirements}
+\textbf{Streaming:} bytes in, bytes out
+
+\medskip
+\textbf{In-memory:} slice in, slice out, no extra copies
+\end{frame}
+
+\begin{frame}[fragile]{First idea: two iterators}
+\textbf{Inner iterator:} move bytes in memory, cheaply
+
+\medskip
+\begin{Verbatim}[frame=single,fontsize=\small]
+/* Inspired by plain C */
+while(*tgt++=*src++);
+\end{Verbatim}
+
+\medskip
+\textbf{Outer iterator:} load and save blocks from external storage, costly
+\end{frame}
+
+\begin{frame}{Prior art: shortlist}
+\begin{itemize}
+\item Module \texttt{tokio\_util::codec}: \url{https://docs.rs/tokio-util/latest/tokio_util/codec/}
+\item Crate \texttt{compcol}: compression algorithms\\
+  \url{https://docs.rs/compcol/latest/compcol/}
+\item Honorary mention: \texttt{base64} algorithm is adversarial\\
+  Crate \texttt{base64}: \url{https://docs.rs/base64/latest/base64/}
+\end{itemize}
+
+\bigskip
+Full report: \small\url{https://github.com/olpa/rust-codecs/blob/master/deep-research-report.md}
+\end{frame}
+
+\begin{frame}[fragile]{Compcol interface}
+\begin{Verbatim}[fontsize=\Large,frame=single]
+fn encode(&mut self, input: &[u8], output: &mut [u8])
+    -> Result<(Progress, Status), Error>;
+\end{Verbatim}
+
+\medskip
+\begin{columns}[t]
+\begin{column}{0.45\textwidth}
+\begin{Verbatim}[fontsize=\Large,frame=single]
+struct Progress {
+    consumed: usize,
+    written:  usize,
+}
+\end{Verbatim}
+\end{column}
+\begin{column}{0.45\textwidth}
+\begin{Verbatim}[fontsize=\Large,frame=single]
+enum Status {
+    InputEmpty,
+    OutputFull,
+    StreamEnd,
+}
+\end{Verbatim}
+\end{column}
+\end{columns}
+\end{frame}
+
+\begin{frame}{Idea refinement}
+\begin{itemize}
+\item Inner layer: slice to slice
+\item \texttt{Result} with \texttt{Progress}
+\item In-band end\notetag{not predicted}
+\item Outer layer: next slide
+\end{itemize}
+\end{frame}
+
+\begin{frame}[fragile]{Outer layer: \texttt{Source} and \texttt{Sink}}
+Sliding window: use, advance, use, advance, use, advance, \dots
+
+\smallskip
+\begin{Verbatim}[fontsize=\small,frame=single]
+trait Source {
+    fn chunk(&mut self) -> Result<Option<&[u8]>, Self::Error>;
+    fn consume(&mut self, amount: usize);
+}
+\end{Verbatim}
+
+\smallskip
+\begin{Verbatim}[fontsize=\small,frame=single]
+trait Sink {
+    fn spare(&mut self) -> Result<Option<&mut [u8]>, Self::Error>;
+    fn commit(&mut self, amount: usize) -> Result<(), Self::Error>;
+}
+\end{Verbatim}
+
+\smallskip
+The new Input/Output trait proposal.\notetag{not predicted}
+
+\smallskip
+Coincidence: \texttt{std::io::BufRead::\{fill\_buf, consume\}}.
+\end{frame}
+
+\begin{frame}{Towards the drivers}
+Interfaces are defined, now the drivers:
+\begin{itemize}
+\item stream to stream
+\item codec chaining
+\end{itemize}
+
+\medskip
+Implementing:
+\begin{itemize}
+\item AI: pure slop
+\item manually: still confusing
+\end{itemize}
+
+\medskip
+It's corner cases all the way down.
+\end{frame}
+
+\begin{frame}{Base64}
+\begin{itemize}
+\item Atomic unit\notetag{not predicted}: 3 bytes in, 4 bytes out
+\item Last unit may be incomplete, padding required
+\end{itemize}
+
+\medskip
+\centering
+\begin{tikzpicture}[scale=0.75]
+  % Group 1: Hel -> SGVs (starts at x=0)
+  \foreach [count=\i from 0] \c in {H,e,l} {
+    \draw[fill=blue!30] (\i,1) rectangle (\i+0.9,1.9);
+    \node[font=\ttfamily\small] at (\i+0.45,1.45) {\c};
+  }
+  \foreach [count=\i from 0] \c in {S,G,V,s} {
+    \draw[fill=green!30] (\i*1.1,0) rectangle (\i*1.1+0.9,0.9);
+    \node[font=\ttfamily\small] at (\i*1.1+0.45,0.45) {\c};
+  }
+  \draw[->,thick] (1.45,1) -- (1.65,0.9);
+
+  % Group 2: lo! -> bG8h (starts at x=5.0)
+  \foreach [count=\i from 0] \c in {l,o,{!}} {
+    \draw[fill=blue!30] (5.0+\i,1) rectangle (5.0+\i+0.9,1.9);
+    \node[font=\ttfamily\small] at (5.0+\i+0.45,1.45) {\c};
+  }
+  \foreach [count=\i from 0] \c in {b,G,8,h} {
+    \draw[fill=green!30] (5.0+\i*1.1,0) rectangle (5.0+\i*1.1+0.9,0.9);
+    \node[font=\ttfamily\small] at (5.0+\i*1.1+0.45,0.45) {\c};
+  }
+  \draw[->,thick] (6.45,1) -- (6.65,0.9);
+
+  % Group 3: ! + padding -> IQ== (starts at x=10.4)
+  \draw[fill=blue!30] (10.4,1) rectangle (11.3,1.9);
+  \node[font=\ttfamily\small] at (10.85,1.45) {!};
+  \draw[fill=gray!15] (11.3,1) rectangle (12.2,1.9);
+  \draw[fill=gray!15] (12.2,1) rectangle (13.1,1.9);
+
+  \foreach [count=\i from 0] \c in {I,Q} {
+    \draw[fill=green!30] (10.4+\i*1.1,0) rectangle (10.4+\i*1.1+0.9,0.9);
+    \node[font=\ttfamily\small] at (10.4+\i*1.1+0.45,0.45) {\c};
+  }
+  \foreach [count=\i from 2] \c in {=,=} {
+    \draw[fill=yellow!40] (10.4+\i*1.1,0) rectangle (10.4+\i*1.1+0.9,0.9);
+    \node[font=\ttfamily\small] at (10.4+\i*1.1+0.45,0.45) {\c};
+  }
+  \draw[->,thick] (10.85,1) -- (10.85,0.9);
+
+  % labels
+  \node[left,font=\small] at (0,1.45) {in:};
+  \node[left,font=\small] at (0,0.45) {out:};
+\end{tikzpicture}
+\end{frame}
+
+\begin{frame}{How atomic units are adversarial}
+\centering
+\begin{tikzpicture}[scale=0.75]
+  % in band
+  \node[left,font=\small] at (0,2.9) {in:};
+  \foreach [count=\i from 0] \c in {H,e,l} {
+    \draw[fill=blue!30] (\i,2.3) rectangle (\i+0.9,3.1);
+    \node[font=\ttfamily\small] at (\i+0.45,2.7) {\c};
+  }
+
+  % atomic unit band
+  \node[left,font=\small] at (0,1.5) {unit:};
+  \foreach [count=\i from 0] \c in {S,G,V,s} {
+    \draw[fill=orange!30] (\i*1.1,0.9) rectangle (\i*1.1+0.9,1.7);
+    \node[font=\ttfamily\small] at (\i*1.1+0.45,1.3) {\c};
+  }
+
+  % arrow in -> unit
+  \draw[->,thick] (1.45,2.3) -- (1.65,1.7);
+
+  % out band
+  \node[left,font=\small] at (0,0.1) {out:};
+  \foreach \i in {0,1,2} {
+    \draw[fill=gray!15] (\i*1.1,-0.5) rectangle (\i*1.1+0.9,0.3);
+  }
+  % blocked arrow unit -> out
+  \draw[->,thick,red] (1.65,0.9) -- (1.65,0.3);
+  \node[font=\small,red] at (3.5,0.6) {only 3 slots!};
+\end{tikzpicture}
+
+\medskip
+\raggedright
+A codec step returns \texttt{\{consumed: 0, written: 0\}}.
+
+Is the codec stalled?
+\end{frame}
+
+\begin{frame}[fragile]{The solution insight: consume full or fill full}
+\begin{Verbatim}[fontsize=\Large,frame=single]
+enum Progress {
+    InputConsumed { written: usize },
+    OutputFilled  { consumed: usize },
+}
+\end{Verbatim}
+
+\notetag{not predicted}
+
+\medskip
+The example continues:
+\begin{itemize}
+\item put \texttt{Hel} into an internal buffer
+\item return \texttt{InputConsumed\{ written: 0 \}}
+\end{itemize}
+\end{frame}
+
+\section{API speedrun}
+\frame{\sectionpage}
+\begin{frame}[fragile]{Stream wrappers}
+\begin{Verbatim}[fontsize=\small]
+std_io::CodecReader<READER, CODEC, BUFFER>
+std_io::BufReadCodecReader<READER, CODEC>
+std_io::CodecWriter<WRITER, CODEC, BUFFER>
+
+embedded_io::CodecReader<READER, CODEC, BUFFER>
+embedded_io::BufReadCodecReader<READER, CODEC>
+embedded_io::CodecWriter<WRITER, CODEC, BUFFER>
+\end{Verbatim}
+
+\medskip
+\begin{Verbatim}[fontsize=\small,frame=single,commandchars=\\\{\}]
+let mut buffer = [0u8; 4096];
+let mut wrapped_stdout = \vhi{CodecWriter}::new(
+    io::\vhi{stdout}(), \vhi{rot13}(), &mut buffer,
+)?;
+io::copy(&mut io::stdin(), &mut wrapped_stdout)?;
+wrapped_stdout.finish()?;
+\end{Verbatim}
+\end{frame}
+
+\begin{frame}[fragile]{Chain}
+\begin{Verbatim}[fontsize=\small,frame=single]
+let codec1 = gzip();
+let codec2 = base64_enc();
+let codec_composed = Chain::new(
+    codec1, codec2, [0u8; 4096],
+)?;
+\end{Verbatim}
+\end{frame}
+
+\begin{frame}[fragile]{Stream to stream}
+\begin{Verbatim}[fontsize=\small,frame=single]
+fn stream_to_stream<INPUT, OUTPUT, CODEC>(
+    input:  &mut INPUT,
+    codec:  CODEC,
+    output: &mut OUTPUT,
+) -> Result<...>
+where INPUT: Source, OUTPUT: Sink, CODEC: BoundaryAwareCodec
+\end{Verbatim}
+
+\medskip
+\begin{columns}
+\column{0.5\textwidth}
+\textbf{Sources over}
+\begin{itemize}
+  \item \texttt{\&[u8]}
+  \item \texttt{Vec<u8>}
+  \item \texttt{std::io::\{Read, BufRead\}}
+  \item \texttt{embedded\_io::\{Read, BufRead\}}
+\end{itemize}
+\column{0.5\textwidth}
+\textbf{Sinks over}
+\begin{itemize}
+  \item \texttt{[u8]}
+  \item \texttt{Vec<u8>}
+  \item \texttt{std::io::Write}
+  \item \texttt{embedded\_io::Write}
+\end{itemize}
+\end{columns}
+\end{frame}
+
+\begin{frame}[fragile]{String conversions}
+\begin{Verbatim}[fontsize=\small,frame=single]
+fn encode_str   (codec: impl Codec, input: impl AsRef<str>)
+    -> Result<Vec<u8>, EncodeError>
+fn encode_string(codec: impl Codec, input: impl AsRef<str>)
+    -> Result<String,  EncodeError>
+\end{Verbatim}
+
+\medskip
+\begin{Verbatim}[fontsize=\large,frame=single,commandchars=\\\{\}]
+let s = encode_string(
+    json_enc(),
+    r#"say \vhi{"}hi\vhi{"}"#,
+)?;
+/* s == r#"say \vhi{\textbackslash{}"}hi\vhi{\textbackslash{}"}"# */
+\end{Verbatim}
+\end{frame}
+
+\begin{frame}{Codecs}
+Provisional, for bootstrapping:
+\begin{itemize}
+\item \texttt{base64}
+\item \texttt{json} (WIP)
+\item \texttt{quoted-printable}, \texttt{urlencode} (TODO)
+\end{itemize}
+
+\medskip
+Bundled:
+\begin{itemize}
+\item \texttt{identity}
+\item \texttt{rot13}
+\item all from \texttt{compcol}: \texttt{gzip}, \texttt{brotli}, \texttt{zstd}, \dots
+\item \texttt{encoding-rs} (WIP)
+\end{itemize}
+\end{frame}
+
+\section{From codecs to parsing}
+\frame{\sectionpage}
+
+\begin{frame}[fragile]{Today's irritating way}
+\begin{Verbatim}[fontsize=\small,frame=single]
+{
+  "image": "iVBORw0KGgoAAAANS..."
+}
+\end{Verbatim}
+
+Using \texttt{RJiter}, a streaming JSON parser:
+\begin{Verbatim}[fontsize=\small,frame=single,commandchars=\\\{\}]
+let mut reader = ...; // impl embedded_io::Read
+let mut buffer = [0u8; 4096];
+let mut rjiter = RJiter::new(&mut reader, &mut buffer);
+
+// ...
+
+let mut base64dec = // impl embedded_io::Write
+    Base64DecoderWriter::new(File::create(file_name)?);
+rjiter.\vhi{write_long_bytes}(&mut \vhi{base64dec}).unwrap();
+\end{Verbatim}
+
+But \texttt{Base64DecoderWriter} and likes don't exist.
+\end{frame}
+
+\begin{frame}{The initial plan}
+\begin{itemize}
+\item What trait is \texttt{Base64DecoderWriter}?
+\item Is \texttt{embedded\_io::Write} the right trait?
+\item If not, what then?
+\end{itemize}
+\end{frame}
+
+\begin{frame}[fragile]{Idea for future: code}
+Replace \texttt{rjiter.write\_long\_bytes} with:\notetag{not predicted}
+\begin{Verbatim}[fontsize=\small,frame=single,commandchars=\\\{\}]
+let mut sink = StdSink::new(File::create(file_name)?, [0u8; 4096])?;
+\vhi{stream\_to\_stream}(
+    &mut source,
+    Chain::new(
+        \vhi{UnescapeString} \{ end\_char: '"' \},
+        Base64Dec::new(),
+        [0u8; 4096],
+    )?,
+    &mut sink,
+)?;
+json\_parser\_state\_machine.\vhi{advance\_past\_string}();
+\end{Verbatim}
+\end{frame}
+
+\begin{frame}{Idea for future: summary}
+Now:
+\begin{itemize}
+\item \texttt{parser.token(\dots)}
+\end{itemize}
+
+\medskip
+Future:
+\begin{itemize}
+\item \texttt{stream\_to\_stream} with a \texttt{BoundaryAwareCodec}, then
+\item state machine update
+\end{itemize}
+\end{frame}
+
+\section{Conclusion}
+\frame{\sectionpage}
+\begin{frame}[fragile]{Quick start: a rot13 filter}
+\begin{columns}[T]
+\column{0.49\textwidth}
+\begin{Verbatim}[fontsize=\scriptsize,frame=single,commandchars=\\\{\}]
+$ cargo new sample_rot13
+$ cd sample_rot13
+$ cargo add --git \textbackslash{}
+  \vhi{https://github.com/olpa/rust-codecs} \textbackslash{}
+  rust-codecs-core --features rot13
+
+$ cargo doc
+$ open target/doc/rust_codecs_core/index.html
+\end{Verbatim}
+\column{0.49\textwidth}
+\begin{Verbatim}[fontsize=\scriptsize,frame=single,commandchars=\\\{\}]
+$ cat > src/main.rs <<'EOF'
+use rust_codecs_core::\{
+    rot13::rot13,
+    sources_and_sinks::std_io::CodecWriter,
+\};
+use std::io;
+
+fn main()
+    -> Result<(), Box<dyn std::error::Error>> \{
+    let mut out = CodecWriter::new(
+        io::stdout(), rot13(), [0u8; 4096])?;
+    io::copy(&mut io::stdin(), &mut out)?;
+    out.finish()?;
+    Ok(())
+\}
+EOF
+
+$ echo 'Hello, Cologne!' | cargo run -q
+Uryyb, Pbybtar!
+\end{Verbatim}
+\end{columns}
+\end{frame}
+
+\begin{frame}{Roadmap}
+\begin{itemize}
+\item Fixes for known corner cases
+\item Provisional codecs: \texttt{json}, \texttt{quoted-printable}, \texttt{urlencode}
+\item Codecs in their own crate
+\item Cleanup and release version 1.0.0
+\item New JSON parser and transformer
+\end{itemize}
+
+\medskip
+Postponed: async
+
+\medskip
+Contributions are welcome:
+\begin{itemize}
+\item New and optimized codecs
+\item Async
+\item Spread the word
+\end{itemize}
+\end{frame}
+
+\begin{frame}{Takeaways}
+\textbf{Technical learnings}
+\begin{itemize}
+\item Codec step must consume all input or fill all output
+\item \texttt{Source} / \texttt{Sink}: alternative to \texttt{Read} / \texttt{Write}
+  \begin{itemize}
+  \item streaming, or sliding view over \texttt{\&[u8]}
+  \end{itemize}
+\end{itemize}
+
+\medskip
+\textbf{Ecosystem benefits}
+\begin{itemize}
+\item Codec authors: write the codec, get I/O for free\\
+  {\small (std, embedded-io, slices, \texttt{Vec}, chaining)}
+\item Parser authors: concentrate on state transitions (investigating)
+\end{itemize}
+
+\bigskip
+Overall: \textbf{a potentially foundational interface}
+\end{frame}
+
+\begin{frame}[fragile]{Thank you! Questions?}
+\begin{columns}[T]
+\column{0.62\textwidth}
+\textbf{Oleg Parashchenko}
+
+\smallskip
+\url{https://uucode.com/}\\
+\url{https://github.com/olpa/}\\
+\url{https://www.linkedin.com/in/olepar/}
+
+\bigskip
+\begin{Verbatim}[fontsize=\footnotesize,frame=single]
+$ cargo add --git \
+  https://github.com/olpa/rust-codecs \
+  rust-codecs-core --features \
+  rot13,base64,json,embedded-io,compcol
+\end{Verbatim}
+\column{0.34\textwidth}
+\centering
+\qrlink[4.7cm]{https://github.com/olpa/rust-codecs}
+
+\smallskip
+{\small\href{https://github.com/olpa/rust-codecs}{github.com/olpa/rust-codecs}}
+\end{columns}
+\end{frame}
+
+\end{document}
