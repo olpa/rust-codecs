@@ -402,6 +402,19 @@ fn step_into_staged<C: Inner>(
     }
 }
 
+/// How [`inner_step`] ended without an error.
+///
+/// Unlike [`InnerStop`], there is no "next output atomic unit does not
+/// fit" here. `inner_step` handles that case with the staging buffer.
+enum InnerStepEnd {
+    /// The inner codec read all of the input.
+    InputEmpty,
+    /// `output` is full, or the staged bytes are more than the rest of
+    /// `output`. After the caller writes the staged bytes, `output` is
+    /// full.
+    OutputFilled,
+}
+
 /// Convert `input` into `output`, and the output that does not fit
 /// into `staged`. `staged` must be empty.
 ///
@@ -410,15 +423,15 @@ fn step_into_staged<C: Inner>(
 /// with the staging buffer. It does not copy from the staging buffer
 /// into `output`: the caller does that.
 ///
-/// The stop of the result is `NextDoesNotFit` only if `output` is full
-/// or the staging buffer holds more bytes than the rest of `output`.
+/// The counts are relative to `input` and `output`. `written` does not
+/// count the staged bytes.
 fn inner_step<C: Inner>(
     inner: &mut C,
     input: &C::Input,
     output: &mut [u8],
     last: bool,
     staged: &mut Staged,
-) -> InnerStep {
+) -> Result<(InnerStepEnd, TransferCounts), Error> {
     let input_len = input.len();
     // No early exit for empty input. At the end of the stream, `finish`
     // calls the encoding_rs codec with empty input and its `last`
@@ -426,24 +439,45 @@ fn inner_step<C: Inner>(
     // still holds, such as U+FFFD for a truncated byte sequence, or the
     // ISO-2022-JP escape sequence back to ASCII.
     if output.is_empty() {
-        return InnerStep::new(InnerStop::NextDoesNotFit, 0, 0);
+        let counts = TransferCounts {
+            consumed: 0,
+            written: 0,
+        };
+        return Ok((InnerStepEnd::OutputFilled, counts));
     }
 
     //
     // Convert into the output
     //
     let direct = inner.step(input, output, last);
-    let consumed = direct.counts.consumed;
-    let written = direct.counts.written;
+    let TransferCounts { consumed, written } = direct.counts;
     if consumed > input_len || written > output.len() {
-        return InnerStep::contract_violation(Error::SUBCODE_BYTE_COUNT_CLAIM, 0, 0);
+        return Err(error(
+            ErrorKind::ContractViolation,
+            Error::SUBCODE_BYTE_COUNT_CLAIM,
+            0,
+            0,
+        ));
     }
     match direct.stop {
-        InnerStop::InputEmpty => return check_map_input_empty(consumed, input_len, written),
-        InnerStop::Failed { .. } => return direct,
+        InnerStop::InputEmpty => {
+            if consumed != input_len {
+                return Err(error(
+                    ErrorKind::ContractViolation,
+                    SUBCODE_INPUT_LEFT,
+                    consumed,
+                    written,
+                ));
+            }
+            return Ok((InnerStepEnd::InputEmpty, direct.counts));
+        }
+        InnerStop::Failed {
+            kind,
+            codec_subcode,
+        } => return Err(error(kind, codec_subcode, consumed, written)),
         InnerStop::NextDoesNotFit => {
             if written == output.len() {
-                return direct;
+                return Ok((InnerStepEnd::OutputFilled, direct.counts));
             }
         }
     }
@@ -454,23 +488,37 @@ fn inner_step<C: Inner>(
 
     // The next output unit does not fit into the rest of `output`.
     let Some(rest) = input.tail(consumed) else {
-        return InnerStep::contract_violation(SUBCODE_NOT_CHAR_BOUNDARY, consumed, written);
+        return Err(error(
+            ErrorKind::ContractViolation,
+            SUBCODE_NOT_CHAR_BOUNDARY,
+            consumed,
+            written,
+        ));
     };
     let refill = step_into_staged(inner, rest, last, staged);
     // The counts of `refill` are relative to `rest`. Its `written`
     // counts staged bytes, not bytes in `output`. Thus only `consumed`
     // adds up.
     let consumed = consumed + refill.counts.consumed;
+    let counts = TransferCounts { consumed, written };
     match refill.stop {
-        InnerStop::InputEmpty => InnerStep::new(InnerStop::InputEmpty, consumed, written),
-        InnerStop::Failed { .. } => InnerStep::new(refill.stop, consumed, written),
+        InnerStop::InputEmpty => Ok((InnerStepEnd::InputEmpty, counts)),
+        InnerStop::Failed {
+            kind,
+            codec_subcode,
+        } => Err(error(kind, codec_subcode, consumed, written)),
         InnerStop::NextDoesNotFit => {
             // A unit that did not fit into the rest of `output` must
             // make the staging buffer longer than the rest.
             if staged.len <= output.len() - written {
-                InnerStep::contract_violation(SUBCODE_NO_PROGRESS, consumed, written)
+                Err(error(
+                    ErrorKind::ContractViolation,
+                    SUBCODE_NO_PROGRESS,
+                    consumed,
+                    written,
+                ))
             } else {
-                InnerStep::new(InnerStop::NextDoesNotFit, consumed, written)
+                Ok((InnerStepEnd::OutputFilled, counts))
             }
         }
     }
@@ -629,21 +677,18 @@ impl<C: Inner> Adapter<C> {
         // `last`, call the inner codec once to end its stream, and
         // never again.
         if (rest_len > 0 || last) && !self.inner_finished {
-            let step = inner_step(
+            let (end, counts) = inner_step(
                 &mut self.inner,
                 rest,
                 &mut output[written..],
                 last,
                 &mut self.out_staged,
-            );
-            let consumed = held_taken + step.counts.consumed;
-            written += step.counts.written;
-            match step.stop {
-                InnerStop::Failed {
-                    kind,
-                    codec_subcode,
-                } => return Err(error(kind, codec_subcode, consumed, written)),
-                InnerStop::NextDoesNotFit => {
+            )
+            .map_err(|e| shift_error(e, held_taken, written))?;
+            let consumed = held_taken + counts.consumed;
+            written += counts.written;
+            match end {
+                InnerStepEnd::OutputFilled => {
                     match self.out_staged.drain(&mut output[written..]) {
                         // The staged bytes fill `output`.
                         DrainProgress::OutputFilled => {}
@@ -653,7 +698,7 @@ impl<C: Inner> Adapter<C> {
                     }
                     return Ok(Progress::OutputFilled { consumed });
                 }
-                InnerStop::InputEmpty => {
+                InnerStepEnd::InputEmpty => {
                     if last {
                         self.inner_finished = true;
                     }
