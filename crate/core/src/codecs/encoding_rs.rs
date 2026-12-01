@@ -212,23 +212,16 @@ impl Staged {
         self.pos == self.len
     }
 
-    /// Copy the held bytes to the start of `out`. Return the number of
-    /// copied bytes. After the call, `self` is empty or `out` is full.
-    fn drain(&mut self, out: &mut [u8]) -> usize {
-        let take = (self.len - self.pos).min(out.len());
-        out[..take].copy_from_slice(&self.buf[self.pos..self.pos + take]);
-        self.pos += take;
-        take
-    }
-
-    /// Copy the held bytes to the start of `out`. Return the number of
-    /// copied bytes if all bytes fit. Return `None` if bytes are left.
-    fn drain_all(&mut self, out: &mut [u8]) -> Option<usize> {
-        let written = self.drain(out);
+    /// Copy the staged bytes to the start of `out`. Return `Done` if all
+    /// bytes fit, or `OutputFilled` if bytes are left.
+    fn drain(&mut self, out: &mut [u8]) -> DrainProgress {
+        let written = (self.len - self.pos).min(out.len());
+        out[..written].copy_from_slice(&self.buf[self.pos..self.pos + written]);
+        self.pos += written;
         if self.is_empty() {
-            Some(written)
+            DrainProgress::Done { written }
         } else {
-            None
+            DrainProgress::OutputFilled
         }
     }
 }
@@ -546,10 +539,7 @@ impl<C: Inner> Adapter<C> {
 
     fn flush(&mut self, output: &mut [u8]) -> Result<DrainProgress, Error> {
         self.phase.check_open()?;
-        match self.out_staged.drain_all(output) {
-            Some(written) => Ok(DrainProgress::Done { written }),
-            None => Ok(DrainProgress::OutputFilled),
-        }
+        Ok(self.out_staged.drain(output))
     }
 
     fn finish(&mut self, output: &mut [u8]) -> Result<DrainProgress, Error> {
@@ -601,7 +591,7 @@ impl<C: Inner> Adapter<C> {
         //
         // Write the staged bytes
         //
-        let Some(mut written) = self.out_staged.drain_all(output) else {
+        let DrainProgress::Done { mut written } = self.out_staged.drain(output) else {
             // `output` is full, and staged bytes are left.
             return Ok(Progress::OutputFilled { consumed: 0 });
         };
@@ -619,7 +609,9 @@ impl<C: Inner> Adapter<C> {
                 return Ok(Progress::InputConsumed { written });
             };
             held_taken = t;
-            let Some(drained) = self.out_staged.drain_all(&mut output[written..]) else {
+            let DrainProgress::Done { written: drained } =
+                self.out_staged.drain(&mut output[written..])
+            else {
                 // `output` is full, and staged bytes are left.
                 return Ok(Progress::OutputFilled {
                     consumed: held_taken,
@@ -652,15 +644,22 @@ impl<C: Inner> Adapter<C> {
                     codec_subcode,
                 } => return Err(error(kind, codec_subcode, consumed, written)),
                 InnerStop::NextDoesNotFit => {
-                    // `output` is full, or the staging buffer fills it.
-                    self.out_staged.drain(&mut output[written..]);
+                    match self.out_staged.drain(&mut output[written..]) {
+                        // The staged bytes fill `output`.
+                        DrainProgress::OutputFilled => {}
+                        // `output` was full already. `inner_step` did
+                        // not use the staging buffer.
+                        DrainProgress::Done { .. } => {}
+                    }
                     return Ok(Progress::OutputFilled { consumed });
                 }
                 InnerStop::InputEmpty => {
                     if last {
                         self.inner_finished = true;
                     }
-                    let Some(drained) = self.out_staged.drain_all(&mut output[written..]) else {
+                    let DrainProgress::Done { written: drained } =
+                        self.out_staged.drain(&mut output[written..])
+                    else {
                         // `output` is full, and staged bytes are left.
                         return Ok(Progress::OutputFilled { consumed });
                     };
