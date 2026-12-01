@@ -142,7 +142,45 @@ impl Staged {
 }
 
 // ----
-// Inner step
+// Held input
+// ----
+
+/// The bytes of an incomplete input unit at the end of an input. Only
+/// the encoder holds bytes: an incomplete UTF-8 character. A decoder
+/// keeps a split byte sequence inside the `encoding_rs` decoder.
+#[derive(Debug, Clone)]
+struct Held {
+    buf: [u8; 4],
+    len: usize,
+}
+
+impl Held {
+    const fn new() -> Self {
+        Self {
+            buf: [0; 4],
+            len: 0,
+        }
+    }
+
+    fn bytes(&self) -> &[u8] {
+        &self.buf[..self.len]
+    }
+
+    /// Replace the held bytes with `bytes`. At most 4 bytes.
+    fn set(&mut self, bytes: &[u8]) {
+        self.buf[..bytes.len()].copy_from_slice(bytes);
+        self.len = bytes.len();
+    }
+
+    /// Add a byte. The held bytes must be fewer than 4.
+    fn push(&mut self, byte: u8) {
+        self.buf[self.len] = byte;
+        self.len += 1;
+    }
+}
+
+// ----
+// Inner codec
 // ----
 
 /// Why one call of the inner codec stopped.
@@ -211,26 +249,60 @@ impl Input for str {
     }
 }
 
+/// The bytes after the input that the inner codec can read. See
+/// [`Inner::split`].
+enum Tail<'a> {
+    /// No bytes are left.
+    Empty,
+    /// The bytes are the start of an input unit. The input ends before
+    /// the unit is complete.
+    Incomplete(&'a [u8]),
+    /// The bytes are not valid input.
+    Invalid,
+}
+
+/// The part of an adapter that is specific to the inner codec: an
+/// `encoding_rs` decoder or encoder, with its error mode.
+trait Inner {
+    /// What the inner codec reads.
+    type Input: Input + ?Sized;
+
+    /// The subcode of the error for a [`Tail::Invalid`].
+    const SUBCODE_INVALID: usize;
+
+    /// The subcode of the error for a [`Tail::Incomplete`] at the end of
+    /// the stream.
+    const SUBCODE_INCOMPLETE: usize;
+
+    /// Split `bytes` into the input that the inner codec can read, and
+    /// the tail.
+    fn split(bytes: &[u8]) -> (&Self::Input, Tail<'_>);
+
+    /// Call the inner codec once. `last` marks the end of the stream.
+    fn step(&mut self, src: &Self::Input, dst: &mut [u8], last: bool) -> InnerStep;
+
+    /// Prepare for a new `process` or `finish` call. The default does
+    /// nothing.
+    fn start_call(&mut self) {}
+}
+
 /// Convert `input` into `output`, and the output that does not fit
-/// into a new staging buffer.
+/// into `staged`. `staged` must be empty.
 ///
-/// `step(src, dst)` calls the inner codec. The closure has the value
-/// of `last`.
+/// The function calls the inner codec with `output`. When the inner
+/// codec stops before `output` is full, the function calls it again
+/// with the staging buffer. It does not copy from the staging buffer
+/// into `output`: the caller does that.
 ///
-/// The function calls `step` with `output`. When the inner codec stops
-/// before `output` is full, the function calls `step` again with the
-/// staging buffer. It does not copy from the staging buffer into
-/// `output`: [`deliver`] does that.
-///
-/// The function returns the combined step, and the staging buffer if
-/// it called `step` with it. The stop of the step is `NextDoesNotFit`
-/// only if `output` is full or the staging buffer holds more bytes than
-/// the rest of `output`.
-fn inner_step<I: Input + ?Sized>(
-    input: &I,
+/// The stop of the result is `NextDoesNotFit` only if `output` is full
+/// or the staging buffer holds more bytes than the rest of `output`.
+fn inner_step<C: Inner>(
+    inner: &mut C,
+    input: &C::Input,
     output: &mut [u8],
-    mut step: impl FnMut(&I, &mut [u8]) -> InnerStep,
-) -> (Option<Staged>, InnerStep) {
+    last: bool,
+    staged: &mut Staged,
+) -> InnerStep {
     let input_len = input.len();
     // No early exit for empty input. At the end of the stream, `finish`
     // calls the encoding_rs codec with empty input and its `last`
@@ -238,29 +310,24 @@ fn inner_step<I: Input + ?Sized>(
     // still holds, such as U+FFFD for a truncated byte sequence, or the
     // ISO-2022-JP escape sequence back to ASCII.
     if output.is_empty() {
-        return (None, InnerStep::new(InnerStop::NextDoesNotFit, 0, 0));
+        return InnerStep::new(InnerStop::NextDoesNotFit, 0, 0);
     }
 
     //
     // Convert into the output
     //
-    let direct = step(input, output);
+    let direct = inner.step(input, output, last);
     let consumed = direct.counts.consumed;
     let written = direct.counts.written;
     if consumed > input_len || written > output.len() {
-        return (
-            None,
-            InnerStep::contract_violation(Error::SUBCODE_BYTE_COUNT_CLAIM, 0, 0),
-        );
+        return InnerStep::contract_violation(Error::SUBCODE_BYTE_COUNT_CLAIM, 0, 0);
     }
     match direct.stop {
-        InnerStop::InputEmpty => {
-            return (None, check_map_input_empty(consumed, input_len, written))
-        }
-        InnerStop::Failed { .. } => return (None, direct),
+        InnerStop::InputEmpty => return check_map_input_empty(consumed, input_len, written),
+        InnerStop::Failed { .. } => return direct,
         InnerStop::NextDoesNotFit => {
             if written == output.len() {
-                return (None, direct);
+                return direct;
             }
         }
     }
@@ -271,22 +338,16 @@ fn inner_step<I: Input + ?Sized>(
 
     // The next output unit does not fit into the rest of `output`.
     let Some(rest) = input.tail(consumed) else {
-        return (
-            None,
-            InnerStep::contract_violation(SUBCODE_NOT_CHAR_BOUNDARY, consumed, written),
-        );
+        return InnerStep::contract_violation(SUBCODE_NOT_CHAR_BOUNDARY, consumed, written);
     };
-    let mut staged = Staged::new();
-    let refill = step(rest, &mut staged.buf);
+    let refill = inner.step(rest, &mut staged.buf, last);
     if refill.counts.consumed > input_len - consumed || refill.counts.written > STAGING_LEN {
-        return (
-            None,
-            InnerStep::contract_violation(Error::SUBCODE_BYTE_COUNT_CLAIM, consumed, written),
-        );
+        return InnerStep::contract_violation(Error::SUBCODE_BYTE_COUNT_CLAIM, consumed, written);
     }
+    staged.pos = 0;
     staged.len = refill.counts.written;
     let consumed = consumed + refill.counts.consumed;
-    let combined = match refill.stop {
+    match refill.stop {
         InnerStop::InputEmpty => check_map_input_empty(consumed, input_len, written),
         InnerStop::Failed { .. } => InnerStep::new(refill.stop, consumed, written),
         InnerStop::NextDoesNotFit => {
@@ -297,45 +358,6 @@ fn inner_step<I: Input + ?Sized>(
             } else {
                 InnerStep::new(InnerStop::NextDoesNotFit, consumed, written)
             }
-        }
-    };
-    (Some(staged), combined)
-}
-
-/// Store the staging buffer from [`inner_step`], if any, in
-/// `out_staged`. Copy what fits into the rest of `output`, and make the
-/// result of the call.
-///
-/// `out_staged` must be empty: the function replaces it. After an
-/// error, the function copies nothing. The staged bytes stay for the
-/// next call.
-fn deliver(
-    out_staged: &mut Staged,
-    staged: Option<Staged>,
-    step: InnerStep,
-    output: &mut [u8],
-) -> Result<Progress, Error> {
-    if let Some(staged) = staged {
-        *out_staged = staged;
-    }
-    let TransferCounts { consumed, written } = step.counts;
-    match step.stop {
-        InnerStop::Failed {
-            kind,
-            codec_subcode,
-        } => Err(error(kind, codec_subcode, consumed, written)),
-        InnerStop::InputEmpty => {
-            let written = written + out_staged.drain(&mut output[written..]);
-            if out_staged.is_empty() {
-                Ok(Progress::InputConsumed { written })
-            } else {
-                Ok(Progress::OutputFilled { consumed })
-            }
-        }
-        InnerStop::NextDoesNotFit => {
-            // `output` is full, or the staging buffer fills it.
-            out_staged.drain(&mut output[written..]);
-            Ok(Progress::OutputFilled { consumed })
         }
     }
 }
@@ -349,36 +371,290 @@ fn check_map_input_empty(consumed: usize, input_len: usize, written: usize) -> I
     InnerStep::new(InnerStop::InputEmpty, consumed, written)
 }
 
-/// Shared `flush`: write the staged bytes.
-fn flush_staged(staged: &mut Staged, output: &mut [u8]) -> DrainProgress {
-    match staged.drain_all(output) {
-        Some(written) => DrainProgress::Done { written },
-        None => DrainProgress::OutputFilled,
-    }
+// ----
+// Adapter
+// ----
+
+/// The shared part of [`ToUtf8AsCodec`] and [`FromUtf8AsCodec`].
+#[derive(Debug)]
+struct Adapter<C> {
+    inner: C,
+    out_staged: Staged,
+    /// Always empty or an incomplete unit: a complete unit goes to the
+    /// staging buffer at once.
+    in_held: Held,
+    phase: FinishPhase,
+    /// The inner codec reported the end of the stream. Do not call it
+    /// again.
+    inner_finished: bool,
 }
 
-/// The `finish` result after the inner codec has ended. Write the
-/// staged bytes. Record `Done` in `phase`.
-fn finish_staged(
-    staged: &mut Staged,
-    phase: &mut FinishPhase,
-    output: &mut [u8],
-    written: usize,
-) -> DrainProgress {
-    match staged.drain_all(&mut output[written..]) {
-        Some(drained) => {
-            phase.finish_done();
-            DrainProgress::Done {
-                written: written + drained,
+impl<C: Inner> Adapter<C> {
+    const fn new(inner: C) -> Self {
+        Self {
+            inner,
+            out_staged: Staged::new(),
+            in_held: Held::new(),
+            phase: FinishPhase::Open,
+            inner_finished: false,
+        }
+    }
+
+    fn process(&mut self, input: &[u8], output: &mut [u8]) -> Result<Progress, Error> {
+        self.inner.start_call();
+        self.phase.check_open()?;
+        self.convert(input, output, false)
+    }
+
+    fn flush(&mut self, output: &mut [u8]) -> Result<DrainProgress, Error> {
+        self.phase.check_open()?;
+        match self.out_staged.drain_all(output) {
+            Some(written) => Ok(DrainProgress::Done { written }),
+            None => Ok(DrainProgress::OutputFilled),
+        }
+    }
+
+    fn finish(&mut self, output: &mut [u8]) -> Result<DrainProgress, Error> {
+        self.inner.start_call();
+        if self.phase.is_finished() {
+            return Ok(DrainProgress::Done { written: 0 });
+        }
+        self.phase.start_finish();
+        match self.convert(&[], output, true)? {
+            Progress::InputConsumed { written } => {
+                self.phase.finish_done();
+                Ok(DrainProgress::Done { written })
+            }
+            Progress::OutputFilled { .. } => Ok(DrainProgress::OutputFilled),
+        }
+    }
+
+    /// Convert `input` into `output`. `last` marks the end of the
+    /// stream.
+    ///
+    /// The steps:
+    ///
+    /// 1. Write the staged bytes.
+    /// 2. Convert the held unit into the staging buffer, and write the
+    ///    staged bytes.
+    /// 3. Convert the rest of `input`. The output that does not fit goes
+    ///    into the staging buffer.
+    /// 4. Hold an incomplete unit at the end of `input`, or fail on
+    ///    invalid input.
+    ///
+    /// When `output` becomes full, the staged bytes stay for the next
+    /// call, and the call ends. After an error, the staged bytes also
+    /// stay.
+    fn convert(&mut self, input: &[u8], output: &mut [u8], last: bool) -> Result<Progress, Error> {
+        //
+        // Write the staged bytes
+        //
+        let Some(mut written) = self.out_staged.drain_all(output) else {
+            return Ok(Progress::OutputFilled { consumed: 0 });
+        };
+
+        //
+        // Convert the held unit
+        //
+        let mut taken = 0;
+        if self.in_held.len > 0 {
+            let Some(t) = self
+                .convert_held(input, last)
+                .map_err(|e| shift_error(e, 0, written))?
+            else {
+                return Ok(Progress::InputConsumed { written });
+            };
+            taken = t;
+            written += self.out_staged.drain(&mut output[written..]);
+            if !self.out_staged.is_empty() {
+                return Ok(Progress::OutputFilled { consumed: taken });
             }
         }
-        None => DrainProgress::OutputFilled,
+
+        //
+        // Convert the rest of the input
+        //
+        let (rest, tail) = C::split(&input[taken..]);
+        let rest_len = rest.len();
+        if (rest_len > 0 || last) && !self.inner_finished {
+            let step = inner_step(
+                &mut self.inner,
+                rest,
+                &mut output[written..],
+                last,
+                &mut self.out_staged,
+            );
+            let consumed = taken + step.counts.consumed;
+            written += step.counts.written;
+            match step.stop {
+                InnerStop::Failed {
+                    kind,
+                    codec_subcode,
+                } => return Err(error(kind, codec_subcode, consumed, written)),
+                InnerStop::NextDoesNotFit => {
+                    // `output` is full, or the staging buffer fills it.
+                    self.out_staged.drain(&mut output[written..]);
+                    return Ok(Progress::OutputFilled { consumed });
+                }
+                InnerStop::InputEmpty => {
+                    self.inner_finished = last;
+                    written += self.out_staged.drain(&mut output[written..]);
+                    if !self.out_staged.is_empty() {
+                        return Ok(Progress::OutputFilled { consumed });
+                    }
+                }
+            }
+        }
+
+        //
+        // Hold an incomplete unit, or fail
+        //
+        match tail {
+            Tail::Empty => Ok(Progress::InputConsumed { written }),
+            Tail::Incomplete(bytes) => {
+                self.in_held.set(bytes);
+                Ok(Progress::InputConsumed { written })
+            }
+            Tail::Invalid => Err(error(
+                ErrorKind::CorruptStream,
+                C::SUBCODE_INVALID,
+                taken + rest_len,
+                written,
+            )),
+        }
+    }
+
+    /// Complete the held unit with bytes from `input`, and convert it
+    /// into the staging buffer. The staging buffer must be empty.
+    ///
+    /// Return the number of bytes taken from `input`. Return `None` if
+    /// `input` ends before the unit is complete. Then the unit holds all
+    /// of `input`.
+    fn convert_held(&mut self, input: &[u8], last: bool) -> Result<Option<usize>, Error> {
+        //
+        // Complete the unit
+        //
+        let mut taken: usize = 0;
+        loop {
+            match C::split(self.in_held.bytes()).1 {
+                Tail::Empty => break,
+                Tail::Incomplete(_) => {}
+                Tail::Invalid => {
+                    self.in_held.len = 0;
+                    // The byte that broke the unit is not consumed.
+                    return Err(error(
+                        ErrorKind::CorruptStream,
+                        C::SUBCODE_INVALID,
+                        taken.saturating_sub(1),
+                        0,
+                    ));
+                }
+            }
+            let Some(&byte) = input.get(taken) else {
+                if last {
+                    return Err(error(
+                        ErrorKind::CorruptStream,
+                        C::SUBCODE_INCOMPLETE,
+                        taken,
+                        0,
+                    ));
+                }
+                return Ok(None);
+            };
+            self.in_held.push(byte);
+            taken += 1;
+        }
+
+        //
+        // Convert the unit into the staging buffer
+        //
+
+        // The step is never the last one: the rest of the input follows.
+        let (unit, _) = C::split(self.in_held.bytes());
+        let unit_len = unit.len();
+        let step = self.inner.step(unit, &mut self.out_staged.buf, false);
+        let TransferCounts { consumed, written } = step.counts;
+        if consumed > unit_len || written > STAGING_LEN {
+            return Err(error(
+                ErrorKind::ContractViolation,
+                Error::SUBCODE_BYTE_COUNT_CLAIM,
+                0,
+                0,
+            ));
+        }
+        self.out_staged.pos = 0;
+        self.out_staged.len = written;
+        let whole = consumed == unit_len;
+        if whole {
+            self.in_held.len = 0;
+        }
+        let violation = |codec_subcode| error(ErrorKind::ContractViolation, codec_subcode, 0, 0);
+        match step.stop {
+            InnerStop::InputEmpty if whole => Ok(Some(taken)),
+            InnerStop::InputEmpty => Err(violation(SUBCODE_INPUT_LEFT)),
+            // One unit fits into the empty staging buffer.
+            InnerStop::NextDoesNotFit => Err(violation(SUBCODE_NO_PROGRESS)),
+            InnerStop::Failed {
+                kind,
+                codec_subcode,
+            } => Err(error(kind, codec_subcode, if whole { taken } else { 0 }, 0)),
+        }
     }
 }
 
 // ----
 // Decoder
 // ----
+
+/// An `encoding_rs::Decoder` with its error mode.
+#[derive(Debug)]
+struct DecoderInner {
+    decoder: Decoder,
+    mode: ErrorMode,
+    had_replacements: bool,
+}
+
+impl Inner for DecoderInner {
+    type Input = [u8];
+
+    // `split` gives no `Invalid` and no `Incomplete` tail. The decoder
+    // reports malformed input itself.
+    const SUBCODE_INVALID: usize = SUBCODE_MALFORMED;
+    const SUBCODE_INCOMPLETE: usize = SUBCODE_MALFORMED;
+
+    /// A decoder reads any bytes. It keeps a split byte sequence itself.
+    fn split(bytes: &[u8]) -> (&[u8], Tail<'_>) {
+        (bytes, Tail::Empty)
+    }
+
+    fn step(&mut self, src: &[u8], dst: &mut [u8], last: bool) -> InnerStep {
+        match self.mode {
+            ErrorMode::Replace => {
+                let (result, read, written, replaced) = self.decoder.decode_to_utf8(src, dst, last);
+                self.had_replacements |= replaced;
+                let stop = match result {
+                    CoderResult::InputEmpty => InnerStop::InputEmpty,
+                    CoderResult::OutputFull => InnerStop::NextDoesNotFit,
+                };
+                InnerStep::new(stop, read, written)
+            }
+            ErrorMode::Fatal => {
+                let (result, read, written) = self
+                    .decoder
+                    .decode_to_utf8_without_replacement(src, dst, last);
+                let stop = match result {
+                    DecoderResult::InputEmpty => InnerStop::InputEmpty,
+                    DecoderResult::OutputFull => InnerStop::NextDoesNotFit,
+                    DecoderResult::Malformed(_, _) => InnerStop::Failed {
+                        kind: ErrorKind::CorruptStream,
+                        codec_subcode: SUBCODE_MALFORMED,
+                    },
+                };
+                InnerStep::new(stop, read, written)
+            }
+        }
+    }
+}
 
 /// An `encoding_rs::Decoder` as a [`Codec`].
 ///
@@ -417,105 +693,43 @@ fn finish_staged(
 /// continue after the error, call `process` with the input after
 /// `consumed`.
 #[derive(Debug)]
-pub struct ToUtf8AsCodec {
-    inner: Decoder,
-    mode: ErrorMode,
-    out_staged: Staged,
-    phase: FinishPhase,
-    /// The inner decoder reported the end of the stream. Do not call it
-    /// again.
-    inner_finished: bool,
-    had_replacements: bool,
-}
+pub struct ToUtf8AsCodec(Adapter<DecoderInner>);
 
 impl ToUtf8AsCodec {
     /// A decoder adapter for `inner`.
     pub fn new(inner: Decoder, mode: ErrorMode) -> Self {
-        Self {
-            inner,
+        Self(Adapter::new(DecoderInner {
+            decoder: inner,
             mode,
-            out_staged: Staged::new(),
-            phase: FinishPhase::Open,
-            inner_finished: false,
             had_replacements: false,
-        }
+        }))
     }
 
     /// The inner decoder.
     pub fn get_ref(&self) -> &Decoder {
-        &self.inner
+        &self.0.inner.decoder
     }
 
     /// The inner decoder, by value. The staged output is lost.
     pub fn into_inner(self) -> Decoder {
-        self.inner
+        self.0.inner.decoder
     }
 
     /// The encoding of the decoder. BOM sniffing can change it after
     /// the first bytes of input.
     pub fn encoding(&self) -> &'static Encoding {
-        self.inner.encoding()
+        self.0.inner.decoder.encoding()
     }
 
     /// The error mode.
     pub fn mode(&self) -> ErrorMode {
-        self.mode
+        self.0.inner.mode
     }
 
     /// Whether the decoder wrote U+FFFD for malformed input. Only in
     /// [`ErrorMode::Replace`].
     pub fn had_replacements(&self) -> bool {
-        self.had_replacements
-    }
-
-    /// Decode `input` into `output`. `last` marks the end of the stream.
-    ///
-    /// The staging buffer must be empty: the call replaces it.
-    fn decode(&mut self, input: &[u8], output: &mut [u8], last: bool) -> Result<Progress, Error> {
-        let Self {
-            inner,
-            mode,
-            out_staged,
-            had_replacements,
-            ..
-        } = self;
-        let (staged, step) = inner_step(input, output, |src, dst| match mode {
-            ErrorMode::Replace => {
-                let (result, read, written, replaced) = inner.decode_to_utf8(src, dst, last);
-                *had_replacements |= replaced;
-                let stop = match result {
-                    CoderResult::InputEmpty => InnerStop::InputEmpty,
-                    CoderResult::OutputFull => InnerStop::NextDoesNotFit,
-                };
-                InnerStep {
-                    stop,
-                    counts: TransferCounts {
-                        consumed: read,
-                        written,
-                    },
-                }
-            }
-            ErrorMode::Fatal => {
-                let (result, read, written) =
-                    inner.decode_to_utf8_without_replacement(src, dst, last);
-                let stop = match result {
-                    DecoderResult::InputEmpty => InnerStop::InputEmpty,
-                    DecoderResult::OutputFull => InnerStop::NextDoesNotFit,
-                    DecoderResult::Malformed(_, _) => InnerStop::Failed {
-                        kind: ErrorKind::CorruptStream,
-                        codec_subcode: SUBCODE_MALFORMED,
-                    },
-                };
-                InnerStep {
-                    stop,
-                    counts: TransferCounts {
-                        consumed: read,
-                        written,
-                    },
-                }
-            }
-        });
-        deliver(out_staged, staged, step, output)
+        self.0.inner.had_replacements
     }
 }
 
@@ -523,65 +737,20 @@ impl DrainCodec for ToUtf8AsCodec {
     /// Write the staged output. A partial character stays in the inner
     /// decoder: only more input or `finish` completes it.
     fn flush(&mut self, output: &mut [u8]) -> Result<DrainProgress, Error> {
-        self.phase.check_open()?;
-        Ok(flush_staged(&mut self.out_staged, output))
+        self.0.flush(output)
     }
 
     /// Write the staged output, and end the stream of the inner decoder.
     /// In [`ErrorMode::Replace`], an incomplete byte sequence at the end
     /// becomes U+FFFD. In [`ErrorMode::Fatal`], it is an error.
     fn finish(&mut self, output: &mut [u8]) -> Result<DrainProgress, Error> {
-        if self.phase.is_finished() {
-            return Ok(DrainProgress::Done { written: 0 });
-        }
-        self.phase.start_finish();
-        if self.inner_finished {
-            return Ok(finish_staged(
-                &mut self.out_staged,
-                &mut self.phase,
-                output,
-                0,
-            ));
-        }
-        let Some(written) = self.out_staged.drain_all(output) else {
-            return Ok(DrainProgress::OutputFilled);
-        };
-        match self
-            .decode(&[], &mut output[written..], true)
-            .map_err(|e| shift_error(e, 0, written))?
-        {
-            Progress::InputConsumed { written: w } => {
-                self.inner_finished = true;
-                Ok(finish_staged(
-                    &mut self.out_staged,
-                    &mut self.phase,
-                    output,
-                    written + w,
-                ))
-            }
-            Progress::OutputFilled { .. } => Ok(DrainProgress::OutputFilled),
-        }
+        self.0.finish(output)
     }
 }
 
 impl Codec for ToUtf8AsCodec {
     fn process(&mut self, input: &[u8], output: &mut [u8]) -> Result<Progress, Error> {
-        self.phase.check_open()?;
-        let Some(written) = self.out_staged.drain_all(output) else {
-            return Ok(Progress::OutputFilled { consumed: 0 });
-        };
-        if input.is_empty() {
-            return Ok(Progress::InputConsumed { written });
-        }
-        match self
-            .decode(input, &mut output[written..], false)
-            .map_err(|e| shift_error(e, 0, written))?
-        {
-            Progress::InputConsumed { written: w } => Ok(Progress::InputConsumed {
-                written: written + w,
-            }),
-            Progress::OutputFilled { consumed } => Ok(Progress::OutputFilled { consumed }),
-        }
+        self.0.process(input, output)
     }
 }
 
@@ -589,29 +758,83 @@ impl Codec for ToUtf8AsCodec {
 // Encoder
 // ----
 
-/// Bytes of one UTF-8 character that came at the end of an input.
-///
-/// The bytes are an incomplete character, or a complete character that
-/// did not fit into the output.
-#[derive(Debug, Clone)]
-struct PendingChar {
-    buf: [u8; 4],
-    len: usize,
-}
-
-impl PendingChar {
-    /// The held bytes as a complete character, if they are one.
-    fn as_str(&self) -> Option<&str> {
-        core::str::from_utf8(&self.buf[..self.len]).ok()
-    }
-}
-
 /// Whether `bytes` is the start of a valid UTF-8 character, but not a
 /// complete character.
 fn is_incomplete_char(bytes: &[u8]) -> bool {
     match core::str::from_utf8(bytes) {
         Ok(_) => false,
         Err(e) => e.error_len().is_none(),
+    }
+}
+
+/// An `encoding_rs::Encoder` with its error mode.
+#[derive(Debug)]
+struct EncoderInner {
+    encoder: Encoder,
+    mode: ErrorMode,
+    had_unmappables: bool,
+    /// The unmappable character of the last failed call.
+    unmappable: Option<char>,
+}
+
+impl Inner for EncoderInner {
+    type Input = str;
+
+    const SUBCODE_INVALID: usize = SUBCODE_INVALID_UTF8;
+    const SUBCODE_INCOMPLETE: usize = SUBCODE_INCOMPLETE_UTF8;
+
+    /// The valid UTF-8 prefix of `bytes`, and what comes after it.
+    fn split(bytes: &[u8]) -> (&str, Tail<'_>) {
+        let Some(chunk) = bytes.utf8_chunks().next() else {
+            return ("", Tail::Empty);
+        };
+        let valid = chunk.valid();
+        let invalid = chunk.invalid();
+        let tail = if invalid.is_empty() {
+            Tail::Empty
+        } else if valid.len() + invalid.len() == bytes.len() && is_incomplete_char(invalid) {
+            Tail::Incomplete(invalid)
+        } else {
+            Tail::Invalid
+        };
+        (valid, tail)
+    }
+
+    fn step(&mut self, src: &str, dst: &mut [u8], last: bool) -> InnerStep {
+        match self.mode {
+            ErrorMode::Replace => {
+                let (result, read, written, replaced) =
+                    self.encoder.encode_from_utf8(src, dst, last);
+                self.had_unmappables |= replaced;
+                let stop = match result {
+                    CoderResult::InputEmpty => InnerStop::InputEmpty,
+                    CoderResult::OutputFull => InnerStop::NextDoesNotFit,
+                };
+                InnerStep::new(stop, read, written)
+            }
+            ErrorMode::Fatal => {
+                let (result, read, written) = self
+                    .encoder
+                    .encode_from_utf8_without_replacement(src, dst, last);
+                let stop = match result {
+                    EncoderResult::InputEmpty => InnerStop::InputEmpty,
+                    EncoderResult::OutputFull => InnerStop::NextDoesNotFit,
+                    EncoderResult::Unmappable(c) => {
+                        self.unmappable = Some(c);
+                        InnerStop::Failed {
+                            kind: ErrorKind::Unsupported,
+                            codec_subcode: SUBCODE_UNMAPPABLE,
+                        }
+                    }
+                };
+                InnerStep::new(stop, read, written)
+            }
+        }
+    }
+
+    /// Forget the unmappable character of the last call.
+    fn start_call(&mut self) {
+        self.unmappable = None;
     }
 }
 
@@ -656,181 +879,50 @@ fn is_incomplete_char(bytes: &[u8]) -> bool {
 ///   [`unmappable`](Self::unmappable) to get it. To continue after the
 ///   error, call `process` with the input after `consumed`.
 #[derive(Debug)]
-pub struct FromUtf8AsCodec {
-    inner: Encoder,
-    mode: ErrorMode,
-    out_staged: Staged,
-    in_held: PendingChar,
-    phase: FinishPhase,
-    /// The inner encoder reported the end of the stream. Do not call it
-    /// again.
-    inner_finished: bool,
-    had_unmappables: bool,
-    unmappable: Option<char>,
-}
+pub struct FromUtf8AsCodec(Adapter<EncoderInner>);
 
 impl FromUtf8AsCodec {
     /// An encoder adapter for `inner`.
     pub fn new(inner: Encoder, mode: ErrorMode) -> Self {
-        Self {
-            inner,
+        Self(Adapter::new(EncoderInner {
+            encoder: inner,
             mode,
-            out_staged: Staged::new(),
-            in_held: PendingChar {
-                buf: [0; 4],
-                len: 0,
-            },
-            phase: FinishPhase::Open,
-            inner_finished: false,
             had_unmappables: false,
             unmappable: None,
-        }
+        }))
     }
 
     /// The inner encoder.
     pub fn get_ref(&self) -> &Encoder {
-        &self.inner
+        &self.0.inner.encoder
     }
 
     /// The inner encoder, by value. The staged output and a held
     /// partial character are lost.
     pub fn into_inner(self) -> Encoder {
-        self.inner
+        self.0.inner.encoder
     }
 
     /// The encoding of the encoder.
     pub fn encoding(&self) -> &'static Encoding {
-        self.inner.encoding()
+        self.0.inner.encoder.encoding()
     }
 
     /// The error mode.
     pub fn mode(&self) -> ErrorMode {
-        self.mode
+        self.0.inner.mode
     }
 
     /// Whether the encoder wrote a numeric character reference for an
     /// unmappable character. Only in [`ErrorMode::Replace`].
     pub fn had_unmappables(&self) -> bool {
-        self.had_unmappables
+        self.0.inner.had_unmappables
     }
 
     /// The unmappable character of the last failed call, if the call
     /// failed for this reason. Only in [`ErrorMode::Fatal`].
     pub fn unmappable(&self) -> Option<char> {
-        self.unmappable
-    }
-
-    /// Encode `input` into `output`. `last` marks the end of the stream.
-    ///
-    /// The staging buffer must be empty: the call replaces it.
-    fn encode(&mut self, input: &str, output: &mut [u8], last: bool) -> Result<Progress, Error> {
-        let Self {
-            inner,
-            mode,
-            out_staged,
-            had_unmappables,
-            unmappable,
-            ..
-        } = self;
-        let (staged, step) = inner_step(input, output, |src, dst| match mode {
-            ErrorMode::Replace => {
-                let (result, read, written, replaced) = inner.encode_from_utf8(src, dst, last);
-                *had_unmappables |= replaced;
-                let stop = match result {
-                    CoderResult::InputEmpty => InnerStop::InputEmpty,
-                    CoderResult::OutputFull => InnerStop::NextDoesNotFit,
-                };
-                InnerStep {
-                    stop,
-                    counts: TransferCounts {
-                        consumed: read,
-                        written,
-                    },
-                }
-            }
-            ErrorMode::Fatal => {
-                let (result, read, written) =
-                    inner.encode_from_utf8_without_replacement(src, dst, last);
-                let stop = match result {
-                    EncoderResult::InputEmpty => InnerStop::InputEmpty,
-                    EncoderResult::OutputFull => InnerStop::NextDoesNotFit,
-                    EncoderResult::Unmappable(c) => {
-                        *unmappable = Some(c);
-                        InnerStop::Failed {
-                            kind: ErrorKind::Unsupported,
-                            codec_subcode: SUBCODE_UNMAPPABLE,
-                        }
-                    }
-                };
-                InnerStep {
-                    stop,
-                    counts: TransferCounts {
-                        consumed: read,
-                        written,
-                    },
-                }
-            }
-        });
-        deliver(out_staged, staged, step, output)
-    }
-
-    /// Complete the held character with bytes from `input`, and encode
-    /// it into `output`.
-    ///
-    /// Return the number of bytes taken from `input`, the number of
-    /// bytes written, and whether the character is still held. The
-    /// character stays held if `input` ends before it is complete, or
-    /// if `output` is full.
-    fn encode_held(
-        &mut self,
-        input: &[u8],
-        output: &mut [u8],
-    ) -> Result<(usize, usize, bool), Error> {
-        let mut taken = 0;
-        while is_incomplete_char(&self.in_held.buf[..self.in_held.len]) {
-            let Some(&byte) = input.get(taken) else {
-                return Ok((taken, 0, true));
-            };
-            self.in_held.buf[self.in_held.len] = byte;
-            self.in_held.len += 1;
-            taken += 1;
-        }
-        // A copy, because `encode` borrows all of `self`.
-        let buf = self.in_held.buf;
-        let Ok(text) = core::str::from_utf8(&buf[..self.in_held.len]) else {
-            self.in_held.len = 0;
-            // The byte that broke the character is not consumed.
-            return Err(error(
-                ErrorKind::CorruptStream,
-                SUBCODE_INVALID_UTF8,
-                taken.saturating_sub(1),
-                0,
-            ));
-        };
-        let text_len = text.len();
-        match self.encode(text, output, false) {
-            Ok(Progress::InputConsumed { written }) => {
-                self.in_held.len = 0;
-                Ok((taken, written, false))
-            }
-            Ok(Progress::OutputFilled { consumed }) => {
-                if consumed == text_len {
-                    self.in_held.len = 0;
-                    Ok((taken, output.len(), false))
-                } else {
-                    Ok((taken, output.len(), true))
-                }
-            }
-            Err(e) => {
-                if e.consumed == text_len {
-                    self.in_held.len = 0;
-                }
-                Err(Error {
-                    consumed: if e.consumed == text_len { taken } else { 0 },
-                    ..e
-                })
-            }
-        }
+        self.0.inner.unmappable
     }
 }
 
@@ -838,145 +930,20 @@ impl DrainCodec for FromUtf8AsCodec {
     /// Write the staged output. A held partial character stays: only
     /// more input completes it.
     fn flush(&mut self, output: &mut [u8]) -> Result<DrainProgress, Error> {
-        self.phase.check_open()?;
-        Ok(flush_staged(&mut self.out_staged, output))
+        self.0.flush(output)
     }
 
-    /// Write the staged output and a held character, and end the stream
-    /// of the inner encoder. The ISO-2022-JP encoder writes the escape
-    /// sequence back to ASCII here.
+    /// Write the staged output, and end the stream of the inner encoder.
+    /// The ISO-2022-JP encoder writes the escape sequence back to ASCII
+    /// here.
     fn finish(&mut self, output: &mut [u8]) -> Result<DrainProgress, Error> {
-        self.unmappable = None;
-        if self.phase.is_finished() {
-            return Ok(DrainProgress::Done { written: 0 });
-        }
-        self.phase.start_finish();
-        if self.inner_finished {
-            return Ok(finish_staged(
-                &mut self.out_staged,
-                &mut self.phase,
-                output,
-                0,
-            ));
-        }
-        let Some(mut written) = self.out_staged.drain_all(output) else {
-            return Ok(DrainProgress::OutputFilled);
-        };
-        if self.in_held.len > 0 {
-            if self.in_held.as_str().is_none() {
-                return Err(error(
-                    ErrorKind::CorruptStream,
-                    SUBCODE_INCOMPLETE_UTF8,
-                    0,
-                    written,
-                ));
-            }
-            let (_, w, still_held) = self
-                .encode_held(&[], &mut output[written..])
-                .map_err(|e| shift_error(e, 0, written))?;
-            written += w;
-            // A full output can leave bytes in the staging buffer.
-            if still_held || written == output.len() {
-                return Ok(DrainProgress::OutputFilled);
-            }
-        }
-        match self
-            .encode("", &mut output[written..], true)
-            .map_err(|e| shift_error(e, 0, written))?
-        {
-            Progress::InputConsumed { written: w } => {
-                self.inner_finished = true;
-                Ok(finish_staged(
-                    &mut self.out_staged,
-                    &mut self.phase,
-                    output,
-                    written + w,
-                ))
-            }
-            Progress::OutputFilled { .. } => Ok(DrainProgress::OutputFilled),
-        }
+        self.0.finish(output)
     }
 }
 
 impl Codec for FromUtf8AsCodec {
     fn process(&mut self, input: &[u8], output: &mut [u8]) -> Result<Progress, Error> {
-        self.unmappable = None;
-        self.phase.check_open()?;
-
-        //
-        // Write the staged bytes
-        //
-
-        // The staged bytes come before the held character and the input.
-        let Some(mut written) = self.out_staged.drain_all(output) else {
-            return Ok(Progress::OutputFilled { consumed: 0 });
-        };
-
-        //
-        // Complete and encode a held character
-        //
-
-        let mut taken = 0;
-        if self.in_held.len > 0 {
-            let (t, w, still_held) = self
-                .encode_held(input, &mut output[written..])
-                .map_err(|e| shift_error(e, 0, written))?;
-            taken = t;
-            written += w;
-            if still_held {
-                if self.in_held.as_str().is_none() {
-                    // Incomplete: only more input completes it.
-                    return Ok(Progress::InputConsumed { written });
-                }
-                return Ok(Progress::OutputFilled { consumed: taken });
-            }
-            // A full output can leave bytes in the staging buffer.
-            if !self.out_staged.is_empty() {
-                return Ok(Progress::OutputFilled { consumed: taken });
-            }
-        }
-
-        //
-        // Encode the valid UTF-8 prefix
-        //
-
-        let rest = &input[taken..];
-        let Some(chunk) = rest.utf8_chunks().next() else {
-            return Ok(Progress::InputConsumed { written });
-        };
-        let valid = chunk.valid();
-        let invalid = chunk.invalid();
-        match self
-            .encode(valid, &mut output[written..], false)
-            .map_err(|e| shift_error(e, taken, written))?
-        {
-            Progress::InputConsumed { written: w } => written += w,
-            Progress::OutputFilled { consumed } => {
-                return Ok(Progress::OutputFilled {
-                    consumed: taken + consumed,
-                });
-            }
-        }
-
-        //
-        // Hold an incomplete character at the end, or fail
-        //
-
-        if invalid.is_empty() {
-            return Ok(Progress::InputConsumed { written });
-        }
-        let at_end = valid.len() + invalid.len() == rest.len();
-        if at_end && is_incomplete_char(invalid) {
-            self.in_held.buf[..invalid.len()].copy_from_slice(invalid);
-            self.in_held.len = invalid.len();
-            return Ok(Progress::InputConsumed { written });
-        }
-        Err(error(
-            ErrorKind::CorruptStream,
-            SUBCODE_INVALID_UTF8,
-            taken + valid.len(),
-            written,
-        ))
+        self.0.process(input, output)
     }
 }
 
@@ -1335,6 +1302,28 @@ mod tests {
         assert_eq!(enc.process(b"x", &mut out), Err(after_finish));
         assert_eq!(enc.flush(&mut out), Err(after_finish));
         assert_eq!(enc.finish(&mut out), Ok(DrainProgress::Done { written: 0 }));
+    }
+
+    #[test]
+    fn encoder_completes_a_held_character_into_the_staging_buffer() {
+        let mut enc = FromUtf8AsCodec::new(SHIFT_JIS.new_encoder(), ErrorMode::Fatal);
+        let mut out = [0u8; 64];
+        // "日" is 0xE6 0x97 0xA5 in UTF-8, and 0x93 0xFA in Shift_JIS.
+        assert_eq!(
+            enc.process(b"a\xE6", &mut out),
+            Ok(Progress::InputConsumed { written: 1 })
+        );
+        // The completed character goes to the staging buffer, even if
+        // the output is empty.
+        assert_eq!(
+            enc.process(b"\x97\xA5b", &mut []),
+            Ok(Progress::OutputFilled { consumed: 2 })
+        );
+        assert_eq!(
+            enc.process(b"b", &mut out),
+            Ok(Progress::InputConsumed { written: 3 })
+        );
+        assert_eq!(&out[..3], b"\x93\xFAb");
     }
 
     #[test]
