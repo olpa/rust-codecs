@@ -382,13 +382,16 @@ fn step_into_staged<C: Inner>(
 ) -> InnerStep {
     let step = inner.step(src, &mut staged.buf, last);
     let TransferCounts { consumed, written } = step.counts;
-    if consumed > src.len() || written > STAGING_LEN {
-        return InnerStep::contract_violation(Error::SUBCODE_BYTE_COUNT_CLAIM, 0, 0);
+    if let Err(e) = check_counts(step.counts, src.len(), STAGING_LEN) {
+        return InnerStep::contract_violation(e.codec_subcode, e.consumed, e.written);
     }
     staged.pos = 0;
     staged.len = written;
     match step.stop {
-        InnerStop::InputEmpty => check_map_input_empty(consumed, src.len(), written),
+        InnerStop::InputEmpty => match check_input_empty(consumed, src.len(), written) {
+            Ok(()) => step,
+            Err(e) => InnerStep::contract_violation(e.codec_subcode, e.consumed, e.written),
+        },
         InnerStop::NextDoesNotFit | InnerStop::Failed { .. } => step,
     }
 }
@@ -407,15 +410,28 @@ enum InnerStepEnd {
 }
 
 /// Convert `input` into `output`, and the output that does not fit
-/// into `staged`. `staged` must be empty.
+/// into `staged`.
 ///
 /// The function calls the inner codec with `output`. When the inner
 /// codec stops before `output` is full, the function calls it again
 /// with the staging buffer. It does not copy from the staging buffer
 /// into `output`: the caller does that.
 ///
+/// `input` can be empty. At the end of the stream, `finish` calls the
+/// inner codec with empty input and `last` set. The inner codec then
+/// writes the output that it still holds, such as U+FFFD for a
+/// truncated byte sequence, or the ISO-2022-JP escape sequence back to
+/// ASCII. It reports `InputEmpty` only after it wrote all of that
+/// output.
+///
 /// The counts are relative to `input` and `output`. `written` does not
 /// count the staged bytes.
+///
+/// # Contract
+///
+/// - `output` must not be empty. With no room, the inner codec cannot
+///   write, and the caller must not call this function.
+/// - `staged` must be empty.
 fn inner_step<C: Inner>(
     inner: &mut C,
     input: &C::Input,
@@ -423,43 +439,21 @@ fn inner_step<C: Inner>(
     last: bool,
     staged: &mut Staged,
 ) -> Result<(InnerStepEnd, TransferCounts), Error> {
+    debug_assert!(!output.is_empty(), "inner_step: output is empty");
+    debug_assert!(staged.is_empty(), "inner_step: staged is not empty");
+    // `input` can be empty, see the function comment. Thus no:
+    // debug_assert!(input.len() > 0);
     let input_len = input.len();
-    // No early exit for empty input. At the end of the stream, `finish`
-    // calls the encoding_rs codec with empty input and its `last`
-    // argument set to true. The codec then writes the output that it
-    // still holds, such as U+FFFD for a truncated byte sequence, or the
-    // ISO-2022-JP escape sequence back to ASCII.
-    if output.is_empty() {
-        let counts = TransferCounts {
-            consumed: 0,
-            written: 0,
-        };
-        return Ok((InnerStepEnd::OutputFilled, counts));
-    }
 
     //
     // Convert into the output
     //
     let direct = inner.step(input, output, last);
     let TransferCounts { consumed, written } = direct.counts;
-    if consumed > input_len || written > output.len() {
-        return Err(error(
-            ErrorKind::ContractViolation,
-            Error::SUBCODE_BYTE_COUNT_CLAIM,
-            0,
-            0,
-        ));
-    }
+    check_counts(direct.counts, input_len, output.len())?;
     match direct.stop {
         InnerStop::InputEmpty => {
-            if consumed != input_len {
-                return Err(error(
-                    ErrorKind::ContractViolation,
-                    SUBCODE_INPUT_LEFT,
-                    consumed,
-                    written,
-                ));
-            }
+            check_input_empty(consumed, input_len, written)?;
             return Ok((InnerStepEnd::InputEmpty, direct.counts));
         }
         InnerStop::Failed {
@@ -515,13 +509,31 @@ fn inner_step<C: Inner>(
     }
 }
 
-/// The step for `InputEmpty` from the inner codec. Fail if the inner
-/// codec did not read all of the input.
-fn check_map_input_empty(consumed: usize, input_len: usize, written: usize) -> InnerStep {
-    if consumed != input_len {
-        return InnerStep::contract_violation(SUBCODE_INPUT_LEFT, consumed, written);
+/// Fail if the inner codec reported more bytes than it got.
+fn check_counts(counts: TransferCounts, input_len: usize, output_len: usize) -> Result<(), Error> {
+    if counts.consumed > input_len || counts.written > output_len {
+        return Err(error(
+            ErrorKind::ContractViolation,
+            Error::SUBCODE_BYTE_COUNT_CLAIM,
+            0,
+            0,
+        ));
     }
-    InnerStep::new(InnerStop::InputEmpty, consumed, written)
+    Ok(())
+}
+
+/// Fail if the inner codec reported `InputEmpty`, but did not read all
+/// of the input.
+fn check_input_empty(consumed: usize, input_len: usize, written: usize) -> Result<(), Error> {
+    if consumed != input_len {
+        return Err(error(
+            ErrorKind::ContractViolation,
+            SUBCODE_INPUT_LEFT,
+            consumed,
+            written,
+        ));
+    }
+    Ok(())
 }
 
 // ----
@@ -668,6 +680,13 @@ impl<C: Inner> Adapter<C> {
         // `last`, call the inner codec once to end its stream, and
         // never again.
         if (rest_len > 0 || last) && !self.inner_finished {
+            // Steps 1 and 2 can fill `output` exactly. Then the inner
+            // codec cannot write.
+            if written == output.len() {
+                return Ok(Progress::OutputFilled {
+                    consumed: held_taken,
+                });
+            }
             let (end, counts) = inner_step(
                 &mut self.inner,
                 rest,
