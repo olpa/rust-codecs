@@ -146,6 +146,9 @@ const SUBCODE_NO_PROGRESS: usize = 0x101;
 const SUBCODE_INPUT_LEFT: usize = 0x102;
 /// The inner codec stopped at a position inside a UTF-8 character.
 const SUBCODE_NOT_CHAR_BOUNDARY: usize = 0x103;
+/// At the end of the stream, the final output of the inner codec did
+/// not fit into the empty staging buffer.
+const SUBCODE_END_TOO_LONG: usize = 0x104;
 
 fn error(kind: ErrorKind, codec_subcode: usize, consumed: usize, written: usize) -> Error {
     Error {
@@ -401,14 +404,11 @@ fn step_into_staged<C: Inner>(
 /// Unlike [`InnerStop`], there is no "next output atomic unit does not
 /// fit" here. `inner_step` handles that case with the staging buffer.
 enum InnerStepEnd {
-    /// The inner codec reported `InputEmpty`, and `output` holds all of
+    /// The inner codec read all of the input, and `output` holds all of
     /// the output.
     InputEmpty,
     /// `output` is full. Staged bytes can be left.
-    OutputFilled {
-        /// The inner codec reported `InputEmpty`.
-        input_empty: bool,
-    },
+    OutputFilled,
 }
 
 /// Convert `input` into `output`, and the output that does not fit
@@ -425,6 +425,11 @@ enum InnerStepEnd {
 /// truncated byte sequence, or the ISO-2022-JP escape sequence back to
 /// ASCII. It reports `InputEmpty` only after it wrote all of that
 /// output.
+///
+/// With `last`, a call that does not fail ends the stream of the inner
+/// codec. The final output is small, and it must fit into the empty
+/// staging buffer. Thus the function goes on into the staging buffer
+/// even if `output` is full.
 ///
 /// The counts are relative to `input` and `output`. `written` counts
 /// the staged bytes that went into `output`, but not the bytes that
@@ -464,9 +469,9 @@ fn inner_step<C: Inner>(
             codec_subcode,
         } => return Err(error(kind, codec_subcode, consumed, written)),
         InnerStop::NextDoesNotFit => {
-            if written == output.len() {
-                let end = InnerStepEnd::OutputFilled { input_empty: false };
-                return Ok((end, direct.counts));
+            // With `last`, end the stream in the staging buffer.
+            if written == output.len() && !last {
+                return Ok((InnerStepEnd::OutputFilled, direct.counts));
             }
         }
     }
@@ -475,7 +480,8 @@ fn inner_step<C: Inner>(
     // Convert into the staging buffer
     //
 
-    // The next output unit does not fit into the rest of `output`.
+    // The next output unit does not fit into the rest of `output`, or
+    // `last` is set.
 
     // `tail` should not fail:
     //
@@ -498,7 +504,17 @@ fn inner_step<C: Inner>(
     let consumed = consumed + refill.counts.consumed;
     let input_empty = match refill.stop {
         InnerStop::InputEmpty => true,
-        InnerStop::NextDoesNotFit => false,
+        InnerStop::NextDoesNotFit => {
+            if last {
+                return Err(error(
+                    ErrorKind::ContractViolation,
+                    SUBCODE_END_TOO_LONG,
+                    consumed,
+                    written,
+                ));
+            }
+            false
+        }
         InnerStop::Failed {
             kind,
             codec_subcode,
@@ -510,9 +526,11 @@ fn inner_step<C: Inner>(
     //
     match (staged.drain(&mut output[written..]), input_empty) {
         (DrainProgress::OutputFilled, _) => {
-            let end = InnerStepEnd::OutputFilled { input_empty };
             let written = output.len();
-            Ok((end, TransferCounts { consumed, written }))
+            Ok((
+                InnerStepEnd::OutputFilled,
+                TransferCounts { consumed, written },
+            ))
         }
         (DrainProgress::Done { written: drained }, true) => {
             let written = written + drained;
@@ -720,17 +738,17 @@ impl<C: Inner> Adapter<C> {
             .map_err(|e| shift_error(e, held_taken, written))?;
             let consumed = held_taken + counts.consumed;
             written += counts.written;
-            let (input_empty, output_filled) = match end {
-                InnerStepEnd::InputEmpty => (true, false),
-                InnerStepEnd::OutputFilled { input_empty } => (input_empty, true),
-            };
-            // The inner codec ended its stream, even if staged bytes
+            // With `last`, a call of `inner_step` that did not fail
+            // ended the stream of the inner codec, even if staged bytes
             // are left.
-            if last && input_empty {
+            if last {
                 self.inner_finished = true;
             }
-            if output_filled {
-                return Ok(Progress::OutputFilled { consumed });
+            match end {
+                InnerStepEnd::InputEmpty => {}
+                InnerStepEnd::OutputFilled => {
+                    return Ok(Progress::OutputFilled { consumed });
+                }
             }
         }
 
