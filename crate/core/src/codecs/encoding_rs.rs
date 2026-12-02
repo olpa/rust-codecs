@@ -502,8 +502,8 @@ fn inner_step<C: Inner>(
     // counts staged bytes, not bytes in `output`. Thus only `consumed`
     // adds up.
     let consumed = consumed + refill.counts.consumed;
-    let input_empty = match refill.stop {
-        InnerStop::InputEmpty => true,
+    match refill.stop {
+        InnerStop::InputEmpty => {}
         InnerStop::NextDoesNotFit => {
             if last {
                 return Err(error(
@@ -513,40 +513,41 @@ fn inner_step<C: Inner>(
                     written,
                 ));
             }
-            false
+            // A unit that did not fit into the rest of `output` must be
+            // longer than the rest.
+            if staged.len <= output.len() - written {
+                return Err(error(
+                    ErrorKind::ContractViolation,
+                    SUBCODE_NO_PROGRESS,
+                    consumed,
+                    written,
+                ));
+            }
         }
         InnerStop::Failed {
             kind,
             codec_subcode,
         } => return Err(error(kind, codec_subcode, consumed, written)),
-    };
+    }
 
     //
     // Write the staged bytes
     //
-    match (staged.drain(&mut output[written..]), input_empty) {
-        (DrainProgress::OutputFilled, _) => {
+    match staged.drain(&mut output[written..]) {
+        DrainProgress::OutputFilled => {
             let written = output.len();
             Ok((
                 InnerStepEnd::OutputFilled,
                 TransferCounts { consumed, written },
             ))
         }
-        (DrainProgress::Done { written: drained }, true) => {
+        DrainProgress::Done { written: drained } => {
             let written = written + drained;
             Ok((
                 InnerStepEnd::InputEmpty,
                 TransferCounts { consumed, written },
             ))
         }
-        // A unit that did not fit into the rest of `output` must fill
-        // it.
-        (DrainProgress::Done { written: drained }, false) => Err(error(
-            ErrorKind::ContractViolation,
-            SUBCODE_NO_PROGRESS,
-            consumed,
-            written + drained,
-        )),
     }
 }
 
