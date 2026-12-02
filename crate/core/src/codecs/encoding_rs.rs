@@ -472,6 +472,13 @@ fn inner_step<C: Inner>(
     //
 
     // The next output unit does not fit into the rest of `output`.
+
+    // `tail` should not fail:
+    //
+    // - `consumed` is within `input`, see `check_counts` above.
+    // - For the encoder (`str` input), `None` means that `consumed` is
+    //   inside a UTF-8 character. That is a bug in `encoding_rs`.
+    //   Report it as a contract violation anyway.
     let Some(rest) = input.tail(consumed) else {
         return Err(error(
             ErrorKind::ContractViolation,
