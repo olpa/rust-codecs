@@ -434,6 +434,7 @@ fn step_into_staged<C: Inner>(
 /// - `output` must not be empty. With no room, the inner codec cannot
 ///   write, and the caller must not call this function.
 /// - `staged` must be empty.
+/// - With `last`, `input` must be empty.
 fn inner_step<C: Inner>(
     inner: &mut C,
     input: &C::Input,
@@ -441,8 +442,17 @@ fn inner_step<C: Inner>(
     last: bool,
     staged: &mut Staged,
 ) -> Result<Progress, Error> {
-    debug_assert!(!output.is_empty(), "inner_step: output is empty");
-    debug_assert!(staged.is_empty(), "inner_step: staged is not empty");
+    debug_assert!(
+        !output.is_empty(),
+        "inner_step: `output` should not be empty"
+    );
+    debug_assert!(staged.is_empty(), "inner_step: `staged` should be empty");
+    if last {
+        debug_assert!(
+            input.len() == 0,
+            "inner_step: with `last=true`, `input` should be empty"
+        );
+    }
     // `input` can be empty, see the function comment. Thus no:
     // debug_assert!(input.len() > 0);
     let input_len = input.len();
