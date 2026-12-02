@@ -372,17 +372,8 @@ trait Inner {
 }
 
 /// Call the inner codec once, with the staging buffer as the output.
-/// `staged` must be empty.
-///
-/// The counts of the result are relative to `src`, and `written` counts
-/// the staged bytes. The result is one of:
-///
-/// - a contract violation, if the inner codec claims more bytes than
-///   `src` or the staging buffer has. Then `staged` stays empty;
-/// - `InputEmpty`, if the inner codec read all of `src`;
-/// - a contract violation, if the inner codec reported `InputEmpty`
-///   but did not read all of `src`;
-/// - `NextDoesNotFit` or `Failed`, as the inner codec reported.
+/// `staged` must be empty. The counts of the result are relative to
+/// `src`, and `written` counts the staged bytes.
 fn step_into_staged<C: Inner>(
     inner: &mut C,
     src: &C::Input,
