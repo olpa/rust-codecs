@@ -401,12 +401,14 @@ fn step_into_staged<C: Inner>(
 /// Unlike [`InnerStop`], there is no "next output atomic unit does not
 /// fit" here. `inner_step` handles that case with the staging buffer.
 enum InnerStepEnd {
-    /// The inner codec read all of the input.
+    /// The inner codec reported `InputEmpty`, and `output` holds all of
+    /// the output.
     InputEmpty,
-    /// `output` is full, or the staged bytes are more than the rest of
-    /// `output`. After the caller writes the staged bytes, `output` is
-    /// full.
-    OutputFilled,
+    /// `output` is full. Staged bytes can be left.
+    OutputFilled {
+        /// The inner codec reported `InputEmpty`.
+        input_empty: bool,
+    },
 }
 
 /// Convert `input` into `output`, and the output that does not fit
@@ -414,8 +416,8 @@ enum InnerStepEnd {
 ///
 /// The function calls the inner codec with `output`. When the inner
 /// codec stops before `output` is full, the function calls it again
-/// with the staging buffer. It does not copy from the staging buffer
-/// into `output`: the caller does that.
+/// with the staging buffer. Then it writes the staged bytes into
+/// `output`. The staged bytes that do not fit stay in `staged`.
 ///
 /// `input` can be empty. At the end of the stream, `finish` calls the
 /// inner codec with empty input and `last` set. The inner codec then
@@ -424,8 +426,9 @@ enum InnerStepEnd {
 /// ASCII. It reports `InputEmpty` only after it wrote all of that
 /// output.
 ///
-/// The counts are relative to `input` and `output`. `written` does not
-/// count the staged bytes.
+/// The counts are relative to `input` and `output`. `written` counts
+/// the staged bytes that went into `output`, but not the bytes that
+/// stay in `staged`.
 ///
 /// # Contract
 ///
@@ -462,7 +465,8 @@ fn inner_step<C: Inner>(
         } => return Err(error(kind, codec_subcode, consumed, written)),
         InnerStop::NextDoesNotFit => {
             if written == output.len() {
-                return Ok((InnerStepEnd::OutputFilled, direct.counts));
+                let end = InnerStepEnd::OutputFilled { input_empty: false };
+                return Ok((end, direct.counts));
             }
         }
     }
@@ -492,27 +496,39 @@ fn inner_step<C: Inner>(
     // counts staged bytes, not bytes in `output`. Thus only `consumed`
     // adds up.
     let consumed = consumed + refill.counts.consumed;
-    let counts = TransferCounts { consumed, written };
-    match refill.stop {
-        InnerStop::InputEmpty => Ok((InnerStepEnd::InputEmpty, counts)),
+    let input_empty = match refill.stop {
+        InnerStop::InputEmpty => true,
+        InnerStop::NextDoesNotFit => false,
         InnerStop::Failed {
             kind,
             codec_subcode,
-        } => Err(error(kind, codec_subcode, consumed, written)),
-        InnerStop::NextDoesNotFit => {
-            // A unit that did not fit into the rest of `output` must
-            // make the staging buffer longer than the rest.
-            if staged.len <= output.len() - written {
-                Err(error(
-                    ErrorKind::ContractViolation,
-                    SUBCODE_NO_PROGRESS,
-                    consumed,
-                    written,
-                ))
-            } else {
-                Ok((InnerStepEnd::OutputFilled, counts))
-            }
+        } => return Err(error(kind, codec_subcode, consumed, written)),
+    };
+
+    //
+    // Write the staged bytes
+    //
+    match (staged.drain(&mut output[written..]), input_empty) {
+        (DrainProgress::OutputFilled, _) => {
+            let end = InnerStepEnd::OutputFilled { input_empty };
+            let written = output.len();
+            Ok((end, TransferCounts { consumed, written }))
         }
+        (DrainProgress::Done { written: drained }, true) => {
+            let written = written + drained;
+            Ok((
+                InnerStepEnd::InputEmpty,
+                TransferCounts { consumed, written },
+            ))
+        }
+        // A unit that did not fit into the rest of `output` must fill
+        // it.
+        (DrainProgress::Done { written: drained }, false) => Err(error(
+            ErrorKind::ContractViolation,
+            SUBCODE_NO_PROGRESS,
+            consumed,
+            written + drained,
+        )),
     }
 }
 
@@ -704,29 +720,17 @@ impl<C: Inner> Adapter<C> {
             .map_err(|e| shift_error(e, held_taken, written))?;
             let consumed = held_taken + counts.consumed;
             written += counts.written;
-            match end {
-                InnerStepEnd::OutputFilled => {
-                    match self.out_staged.drain(&mut output[written..]) {
-                        // The staged bytes fill `output`.
-                        DrainProgress::OutputFilled => {}
-                        // `output` was full already. `inner_step` did
-                        // not use the staging buffer.
-                        DrainProgress::Done { .. } => {}
-                    }
-                    return Ok(Progress::OutputFilled { consumed });
-                }
-                InnerStepEnd::InputEmpty => {
-                    if last {
-                        self.inner_finished = true;
-                    }
-                    let DrainProgress::Done { written: drained } =
-                        self.out_staged.drain(&mut output[written..])
-                    else {
-                        // `output` is full, and staged bytes are left.
-                        return Ok(Progress::OutputFilled { consumed });
-                    };
-                    written += drained;
-                }
+            let (input_empty, output_filled) = match end {
+                InnerStepEnd::InputEmpty => (true, false),
+                InnerStepEnd::OutputFilled { input_empty } => (input_empty, true),
+            };
+            // The inner codec ended its stream, even if staged bytes
+            // are left.
+            if last && input_empty {
+                self.inner_finished = true;
+            }
+            if output_filled {
+                return Ok(Progress::OutputFilled { consumed });
             }
         }
 
