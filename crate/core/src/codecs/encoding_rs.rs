@@ -27,21 +27,22 @@ use crate::{Codec, DrainCodec, DrainProgress, Error, ErrorKind, Progress, Transf
 // - Output atomic unit: the bytes that the inner codec writes as a
 //   whole, for example one character, a numeric character reference,
 //   or an escape sequence.
-// - Held bytes (`in_held`): an incomplete input atomic unit at the end
-//   of an input. Only the encoder holds bytes. A decoder keeps a split
-//   byte sequence inside the `encoding_rs` decoder.
+// - Partial unit (`in_partial_unit`): an incomplete input atomic unit
+//   at the end of an input. Only the encoder keeps a partial unit. A
+//   decoder keeps a split byte sequence inside the `encoding_rs`
+//   decoder.
 // - Staged bytes (`out_staged`): output that the inner codec wrote, but
 //   that did not fit into the output of the caller.
 //
-// Why the adapter needs held and staged bytes
+// Why the adapter needs the partial unit and the staged bytes
 //
 // To fulfill the `Codec` contract, the adapter must accept the input
 // and the output split at any byte. The inner codec cannot accept
 // every split:
 //
 // - The encoder reads `&str`. An input can end inside a UTF-8
-//   character. The adapter holds these bytes until the next input
-//   completes the character.
+//   character. The adapter keeps these bytes as the partial unit until
+//   the next input completes the character.
 // - The inner codec writes only whole output atomic units. If the next
 //   output atomic unit does not fit, the inner codec stops, even if
 //   some bytes of output are free. With a small output, it makes no
@@ -50,13 +51,13 @@ use crate::{Codec, DrainCodec, DrainProgress, Error, ErrorKind, Progress, Transf
 //
 // Data flow
 //
-//   input --+-- completes the held unit --> inner codec --> staging --> output
+//   input --+-- completes the partial unit --> inner codec --> staging --> output
 //           |
-//           +-- the rest ------------------> inner codec -------------> output
-//           |                                     |
-//           |                                     +-- overflow --> staging
+//           +-- the rest ---------------------> inner codec -------------> output
+//           |                                        |
+//           |                                        +-- overflow --> staging
 //           |
-//           +-- incomplete unit at the end --> held
+//           +-- incomplete unit at the end --> partial unit
 //
 // One call
 //
@@ -65,25 +66,25 @@ use crate::{Codec, DrainCodec, DrainProgress, Error, ErrorKind, Progress, Transf
 //
 // 1. Write the staged bytes. If they do not all fit, report
 //    `OutputFilled` with nothing consumed.
-// 2. If bytes are held, take bytes from the input to complete the
-//    input atomic unit. Convert the unit into the staging buffer, then
-//    write the staged bytes. If the input ends before the unit is
-//    complete, the held bytes take all of the input.
+// 2. If there is a partial unit, take bytes from the input to complete
+//    it. Convert the unit into the staging buffer, then write the
+//    staged bytes. If the input ends before the unit is complete, the
+//    partial unit takes all of the input.
 // 3. Convert the rest of the input into the output. If the next output
 //    atomic unit does not fit into the rest of the output, convert into
 //    the staging buffer, and write what fits.
-// 4. Hold an incomplete character at the end of the input. Other bytes
-//    that are not valid UTF-8 give an error.
+// 4. Keep an incomplete character at the end of the input as the
+//    partial unit. Other bytes that are not valid UTF-8 give an error.
 //
-// The held input atomic unit always goes into the staging buffer,
+// The completed partial unit always goes into the staging buffer,
 // never into the output. Step 1 empties the staging buffer, and the
 // output for one input atomic unit always fits into it. Thus between
-// calls, the held bytes are never a complete input atomic unit.
+// calls, the partial unit is never a complete input atomic unit.
 //
 // The end of the stream
 //
-// `finish` uses the same steps, with empty input and `last` set. A held
-// input atomic unit cannot complete any more: it is an error. Step 3
+// `finish` uses the same steps, with empty input and `last` set. A
+// partial unit cannot complete any more: it is an error. Step 3
 // calls the inner codec with `last`. The inner codec then writes the
 // output that it still keeps, such as U+FFFD for a truncated byte
 // sequence, or the ISO-2022-JP escape sequence back to ASCII. After
@@ -95,16 +96,16 @@ use crate::{Codec, DrainCodec, DrainProgress, Error, ErrorKind, Progress, Transf
 // The Shift_JIS encoder. "日" is E6 97 A5 in UTF-8, and 93 FA in
 // Shift_JIS. "a" is 61, "b" is 62.
 //
-//   Call  Input     Output size  Written  Result               Held  Staged
-//   1     61 E6     2            61       InputConsumed { 1 }  E6    -
-//   2     97 A5 62  1            93       OutputFilled { 2 }   -     FA
-//   3     62        2            FA 62    InputConsumed { 2 }  -     -
+//   Call  Input     Output size  Written  Result               Partial  Staged
+//   1     61 E6     2            61       InputConsumed { 1 }  E6       -
+//   2     97 A5 62  1            93       OutputFilled { 2 }   -        FA
+//   3     62        2            FA 62    InputConsumed { 2 }  -        -
 //
-// Call 1 converts "a" and holds the first byte of "日". Call 2
-// completes "日" with two bytes, and converts it into the staging
-// buffer. One byte fits into the output. The output is full, so "b" is
-// not consumed. Call 3 gets "b" again. It first writes the staged FA,
-// then converts "b".
+// Call 1 converts "a" and keeps the first byte of "日" as the partial
+// unit. Call 2 completes "日" with two bytes, and converts it into the
+// staging buffer. One byte fits into the output. The output is full,
+// so "b" is not consumed. Call 3 gets "b" again. It first writes the
+// staged FA, then converts "b".
 
 // ----
 // Error modes and subcodes
@@ -230,19 +231,20 @@ impl Staged {
 }
 
 // ----
-// Held input
+// Partial input unit
 // ----
 
 /// The bytes of an incomplete input unit at the end of an input. Only
-/// the encoder holds bytes: an incomplete UTF-8 character. A decoder
-/// keeps a split byte sequence inside the `encoding_rs` decoder.
+/// the encoder keeps a partial unit: an incomplete UTF-8 character. A
+/// decoder keeps a split byte sequence inside the `encoding_rs`
+/// decoder.
 #[derive(Debug, Clone)]
-struct Held {
+struct PartialUnit {
     buf: [u8; 4],
     len: usize,
 }
 
-impl Held {
+impl PartialUnit {
     const fn new() -> Self {
         Self {
             buf: [0; 4],
@@ -254,13 +256,13 @@ impl Held {
         &self.buf[..self.len]
     }
 
-    /// Replace the held bytes with `bytes`. At most 4 bytes.
+    /// Replace the bytes with `bytes`. At most 4 bytes.
     fn set(&mut self, bytes: &[u8]) {
         self.buf[..bytes.len()].copy_from_slice(bytes);
         self.len = bytes.len();
     }
 
-    /// Add a byte. The held bytes must be fewer than 4.
+    /// Add a byte. The unit must have fewer than 4 bytes.
     fn push(&mut self, byte: u8) {
         self.buf[self.len] = byte;
         self.len += 1;
@@ -581,10 +583,10 @@ fn check_input_empty(consumed: usize, input_len: usize, written: usize) -> Resul
 ///
 /// # Invariants
 ///
-/// - After a call that did not fail, `in_held` is empty or holds an
-///   incomplete unit. It never holds a complete unit.
-/// - Only the encoder holds bytes. For the decoder, `in_held` is always
-///   empty.
+/// - Between calls, `in_partial_unit` is empty or holds an incomplete
+///   unit. It never holds a complete unit, also not after an error.
+/// - Only the encoder keeps a partial unit. For the decoder,
+///   `in_partial_unit` is always empty.
 /// - After a call that reported `InputConsumed` or `Done`, the staging
 ///   buffer is empty.
 /// - `convert` writes into the staging buffer only when it is empty.
@@ -601,7 +603,7 @@ struct Adapter<C> {
     /// `output`. If it went into `output`, a full output could leave a
     /// complete unit here. Then `process` and `finish` would need extra
     /// cases for it.
-    in_held: Held,
+    in_partial_unit: PartialUnit,
     phase: FinishPhase,
     /// The inner codec reported the end of the stream. Do not call it
     /// again.
@@ -613,7 +615,7 @@ impl<C: Inner> Adapter<C> {
         Self {
             inner,
             out_staged: Staged::new(),
-            in_held: Held::new(),
+            in_partial_unit: PartialUnit::new(),
             phase: FinishPhase::Open,
             inner_finished: false,
         }
@@ -651,12 +653,12 @@ impl<C: Inner> Adapter<C> {
     /// The steps:
     ///
     /// 1. Write the staged bytes.
-    /// 2. Convert the held unit into the staging buffer, and write the
-    ///    staged bytes.
+    /// 2. Convert the partial unit into the staging buffer, and write
+    ///    the staged bytes.
     /// 3. Convert the rest of `input`. The output that does not fit goes
     ///    into the staging buffer.
-    /// 4. Hold an incomplete unit at the end of `input`, or fail on
-    ///    invalid input.
+    /// 4. Keep an incomplete unit at the end of `input` as the partial
+    ///    unit, or fail on invalid input.
     ///
     /// When `output` becomes full, the staged bytes stay for the next
     /// call, and the call ends. After an error, the staged bytes also
@@ -664,14 +666,14 @@ impl<C: Inner> Adapter<C> {
     ///
     /// Each `OutputFilled` result comes with a full `output`. Each
     /// `InputConsumed` result comes with all of `input` converted or
-    /// held.
+    /// kept in the partial unit.
     ///
     /// The counts in the result are relative to `input` and `output`.
-    /// `held_taken` counts the bytes of `input` that complete the held
-    /// unit.
+    /// `partial_taken` counts the bytes of `input` that complete the
+    /// partial unit.
     ///
     /// `finish` calls `convert` with empty `input` and `last` set. Then
-    /// step 2 only fails on an incomplete held unit, and step 4 does
+    /// step 2 only fails on an incomplete partial unit, and step 4 does
     /// nothing. Step 3 ends the stream of the inner codec and sets
     /// `inner_finished`. If the staged bytes do not fit, later `finish`
     /// calls only write them: step 3 does not call the inner codec again.
@@ -685,29 +687,29 @@ impl<C: Inner> Adapter<C> {
         };
 
         //
-        // Convert the held unit
+        // Convert the partial unit
         //
-        let mut held_taken = 0;
-        if self.in_held.len > 0 {
+        let mut partial_taken = 0;
+        if self.in_partial_unit.len > 0 {
             let Some(t) = self
-                .complete_atomic_unit_in_held(input, last)
+                .complete_partial_unit(input, last)
                 .map_err(|e| shift_error(e, 0, written))?
             else {
-                // The held unit took all of `input`.
+                // The partial unit took all of `input`.
                 return Ok(Progress::InputConsumed { written });
             };
-            held_taken = t;
+            partial_taken = t;
 
             // The unit goes into the staging buffer, not into `output`:
-            // see `in_held`. The step is never the last one: the rest of
-            // the input follows.
-            let (unit, _) = C::split(self.in_held.bytes());
+            // see `in_partial_unit`. The step is never the last one: the
+            // rest of the input follows.
+            let (unit, _) = C::split(self.in_partial_unit.bytes());
             let unit_len = unit.len();
             let step = step_into_staged(&mut self.inner, unit, false, &mut self.out_staged);
             let whole = step.counts.consumed == unit_len;
-            if whole {
-                self.in_held.len = 0;
-            }
+            // Also after an error: a complete unit must not stay in
+            // `in_partial_unit`.
+            self.in_partial_unit.len = 0;
             match step.stop {
                 InnerStop::InputEmpty => {}
                 // One unit fits into the empty staging buffer.
@@ -726,7 +728,7 @@ impl<C: Inner> Adapter<C> {
                     return Err(error(
                         kind,
                         codec_subcode,
-                        if whole { held_taken } else { 0 },
+                        if whole { partial_taken } else { 0 },
                         written,
                     ));
                 }
@@ -737,7 +739,7 @@ impl<C: Inner> Adapter<C> {
             else {
                 // `output` is full, and staged bytes are left.
                 return Ok(Progress::OutputFilled {
-                    consumed: held_taken,
+                    consumed: partial_taken,
                 });
             };
             written += drained;
@@ -746,7 +748,7 @@ impl<C: Inner> Adapter<C> {
         //
         // Convert the rest of the input
         //
-        let (rest, tail) = C::split(&input[held_taken..]);
+        let (rest, tail) = C::split(&input[partial_taken..]);
         let rest_len = rest.len();
         // Without `last`, empty input has nothing to convert. With
         // `last`, call the inner codec once to end its stream, and
@@ -756,7 +758,7 @@ impl<C: Inner> Adapter<C> {
             // codec cannot write.
             if written == output.len() {
                 return Ok(Progress::OutputFilled {
-                    consumed: held_taken,
+                    consumed: partial_taken,
                 });
             }
             let progress = inner_step(
@@ -766,7 +768,7 @@ impl<C: Inner> Adapter<C> {
                 last,
                 &mut self.out_staged,
             )
-            .map_err(|e| shift_error(e, held_taken, written))?;
+            .map_err(|e| shift_error(e, partial_taken, written))?;
             // With `last`, a call of `inner_step` that did not fail
             // ended the stream of the inner codec, even if staged bytes
             // are left.
@@ -777,58 +779,44 @@ impl<C: Inner> Adapter<C> {
                 Progress::InputConsumed { written: w } => written += w,
                 Progress::OutputFilled { consumed } => {
                     return Ok(Progress::OutputFilled {
-                        consumed: held_taken + consumed,
+                        consumed: partial_taken + consumed,
                     });
                 }
             }
         }
 
         //
-        // Hold an incomplete unit, or fail
+        // Keep an incomplete unit, or fail
         //
         match tail {
             // All of `input` is converted.
             Tail::Empty => Ok(Progress::InputConsumed { written }),
-            // All of `input` is converted or held.
+            // All of `input` is converted or kept in the partial unit.
             Tail::Incomplete(bytes) => {
-                self.in_held.set(bytes);
+                self.in_partial_unit.set(bytes);
                 Ok(Progress::InputConsumed { written })
             }
             Tail::Invalid => Err(error(
                 ErrorKind::CorruptStream,
                 C::SUBCODE_INVALID,
-                held_taken + rest_len,
+                partial_taken + rest_len,
                 written,
             )),
         }
     }
 
-    /// Complete the held input atomic unit with bytes from `input`.
+    /// Complete the partial unit with bytes from `input`.
     ///
     /// Return the number of bytes taken from `input`. Return `None` if
-    /// `input` ends before the unit is complete. Then the unit holds all
-    /// of `input`.
-    fn complete_atomic_unit_in_held(
-        &mut self,
-        input: &[u8],
-        last: bool,
-    ) -> Result<Option<usize>, Error> {
+    /// `input` ends before the unit is complete. Then the partial unit
+    /// holds all of `input`.
+    fn complete_partial_unit(&mut self, input: &[u8], last: bool) -> Result<Option<usize>, Error> {
+        debug_assert!(
+            self.in_partial_unit.len > 0,
+            "complete_partial_unit: `in_partial_unit` should not be empty"
+        );
         let mut taken: usize = 0;
         loop {
-            match C::split(self.in_held.bytes()).1 {
-                Tail::Empty => break,
-                Tail::Incomplete(_) => {}
-                Tail::Invalid => {
-                    self.in_held.len = 0;
-                    // The byte that broke the unit is not consumed.
-                    return Err(error(
-                        ErrorKind::CorruptStream,
-                        C::SUBCODE_INVALID,
-                        taken.saturating_sub(1),
-                        0,
-                    ));
-                }
-            }
             let Some(&byte) = input.get(taken) else {
                 if last {
                     return Err(error(
@@ -840,10 +828,23 @@ impl<C: Inner> Adapter<C> {
                 }
                 return Ok(None);
             };
-            self.in_held.push(byte);
+            self.in_partial_unit.push(byte);
             taken += 1;
+            match C::split(self.in_partial_unit.bytes()).1 {
+                Tail::Empty => return Ok(Some(taken)),
+                Tail::Incomplete(_) => {}
+                Tail::Invalid => {
+                    self.in_partial_unit.len = 0;
+                    // The byte that broke the unit is not consumed.
+                    return Err(error(
+                        ErrorKind::CorruptStream,
+                        C::SUBCODE_INVALID,
+                        taken - 1,
+                        0,
+                    ));
+                }
+            }
         }
-        Ok(Some(taken))
     }
 }
 
@@ -1142,8 +1143,8 @@ impl FromUtf8AsCodec {
         &self.0.inner.encoder
     }
 
-    /// The inner encoder, by value. The staged output and a held
-    /// partial character are lost.
+    /// The inner encoder, by value. The staged output and a partial
+    /// character are lost.
     pub fn into_inner(self) -> Encoder {
         self.0.inner.encoder
     }
@@ -1172,8 +1173,8 @@ impl FromUtf8AsCodec {
 }
 
 impl DrainCodec for FromUtf8AsCodec {
-    /// Write the staged output. A held partial character stays: only
-    /// more input completes it.
+    /// Write the staged output. A partial character stays: only more
+    /// input completes it.
     fn flush(&mut self, output: &mut [u8]) -> Result<DrainProgress, Error> {
         self.0.flush(output)
     }
@@ -1585,7 +1586,7 @@ mod tests {
     }
 
     #[test]
-    fn encoder_completes_a_held_character_into_the_staging_buffer() {
+    fn encoder_completes_a_partial_character_into_the_staging_buffer() {
         let mut enc = FromUtf8AsCodec::new(SHIFT_JIS.new_encoder(), ErrorMode::Fatal);
         let mut out = [0u8; 64];
         // "日" is 0xE6 0x97 0xA5 in UTF-8, and 0x93 0xFA in Shift_JIS.
