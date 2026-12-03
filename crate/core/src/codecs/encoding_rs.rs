@@ -690,13 +690,48 @@ impl<C: Inner> Adapter<C> {
         let mut held_taken = 0;
         if self.in_held.len > 0 {
             let Some(t) = self
-                .convert_held(input, last)
+                .complete_atomic_unit_in_held(input, last)
                 .map_err(|e| shift_error(e, 0, written))?
             else {
                 // The held unit took all of `input`.
                 return Ok(Progress::InputConsumed { written });
             };
             held_taken = t;
+
+            // The unit goes into the staging buffer, not into `output`:
+            // see `in_held`. The step is never the last one: the rest of
+            // the input follows.
+            let (unit, _) = C::split(self.in_held.bytes());
+            let unit_len = unit.len();
+            let step = step_into_staged(&mut self.inner, unit, false, &mut self.out_staged);
+            let whole = step.counts.consumed == unit_len;
+            if whole {
+                self.in_held.len = 0;
+            }
+            match step.stop {
+                InnerStop::InputEmpty => {}
+                // One unit fits into the empty staging buffer.
+                InnerStop::NextDoesNotFit => {
+                    return Err(error(
+                        ErrorKind::ContractViolation,
+                        SUBCODE_NO_PROGRESS,
+                        0,
+                        written,
+                    ));
+                }
+                InnerStop::Failed {
+                    kind,
+                    codec_subcode,
+                } => {
+                    return Err(error(
+                        kind,
+                        codec_subcode,
+                        if whole { held_taken } else { 0 },
+                        written,
+                    ));
+                }
+            }
+
             let DrainProgress::Done { written: drained } =
                 self.out_staged.drain(&mut output[written..])
             else {
@@ -768,19 +803,16 @@ impl<C: Inner> Adapter<C> {
         }
     }
 
-    /// Complete the held unit with bytes from `input`, and convert it
-    /// into the staging buffer. The staging buffer must be empty.
-    ///
-    /// The unit goes into the staging buffer, not into `output`: see
-    /// `in_held`.
+    /// Complete the held input atomic unit with bytes from `input`.
     ///
     /// Return the number of bytes taken from `input`. Return `None` if
     /// `input` ends before the unit is complete. Then the unit holds all
     /// of `input`.
-    fn convert_held(&mut self, input: &[u8], last: bool) -> Result<Option<usize>, Error> {
-        //
-        // Complete the unit
-        //
+    fn complete_atomic_unit_in_held(
+        &mut self,
+        input: &[u8],
+        last: bool,
+    ) -> Result<Option<usize>, Error> {
         let mut taken: usize = 0;
         loop {
             match C::split(self.in_held.bytes()).1 {
@@ -811,33 +843,7 @@ impl<C: Inner> Adapter<C> {
             self.in_held.push(byte);
             taken += 1;
         }
-
-        //
-        // Convert the unit into the staging buffer
-        //
-
-        // The step is never the last one: the rest of the input follows.
-        let (unit, _) = C::split(self.in_held.bytes());
-        let unit_len = unit.len();
-        let step = step_into_staged(&mut self.inner, unit, false, &mut self.out_staged);
-        let whole = step.counts.consumed == unit_len;
-        if whole {
-            self.in_held.len = 0;
-        }
-        match step.stop {
-            InnerStop::InputEmpty => Ok(Some(taken)),
-            // One unit fits into the empty staging buffer.
-            InnerStop::NextDoesNotFit => Err(error(
-                ErrorKind::ContractViolation,
-                SUBCODE_NO_PROGRESS,
-                0,
-                0,
-            )),
-            InnerStop::Failed {
-                kind,
-                codec_subcode,
-            } => Err(error(kind, codec_subcode, if whole { taken } else { 0 }, 0)),
-        }
+        Ok(Some(taken))
     }
 }
 
