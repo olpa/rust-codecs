@@ -216,12 +216,6 @@ impl Staged {
         self.pos == self.len
     }
 
-    /// Drop the staged bytes.
-    fn clear(&mut self) {
-        self.pos = 0;
-        self.len = 0;
-    }
-
     /// Copy the staged bytes to the start of `out`. Return `Done` if all
     /// bytes fit, or `OutputFilled` if bytes are left.
     fn drain(&mut self, out: &mut [u8]) -> DrainProgress {
@@ -604,6 +598,9 @@ fn check_input_empty(consumed: usize, input_len: usize, written: usize) -> Resul
 ///   Step 1 of `convert` empties it, or the call ends.
 /// - After `inner_finished` is set, the adapter does not call the inner
 ///   codec again.
+/// - An error moves the stream forward. The adapter does not undo what
+///   the inner codec did: the staged bytes stay, and a partial unit that
+///   went into the inner codec is consumed.
 #[derive(Debug)]
 struct Adapter<C> {
     inner: C,
@@ -812,13 +809,6 @@ impl<C: Inner> Adapter<C> {
             self.in_partial_unit.len > 0,
             "complete_and_stage_partial_unit: `in_partial_unit` should not be empty"
         );
-        let original_len = self.in_partial_unit.len;
-        // After an error that reports no consumed input: keep the bytes
-        // from the earlier calls, and drop the staged output of the unit.
-        let rollback = move |adapter: &mut Self| {
-            adapter.in_partial_unit.len = original_len;
-            adapter.out_staged.clear();
-        };
 
         //
         // Complete the unit
@@ -859,39 +849,23 @@ impl<C: Inner> Adapter<C> {
         //
 
         // The step is never the last one: the rest of the input follows.
-        let unit_len = unit.len();
         let step = step_into_staged(&mut self.inner, unit, false, &mut self.out_staged);
+        // The unit is consumed, also after an error. The adapter does not
+        // undo what the inner codec did: see `Adapter`.
+        self.in_partial_unit.len = 0;
         match step.stop {
-            // `step_into_staged` checked that the inner codec read all of
-            // the unit.
-            InnerStop::InputEmpty => {
-                self.in_partial_unit.len = 0;
-                Ok(Some(taken))
-            }
+            InnerStop::InputEmpty => Ok(Some(taken)),
             // One unit fits into the empty staging buffer.
-            InnerStop::NextDoesNotFit => {
-                rollback(self);
-                Err(error(
-                    ErrorKind::ContractViolation,
-                    SUBCODE_NO_PROGRESS,
-                    0,
-                    0,
-                ))
-            }
+            InnerStop::NextDoesNotFit => Err(error(
+                ErrorKind::ContractViolation,
+                SUBCODE_NO_PROGRESS,
+                taken,
+                0,
+            )),
             InnerStop::Failed {
                 kind,
                 codec_subcode,
-            } => {
-                if step.counts.consumed == unit_len {
-                    // The inner codec read the unit, for example an
-                    // unmappable character.
-                    self.in_partial_unit.len = 0;
-                    Err(error(kind, codec_subcode, taken, 0))
-                } else {
-                    rollback(self);
-                    Err(error(kind, codec_subcode, 0, 0))
-                }
-            }
+            } => Err(error(kind, codec_subcode, taken, 0)),
         }
     }
 }
@@ -986,6 +960,9 @@ impl Inner for DecoderInner {
 /// bytes. The malformed bytes can start in an earlier input. To
 /// continue after the error, call `process` with the input after
 /// `consumed`.
+///
+/// After an error, the output that is not written yet stays. The next
+/// call writes it first.
 #[derive(Debug)]
 pub struct ToUtf8AsCodec(Adapter<DecoderInner>);
 
@@ -1172,6 +1149,11 @@ impl Inner for EncoderInner {
 ///   The `consumed` field counts the character. Call
 ///   [`unmappable`](Self::unmappable) to get it. To continue after the
 ///   error, call `process` with the input after `consumed`.
+///
+/// After an error, the output that is not written yet stays. For
+/// example, the ISO-2022-JP encoder can write an escape sequence before
+/// it reports an unmappable character. The next call writes this output
+/// first.
 #[derive(Debug)]
 pub struct FromUtf8AsCodec(Adapter<EncoderInner>);
 
