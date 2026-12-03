@@ -216,6 +216,12 @@ impl Staged {
         self.pos == self.len
     }
 
+    /// Drop the staged bytes.
+    fn clear(&mut self) {
+        self.pos = 0;
+        self.len = 0;
+    }
+
     /// Copy the staged bytes to the start of `out`. Return `Done` if all
     /// bytes fit, or `OutputFilled` if bytes are left.
     fn drain(&mut self, out: &mut [u8]) -> DrainProgress {
@@ -806,6 +812,13 @@ impl<C: Inner> Adapter<C> {
             self.in_partial_unit.len > 0,
             "complete_and_stage_partial_unit: `in_partial_unit` should not be empty"
         );
+        let original_len = self.in_partial_unit.len;
+        // After an error that reports no consumed input: keep the bytes
+        // from the earlier calls, and drop the staged output of the unit.
+        let rollback = move |adapter: &mut Self| {
+            adapter.in_partial_unit.len = original_len;
+            adapter.out_staged.clear();
+        };
 
         //
         // Complete the unit
@@ -848,23 +861,37 @@ impl<C: Inner> Adapter<C> {
         // The step is never the last one: the rest of the input follows.
         let unit_len = unit.len();
         let step = step_into_staged(&mut self.inner, unit, false, &mut self.out_staged);
-        let whole = step.counts.consumed == unit_len;
-        // Also after an error: a complete unit must not stay in
-        // `in_partial_unit`.
-        self.in_partial_unit.len = 0;
         match step.stop {
-            InnerStop::InputEmpty => Ok(Some(taken)),
+            // `step_into_staged` checked that the inner codec read all of
+            // the unit.
+            InnerStop::InputEmpty => {
+                self.in_partial_unit.len = 0;
+                Ok(Some(taken))
+            }
             // One unit fits into the empty staging buffer.
-            InnerStop::NextDoesNotFit => Err(error(
-                ErrorKind::ContractViolation,
-                SUBCODE_NO_PROGRESS,
-                0,
-                0,
-            )),
+            InnerStop::NextDoesNotFit => {
+                rollback(self);
+                Err(error(
+                    ErrorKind::ContractViolation,
+                    SUBCODE_NO_PROGRESS,
+                    0,
+                    0,
+                ))
+            }
             InnerStop::Failed {
                 kind,
                 codec_subcode,
-            } => Err(error(kind, codec_subcode, if whole { taken } else { 0 }, 0)),
+            } => {
+                if step.counts.consumed == unit_len {
+                    // The inner codec read the unit, for example an
+                    // unmappable character.
+                    self.in_partial_unit.len = 0;
+                    Err(error(kind, codec_subcode, taken, 0))
+                } else {
+                    rollback(self);
+                    Err(error(kind, codec_subcode, 0, 0))
+                }
+            }
         }
     }
 }
