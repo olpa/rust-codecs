@@ -539,6 +539,11 @@ fn inner_step<C: Inner>(
     //
     // Write the staged bytes
     //
+    // The staging buffer can be empty. For example, with `last`, the
+    // inner codec can have no final output.
+    if staged.is_empty() {
+        return Ok(Progress::InputConsumed { written });
+    }
     match staged.drain(&mut output[written..]) {
         DrainProgress::OutputFilled => Ok(Progress::OutputFilled { consumed }),
         // After the checks above, the inner codec reported `InputEmpty`.
@@ -653,7 +658,7 @@ impl<C: Inner> Adapter<C> {
     /// The steps:
     ///
     /// 1. Write the staged bytes.
-    /// 2. Convert the partial unit into the staging buffer, and write
+    /// 2. Convert the partial unit into the staging buffer. Then write
     ///    the staged bytes.
     /// 3. Convert the rest of `input`. The output that does not fit goes
     ///    into the staging buffer.
@@ -681,10 +686,14 @@ impl<C: Inner> Adapter<C> {
         //
         // Write the staged bytes
         //
-        let DrainProgress::Done { mut written } = self.out_staged.drain(output) else {
-            // `output` is full, and staged bytes are left.
-            return Ok(Progress::OutputFilled { consumed: 0 });
-        };
+        let mut written = 0;
+        if !self.out_staged.is_empty() {
+            let DrainProgress::Done { written: drained } = self.out_staged.drain(output) else {
+                // `output` is full, and staged bytes are left.
+                return Ok(Progress::OutputFilled { consumed: 0 });
+            };
+            written = drained;
+        }
 
         //
         // Convert the partial unit
@@ -692,48 +701,22 @@ impl<C: Inner> Adapter<C> {
         let mut partial_taken = 0;
         if self.in_partial_unit.len > 0 {
             let Some(t) = self
-                .complete_partial_unit(input, last)
+                .complete_and_stage_partial_unit(input, last)
                 .map_err(|e| shift_error(e, 0, written))?
             else {
                 // The partial unit took all of `input`.
                 return Ok(Progress::InputConsumed { written });
             };
             partial_taken = t;
+        }
 
-            // The unit goes into the staging buffer, not into `output`:
-            // see `in_partial_unit`. The step is never the last one: the
-            // rest of the input follows.
-            let (unit, _) = C::split(self.in_partial_unit.bytes());
-            let unit_len = unit.len();
-            let step = step_into_staged(&mut self.inner, unit, false, &mut self.out_staged);
-            let whole = step.counts.consumed == unit_len;
-            // Also after an error: a complete unit must not stay in
-            // `in_partial_unit`.
-            self.in_partial_unit.len = 0;
-            match step.stop {
-                InnerStop::InputEmpty => {}
-                // One unit fits into the empty staging buffer.
-                InnerStop::NextDoesNotFit => {
-                    return Err(error(
-                        ErrorKind::ContractViolation,
-                        SUBCODE_NO_PROGRESS,
-                        0,
-                        written,
-                    ));
-                }
-                InnerStop::Failed {
-                    kind,
-                    codec_subcode,
-                } => {
-                    return Err(error(
-                        kind,
-                        codec_subcode,
-                        if whole { partial_taken } else { 0 },
-                        written,
-                    ));
-                }
-            }
+        //
+        // Write the staged bytes of the partial unit
+        //
 
+        // Step 1 emptied the staging buffer, so the staged bytes here
+        // come from the partial unit.
+        if !self.out_staged.is_empty() {
             let DrainProgress::Done { written: drained } =
                 self.out_staged.drain(&mut output[written..])
             else {
@@ -805,18 +788,30 @@ impl<C: Inner> Adapter<C> {
         }
     }
 
-    /// Complete the partial unit with bytes from `input`.
+    /// Complete the partial unit with bytes from `input`, and convert it
+    /// into the staging buffer. The staging buffer must be empty.
+    ///
+    /// The unit goes into the staging buffer, not into `output`: see
+    /// `in_partial_unit`.
     ///
     /// Return the number of bytes taken from `input`. Return `None` if
     /// `input` ends before the unit is complete. Then the partial unit
     /// holds all of `input`.
-    fn complete_partial_unit(&mut self, input: &[u8], last: bool) -> Result<Option<usize>, Error> {
+    fn complete_and_stage_partial_unit(
+        &mut self,
+        input: &[u8],
+        last: bool,
+    ) -> Result<Option<usize>, Error> {
         debug_assert!(
             self.in_partial_unit.len > 0,
-            "complete_partial_unit: `in_partial_unit` should not be empty"
+            "complete_and_stage_partial_unit: `in_partial_unit` should not be empty"
         );
+
+        //
+        // Complete the unit
+        //
         let mut taken: usize = 0;
-        loop {
+        let unit = loop {
             let Some(&byte) = input.get(taken) else {
                 if last {
                     return Err(error(
@@ -830,10 +825,10 @@ impl<C: Inner> Adapter<C> {
             };
             self.in_partial_unit.push(byte);
             taken += 1;
-            match C::split(self.in_partial_unit.bytes()).1 {
-                Tail::Empty => return Ok(Some(taken)),
-                Tail::Incomplete(_) => {}
-                Tail::Invalid => {
+            match C::split(self.in_partial_unit.bytes()) {
+                (unit, Tail::Empty) => break unit,
+                (_, Tail::Incomplete(_)) => {}
+                (_, Tail::Invalid) => {
                     self.in_partial_unit.len = 0;
                     // The byte that broke the unit is not consumed.
                     return Err(error(
@@ -844,6 +839,32 @@ impl<C: Inner> Adapter<C> {
                     ));
                 }
             }
+        };
+
+        //
+        // Convert the unit into the staging buffer
+        //
+
+        // The step is never the last one: the rest of the input follows.
+        let unit_len = unit.len();
+        let step = step_into_staged(&mut self.inner, unit, false, &mut self.out_staged);
+        let whole = step.counts.consumed == unit_len;
+        // Also after an error: a complete unit must not stay in
+        // `in_partial_unit`.
+        self.in_partial_unit.len = 0;
+        match step.stop {
+            InnerStop::InputEmpty => Ok(Some(taken)),
+            // One unit fits into the empty staging buffer.
+            InnerStop::NextDoesNotFit => Err(error(
+                ErrorKind::ContractViolation,
+                SUBCODE_NO_PROGRESS,
+                0,
+                0,
+            )),
+            InnerStop::Failed {
+                kind,
+                codec_subcode,
+            } => Err(error(kind, codec_subcode, if whole { taken } else { 0 }, 0)),
         }
     }
 }
