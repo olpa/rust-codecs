@@ -317,6 +317,9 @@ impl InnerStep {
 /// The input of an inner codec: bytes for a decoder, UTF-8 text for an
 /// encoder.
 trait Input {
+    /// The empty input.
+    fn empty() -> &'static Self;
+
     fn len(&self) -> usize;
 
     /// The input from `offset`. `None` if `offset` is not a valid start.
@@ -324,6 +327,10 @@ trait Input {
 }
 
 impl Input for [u8] {
+    fn empty() -> &'static Self {
+        &[]
+    }
+
     fn len(&self) -> usize {
         self.len()
     }
@@ -334,6 +341,10 @@ impl Input for [u8] {
 }
 
 impl Input for str {
+    fn empty() -> &'static Self {
+        ""
+    }
+
     fn len(&self) -> usize {
         self.len()
     }
@@ -360,7 +371,7 @@ enum Tail<'a> {
 /// `encoding_rs` decoder or encoder, with its error mode.
 trait Inner {
     /// What the inner codec reads.
-    type Input: Input + ?Sized;
+    type Input: Input + ?Sized + 'static;
 
     /// The subcode of the error for a [`Tail::Invalid`].
     const SUBCODE_INVALID: usize;
@@ -790,8 +801,12 @@ impl<C: Inner> Adapter<C> {
         if !self.inner_finished {
             // The final output is small. It always goes into the empty
             // staging buffer, also when `output` is full.
-            let (no_input, _) = C::split(&[]);
-            let step = step_into_staged(&mut self.inner, no_input, true, &mut self.out_staged);
+            let step = step_into_staged(
+                &mut self.inner,
+                C::Input::empty(),
+                true,
+                &mut self.out_staged,
+            );
             match step.stop {
                 InnerStop::InputEmpty => {}
                 InnerStop::NextDoesNotFit => {
