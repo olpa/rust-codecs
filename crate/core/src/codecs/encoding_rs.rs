@@ -442,7 +442,7 @@ fn step_into_staged<C: Inner>(
 /// The result has the guarantees of [`Codec::process`]: `input` is
 /// fully consumed, or `output` is fully filled. Staged bytes can be
 /// left only when `output` is full.
-fn convert_into_output<C: Inner>(
+fn convert_into_output_and_staged<C: Inner>(
     inner: &mut C,
     input: &C::Input,
     output: &mut [u8],
@@ -450,15 +450,15 @@ fn convert_into_output<C: Inner>(
 ) -> Result<Progress, Error> {
     debug_assert!(
         !output.is_empty(),
-        "convert_into_output: `output` should not be empty"
+        "convert_into_output_and_staged: `output` should not be empty"
     );
     debug_assert!(
         input.len() > 0,
-        "convert_into_output: `input` should not be empty"
+        "convert_into_output_and_staged: `input` should not be empty"
     );
     debug_assert!(
         staged.is_empty(),
-        "convert_into_output: `staged` should be empty"
+        "convert_into_output_and_staged: `staged` should be empty"
     );
     let input_len = input.len();
 
@@ -683,14 +683,14 @@ impl<C: Inner> Adapter<C> {
         let (rest, tail) = C::split(&input[partial_taken..]);
         let rest_len = rest.len();
         if rest_len > 0 {
-            // `convert_into_output` needs room in `output`. Steps 1 and 2
-            // can fill `output` exactly.
+            // `convert_into_output_and_staged` needs room in `output`.
+            // Steps 1 and 2 can fill `output` exactly.
             if written == output.len() {
                 return Ok(Progress::OutputFilled {
                     consumed: partial_taken,
                 });
             }
-            let progress = convert_into_output(
+            let progress = convert_into_output_and_staged(
                 &mut self.inner,
                 rest,
                 &mut output[written..],
