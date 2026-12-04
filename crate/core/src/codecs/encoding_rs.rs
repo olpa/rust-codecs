@@ -623,27 +623,16 @@ impl<C: Inner> Adapter<C> {
 
     /// Convert `input` into `output`.
     ///
-    /// The steps:
-    ///
     /// 1. Write the staged bytes.
-    /// 2. Convert the partial unit into the staging buffer. Then write
-    ///    the staged bytes.
+    /// 2. Complete the partial unit and convert it into the staging
+    ///    buffer. Then write the staged bytes.
     /// 3. Convert the rest of `input`. The output that does not fit goes
     ///    into the staging buffer.
     /// 4. Keep an incomplete unit at the end of `input` as the partial
     ///    unit, or fail on invalid input.
     ///
-    /// When `output` becomes full, the staged bytes stay for the next
-    /// call, and the call ends. After an error, the staged bytes also
-    /// stay.
-    ///
-    /// Each `OutputFilled` result comes with a full `output`. Each
-    /// `InputConsumed` result comes with all of `input` converted or
-    /// kept in the partial unit.
-    ///
-    /// The counts in the result are relative to `input` and `output`.
-    /// `partial_taken` counts the bytes of `input` that complete the
-    /// partial unit.
+    /// After the call, the adapter can keep bytes for the next calls: the
+    /// partial unit, and the staged bytes that did not fit into `output`.
     fn process(&mut self, input: &[u8], output: &mut [u8]) -> Result<Progress, Error> {
         self.inner.start_call();
         self.phase.check_open()?;
@@ -654,7 +643,6 @@ impl<C: Inner> Adapter<C> {
         let mut written = 0;
         if !self.out_staged.is_empty() {
             let DrainProgress::Done { written: drained } = self.out_staged.drain(output) else {
-                // `output` is full, and staged bytes are left.
                 return Ok(Progress::OutputFilled { consumed: 0 });
             };
             written = drained;
@@ -669,7 +657,6 @@ impl<C: Inner> Adapter<C> {
                 .complete_and_stage_partial_unit(input)
                 .map_err(|e| shift_error(e, 0, written))?
             else {
-                // The partial unit took all of `input`.
                 return Ok(Progress::InputConsumed { written });
             };
             partial_taken = t;
@@ -678,9 +665,6 @@ impl<C: Inner> Adapter<C> {
         //
         // Write the staged bytes of the partial unit
         //
-
-        // Step 1 emptied the staging buffer, so the staged bytes here
-        // come from the partial unit.
         if !self.out_staged.is_empty() {
             let DrainProgress::Done { written: drained } =
                 self.out_staged.drain(&mut output[written..])
@@ -699,8 +683,8 @@ impl<C: Inner> Adapter<C> {
         let (rest, tail) = C::split(&input[partial_taken..]);
         let rest_len = rest.len();
         if rest_len > 0 {
-            // Steps 1 and 2 can fill `output` exactly. Then the inner
-            // codec cannot write.
+            // `convert_into_output` needs room in `output`. Steps 1 and 2
+            // can fill `output` exactly.
             if written == output.len() {
                 return Ok(Progress::OutputFilled {
                     consumed: partial_taken,
@@ -729,7 +713,8 @@ impl<C: Inner> Adapter<C> {
         match tail {
             // All of `input` is converted.
             Tail::Empty => Ok(Progress::InputConsumed { written }),
-            // All of `input` is converted or kept in the partial unit.
+            // Keep the incomplete unit until the next input completes it. Its
+            // bytes count as consumed: the caller does not send them again.
             Tail::Incomplete(bytes) => {
                 self.in_partial_unit.set(bytes);
                 Ok(Progress::InputConsumed { written })
