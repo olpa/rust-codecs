@@ -392,15 +392,24 @@ trait Inner {
     fn start_call(&mut self) {}
 }
 
-/// Call the inner codec once, with the staging buffer as the output.
-/// `staged` must be empty. The counts of the result are relative to
-/// `src`, and `written` counts the staged bytes.
+/// If the output of the caller has no room for a whole output atomic
+/// unit, the staging buffer gives the inner codec this room, so that
+/// the caller makes progress.
+///
+/// - `staged` must be empty.
+/// - `last` is the `last` flag of `encoding_rs`: the end of the stream.
+/// - The counts of the result are relative to `src`, and `written`
+///   counts the staged bytes.
 fn step_into_staged<C: Inner>(
     inner: &mut C,
     src: &C::Input,
     last: bool,
     staged: &mut Staged,
 ) -> InnerStep {
+    debug_assert!(
+        staged.is_empty(),
+        "step_into_staged: `staged` should be empty"
+    );
     let step = inner.step(src, &mut staged.buf, last);
     let TransferCounts { consumed, written } = step.counts;
     if let Err(e) = check_counts(step.counts, src.len(), STAGING_LEN) {
