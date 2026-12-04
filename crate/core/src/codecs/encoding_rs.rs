@@ -90,8 +90,8 @@ use crate::{Codec, DrainCodec, DrainProgress, Error, ErrorKind, Progress, Transf
 // 3. Call the inner codec with empty input and `last` set. The inner
 //    codec then writes the output that it still keeps, such as U+FFFD
 //    for a truncated byte sequence, or the ISO-2022-JP escape sequence
-//    back to ASCII. The output that does not fit goes into the staging
-//    buffer, as in step 3 of `process`.
+//    back to ASCII. This output is small. It goes into the empty
+//    staging buffer, and then into the output.
 //
 // After step 3, the adapter does not call the inner codec again. Later
 // `finish` calls only write the staged bytes.
@@ -414,18 +414,6 @@ fn step_into_staged<C: Inner>(
 /// with the staging buffer. Then it writes the staged bytes into
 /// `output`. The staged bytes that do not fit stay in `staged`.
 ///
-/// `input` can be empty. At the end of the stream, `finish` calls the
-/// inner codec with empty input and `last` set. The inner codec then
-/// writes the output that it still holds, such as U+FFFD for a
-/// truncated byte sequence, or the ISO-2022-JP escape sequence back to
-/// ASCII. It reports `InputEmpty` only after it wrote all of that
-/// output.
-///
-/// With `last`, a call that does not fail ends the stream of the inner
-/// codec. The final output is small, and it must fit into the empty
-/// staging buffer. Thus the function goes on into the staging buffer
-/// even if `output` is full.
-///
 /// The result has the guarantees of [`Codec::process`]:
 /// `InputConsumed` comes with all of `input` read, and `OutputFilled`
 /// comes with a full `output`. Staged bytes can be left only with
@@ -440,34 +428,33 @@ fn step_into_staged<C: Inner>(
 ///
 /// - `output` must not be empty. With no room, the inner codec cannot
 ///   write, and the caller must not call this function.
+/// - `input` must not be empty. With no input, there is nothing to
+///   convert.
 /// - `staged` must be empty.
-/// - With `last`, `input` must be empty.
-fn inner_step<C: Inner>(
+fn convert_into_output<C: Inner>(
     inner: &mut C,
     input: &C::Input,
     output: &mut [u8],
-    last: bool,
     staged: &mut Staged,
 ) -> Result<Progress, Error> {
     debug_assert!(
         !output.is_empty(),
-        "inner_step: `output` should not be empty"
+        "convert_into_output: `output` should not be empty"
     );
-    debug_assert!(staged.is_empty(), "inner_step: `staged` should be empty");
-    if last {
-        debug_assert!(
-            input.len() == 0,
-            "inner_step: with `last=true`, `input` should be empty"
-        );
-    }
-    // `input` can be empty, see the function comment. Thus no:
-    // debug_assert!(input.len() > 0);
+    debug_assert!(
+        input.len() > 0,
+        "convert_into_output: `input` should not be empty"
+    );
+    debug_assert!(
+        staged.is_empty(),
+        "convert_into_output: `staged` should be empty"
+    );
     let input_len = input.len();
 
     //
     // Convert into the output
     //
-    let direct = inner.step(input, output, last);
+    let direct = inner.step(input, output, false);
     let TransferCounts { consumed, written } = direct.counts;
     check_counts(direct.counts, input_len, output.len())?;
     match direct.stop {
@@ -480,8 +467,7 @@ fn inner_step<C: Inner>(
             codec_subcode,
         } => return Err(error(kind, codec_subcode, consumed, written)),
         InnerStop::NextDoesNotFit => {
-            // With `last`, end the stream in the staging buffer.
-            if written == output.len() && !last {
+            if written == output.len() {
                 return Ok(Progress::OutputFilled { consumed });
             }
         }
@@ -491,8 +477,7 @@ fn inner_step<C: Inner>(
     // Convert into the staging buffer
     //
 
-    // The next output unit does not fit into the rest of `output`, or
-    // `last` is set.
+    // The next output unit does not fit into the rest of `output`.
 
     // `tail` should not fail:
     //
@@ -508,7 +493,7 @@ fn inner_step<C: Inner>(
             written,
         ));
     };
-    let refill = step_into_staged(inner, rest, last, staged);
+    let refill = step_into_staged(inner, rest, false, staged);
     // The counts of `refill` are relative to `rest`. Its `written`
     // counts staged bytes, not bytes in `output`. Thus only `consumed`
     // adds up.
@@ -516,14 +501,6 @@ fn inner_step<C: Inner>(
     match refill.stop {
         InnerStop::InputEmpty => {}
         InnerStop::NextDoesNotFit => {
-            if last {
-                return Err(error(
-                    ErrorKind::ContractViolation,
-                    SUBCODE_END_TOO_LONG,
-                    consumed,
-                    written,
-                ));
-            }
             // A unit that did not fit into the rest of `output` must be
             // longer than the rest.
             if staged.len <= output.len() - written {
@@ -544,8 +521,8 @@ fn inner_step<C: Inner>(
     //
     // Write the staged bytes
     //
-    // The staging buffer can be empty. For example, with `last`, the
-    // inner codec can have no final output.
+    // The staging buffer can be empty. For example, the decoder can
+    // keep the rest of the input inside, and write nothing.
     if staged.is_empty() {
         return Ok(Progress::InputConsumed { written });
     }
@@ -719,11 +696,10 @@ impl<C: Inner> Adapter<C> {
                     consumed: partial_taken,
                 });
             }
-            let progress = inner_step(
+            let progress = convert_into_output(
                 &mut self.inner,
                 rest,
                 &mut output[written..],
-                false,
                 &mut self.out_staged,
             )
             .map_err(|e| shift_error(e, partial_taken, written))?;
@@ -768,8 +744,8 @@ impl<C: Inner> Adapter<C> {
     ///
     /// 1. Write the staged bytes.
     /// 2. Fail on a partial unit.
-    /// 3. End the stream of the inner codec, once. The output that does
-    ///    not fit goes into the staging buffer.
+    /// 3. End the stream of the inner codec, once, into the staging
+    ///    buffer. Then write the staged bytes.
     ///
     /// When `output` becomes full, the staged bytes stay for the next
     /// call, and the call ends. Later `finish` calls only write them:
@@ -812,27 +788,38 @@ impl<C: Inner> Adapter<C> {
         // End the stream of the inner codec
         //
         if !self.inner_finished {
-            // Step 1 can fill `output` exactly. Then the inner codec
-            // cannot write.
-            if written == output.len() {
-                return Ok(DrainProgress::OutputFilled);
-            }
+            // The final output is small. It always goes into the empty
+            // staging buffer, also when `output` is full.
             let (no_input, _) = C::split(&[]);
-            let progress = inner_step(
-                &mut self.inner,
-                no_input,
-                &mut output[written..],
-                true,
-                &mut self.out_staged,
-            )
-            .map_err(|e| shift_error(e, 0, written))?;
-            // A call of `inner_step` with `last` that did not fail ended
-            // the stream of the inner codec, even if staged bytes are
-            // left.
+            let step = step_into_staged(&mut self.inner, no_input, true, &mut self.out_staged);
+            match step.stop {
+                InnerStop::InputEmpty => {}
+                InnerStop::NextDoesNotFit => {
+                    return Err(error(
+                        ErrorKind::ContractViolation,
+                        SUBCODE_END_TOO_LONG,
+                        0,
+                        written,
+                    ));
+                }
+                InnerStop::Failed {
+                    kind,
+                    codec_subcode,
+                } => return Err(error(kind, codec_subcode, 0, written)),
+            }
             self.inner_finished = true;
-            match progress {
-                Progress::InputConsumed { written: w } => written += w,
-                Progress::OutputFilled { .. } => return Ok(DrainProgress::OutputFilled),
+
+            //
+            // Write the final output
+            //
+            if !self.out_staged.is_empty() {
+                let DrainProgress::Done { written: drained } =
+                    self.out_staged.drain(&mut output[written..])
+                else {
+                    // `output` is full, and staged bytes are left.
+                    return Ok(DrainProgress::OutputFilled);
+                };
+                written += drained;
             }
         }
 
