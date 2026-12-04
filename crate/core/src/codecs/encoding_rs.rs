@@ -829,9 +829,6 @@ impl<C: Inner> Adapter<C> {
     /// Complete the partial unit with bytes from `input`, and convert it
     /// into the staging buffer. The staging buffer must be empty.
     ///
-    /// The unit goes into the staging buffer, not into `output`: see
-    /// `in_partial_unit`.
-    ///
     /// Return the number of bytes taken from `input`. Return `None` if
     /// `input` ends before the unit is complete. Then the partial unit
     /// holds all of `input`.
@@ -842,7 +839,7 @@ impl<C: Inner> Adapter<C> {
         );
 
         //
-        // Complete the unit
+        // Complete the unit, byte by byte
         //
         let mut taken: usize = 0;
         let unit = loop {
@@ -871,8 +868,10 @@ impl<C: Inner> Adapter<C> {
         // Convert the unit into the staging buffer
         //
 
-        // The step is never the last one: the rest of the input follows.
+        // Only `process` calls `complete_and_stage_partial_unit`, so the
+        // `last` flag of `encoding_rs` must be `false`.
         let step = step_into_staged(&mut self.inner, unit, false, &mut self.out_staged);
+
         // The unit is consumed, also after an error. The adapter does not
         // undo what the inner codec did: see `Adapter`.
         self.in_partial_unit.len = 0;
