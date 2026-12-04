@@ -61,8 +61,7 @@ use crate::{Codec, DrainCodec, DrainProgress, Error, ErrorKind, Progress, Transf
 //
 // One call
 //
-// `process` and `finish` call `Adapter::convert`. It has four steps.
-// Each step can end the call.
+// `process` has four steps. Each step can end the call.
 //
 // 1. Write the staged bytes. If they do not all fit, report
 //    `OutputFilled` with nothing consumed.
@@ -83,12 +82,18 @@ use crate::{Codec, DrainCodec, DrainProgress, Error, ErrorKind, Progress, Transf
 //
 // The end of the stream
 //
-// `finish` uses the same steps, with empty input and `last` set. A
-// partial unit cannot complete any more: it is an error. Step 3
-// calls the inner codec with `last`. The inner codec then writes the
-// output that it still keeps, such as U+FFFD for a truncated byte
-// sequence, or the ISO-2022-JP escape sequence back to ASCII. After
-// that, the adapter does not call the inner codec again. Later
+// `finish` has three steps. Each step can end the call.
+//
+// 1. Write the staged bytes. If they do not all fit, report
+//    `OutputFilled`.
+// 2. If there is a partial unit, fail: it cannot complete any more.
+// 3. Call the inner codec with empty input and `last` set. The inner
+//    codec then writes the output that it still keeps, such as U+FFFD
+//    for a truncated byte sequence, or the ISO-2022-JP escape sequence
+//    back to ASCII. The output that does not fit goes into the staging
+//    buffer, as in step 3 of `process`.
+//
+// After step 3, the adapter does not call the inner codec again. Later
 // `finish` calls only write the staged bytes.
 //
 // Example
@@ -594,8 +599,8 @@ fn check_input_empty(consumed: usize, input_len: usize, written: usize) -> Resul
 ///   `in_partial_unit` is always empty.
 /// - After a call that reported `InputConsumed` or `Done`, the staging
 ///   buffer is empty.
-/// - `convert` writes into the staging buffer only when it is empty.
-///   Step 1 of `convert` empties it, or the call ends.
+/// - `process` and `finish` write into the staging buffer only when it
+///   is empty. Their step 1 empties it, or the call ends.
 /// - After `inner_finished` is set, the adapter does not call the inner
 ///   codec again.
 /// - An error moves the stream forward. The adapter does not undo what
@@ -629,34 +634,7 @@ impl<C: Inner> Adapter<C> {
         }
     }
 
-    fn process(&mut self, input: &[u8], output: &mut [u8]) -> Result<Progress, Error> {
-        self.inner.start_call();
-        self.phase.check_open()?;
-        self.convert(input, output, false)
-    }
-
-    fn flush(&mut self, output: &mut [u8]) -> Result<DrainProgress, Error> {
-        self.phase.check_open()?;
-        Ok(self.out_staged.drain(output))
-    }
-
-    fn finish(&mut self, output: &mut [u8]) -> Result<DrainProgress, Error> {
-        self.inner.start_call();
-        if self.phase.is_finished() {
-            return Ok(DrainProgress::Done { written: 0 });
-        }
-        self.phase.start_finish();
-        match self.convert(&[], output, true)? {
-            Progress::InputConsumed { written } => {
-                self.phase.finish_done();
-                Ok(DrainProgress::Done { written })
-            }
-            Progress::OutputFilled { .. } => Ok(DrainProgress::OutputFilled),
-        }
-    }
-
-    /// Convert `input` into `output`. `last` marks the end of the
-    /// stream. With `last`, `input` must be empty.
+    /// Convert `input` into `output`.
     ///
     /// The steps:
     ///
@@ -679,13 +657,10 @@ impl<C: Inner> Adapter<C> {
     /// The counts in the result are relative to `input` and `output`.
     /// `partial_taken` counts the bytes of `input` that complete the
     /// partial unit.
-    ///
-    /// `finish` calls `convert` with empty `input` and `last` set. Then
-    /// step 2 only fails on an incomplete partial unit, and step 4 does
-    /// nothing. Step 3 ends the stream of the inner codec and sets
-    /// `inner_finished`. If the staged bytes do not fit, later `finish`
-    /// calls only write them: step 3 does not call the inner codec again.
-    fn convert(&mut self, input: &[u8], output: &mut [u8], last: bool) -> Result<Progress, Error> {
+    fn process(&mut self, input: &[u8], output: &mut [u8]) -> Result<Progress, Error> {
+        self.inner.start_call();
+        self.phase.check_open()?;
+
         //
         // Write the staged bytes
         //
@@ -704,7 +679,7 @@ impl<C: Inner> Adapter<C> {
         let mut partial_taken = 0;
         if self.in_partial_unit.len > 0 {
             let Some(t) = self
-                .complete_and_stage_partial_unit(input, last)
+                .complete_and_stage_partial_unit(input)
                 .map_err(|e| shift_error(e, 0, written))?
             else {
                 // The partial unit took all of `input`.
@@ -736,10 +711,7 @@ impl<C: Inner> Adapter<C> {
         //
         let (rest, tail) = C::split(&input[partial_taken..]);
         let rest_len = rest.len();
-        // Without `last`, empty input has nothing to convert. With
-        // `last`, call the inner codec once to end its stream, and
-        // never again.
-        if (rest_len > 0 || last) && !self.inner_finished {
+        if rest_len > 0 {
             // Steps 1 and 2 can fill `output` exactly. Then the inner
             // codec cannot write.
             if written == output.len() {
@@ -751,16 +723,10 @@ impl<C: Inner> Adapter<C> {
                 &mut self.inner,
                 rest,
                 &mut output[written..],
-                last,
+                false,
                 &mut self.out_staged,
             )
             .map_err(|e| shift_error(e, partial_taken, written))?;
-            // With `last`, a call of `inner_step` that did not fail
-            // ended the stream of the inner codec, even if staged bytes
-            // are left.
-            if last {
-                self.inner_finished = true;
-            }
             match progress {
                 Progress::InputConsumed { written: w } => written += w,
                 Progress::OutputFilled { consumed } => {
@@ -791,6 +757,89 @@ impl<C: Inner> Adapter<C> {
         }
     }
 
+    fn flush(&mut self, output: &mut [u8]) -> Result<DrainProgress, Error> {
+        self.phase.check_open()?;
+        Ok(self.out_staged.drain(output))
+    }
+
+    /// End the stream.
+    ///
+    /// The steps:
+    ///
+    /// 1. Write the staged bytes.
+    /// 2. Fail on a partial unit.
+    /// 3. End the stream of the inner codec, once. The output that does
+    ///    not fit goes into the staging buffer.
+    ///
+    /// When `output` becomes full, the staged bytes stay for the next
+    /// call, and the call ends. Later `finish` calls only write them:
+    /// step 3 does not call the inner codec again.
+    fn finish(&mut self, output: &mut [u8]) -> Result<DrainProgress, Error> {
+        self.inner.start_call();
+        if self.phase.is_finished() {
+            return Ok(DrainProgress::Done { written: 0 });
+        }
+        self.phase.start_finish();
+
+        //
+        // Write the staged bytes
+        //
+        let mut written = 0;
+        if !self.out_staged.is_empty() {
+            let DrainProgress::Done { written: drained } = self.out_staged.drain(output) else {
+                // `output` is full, and staged bytes are left.
+                return Ok(DrainProgress::OutputFilled);
+            };
+            written = drained;
+        }
+
+        //
+        // Fail on a partial unit
+        //
+
+        // No more input comes, so the partial unit cannot complete. The
+        // unit stays: each `finish` call reports the error again.
+        if self.in_partial_unit.len > 0 {
+            return Err(error(
+                ErrorKind::CorruptStream,
+                C::SUBCODE_INCOMPLETE,
+                0,
+                written,
+            ));
+        }
+
+        //
+        // End the stream of the inner codec
+        //
+        if !self.inner_finished {
+            // Step 1 can fill `output` exactly. Then the inner codec
+            // cannot write.
+            if written == output.len() {
+                return Ok(DrainProgress::OutputFilled);
+            }
+            let (no_input, _) = C::split(&[]);
+            let progress = inner_step(
+                &mut self.inner,
+                no_input,
+                &mut output[written..],
+                true,
+                &mut self.out_staged,
+            )
+            .map_err(|e| shift_error(e, 0, written))?;
+            // A call of `inner_step` with `last` that did not fail ended
+            // the stream of the inner codec, even if staged bytes are
+            // left.
+            self.inner_finished = true;
+            match progress {
+                Progress::InputConsumed { written: w } => written += w,
+                Progress::OutputFilled { .. } => return Ok(DrainProgress::OutputFilled),
+            }
+        }
+
+        self.phase.finish_done();
+        Ok(DrainProgress::Done { written })
+    }
+
     /// Complete the partial unit with bytes from `input`, and convert it
     /// into the staging buffer. The staging buffer must be empty.
     ///
@@ -800,11 +849,7 @@ impl<C: Inner> Adapter<C> {
     /// Return the number of bytes taken from `input`. Return `None` if
     /// `input` ends before the unit is complete. Then the partial unit
     /// holds all of `input`.
-    fn complete_and_stage_partial_unit(
-        &mut self,
-        input: &[u8],
-        last: bool,
-    ) -> Result<Option<usize>, Error> {
+    fn complete_and_stage_partial_unit(&mut self, input: &[u8]) -> Result<Option<usize>, Error> {
         debug_assert!(
             self.in_partial_unit.len > 0,
             "complete_and_stage_partial_unit: `in_partial_unit` should not be empty"
@@ -816,14 +861,6 @@ impl<C: Inner> Adapter<C> {
         let mut taken: usize = 0;
         let unit = loop {
             let Some(&byte) = input.get(taken) else {
-                if last {
-                    return Err(error(
-                        ErrorKind::CorruptStream,
-                        C::SUBCODE_INCOMPLETE,
-                        taken,
-                        0,
-                    ));
-                }
                 return Ok(None);
             };
             self.in_partial_unit.push(byte);
