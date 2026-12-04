@@ -429,28 +429,19 @@ fn step_into_staged<C: Inner>(
 /// Convert `input` into `output`, and the output that does not fit
 /// into `staged`.
 ///
-/// The function calls the inner codec with `output`. When the inner
-/// codec stops before `output` is full, the function calls it again
-/// with the staging buffer. Then it writes the staged bytes into
-/// `output`. The staged bytes that do not fit stay in `staged`.
+/// The steps:
 ///
-/// The result has the guarantees of [`Codec::process`]:
-/// `InputConsumed` comes with all of `input` read, and `OutputFilled`
-/// comes with a full `output`. Staged bytes can be left only with
-/// `OutputFilled`. `written` counts the staged bytes that went into
-/// `output`, but not the bytes that stay in `staged`.
+/// 1. Call the inner codec with `output`. If it reads all of `input`,
+///    or fills `output`, the call ends.
+/// 2. Otherwise, the next output atomic unit does not fit into the rest
+///    of `output`. Call the inner codec again with the rest of `input`,
+///    writing into `staged`.
+/// 3. Write the staged bytes into `output`. The bytes that do not fit
+///    stay in `staged`.
 ///
-/// Unlike [`InnerStop`], there is no "next output atomic unit does not
-/// fit" in the result. The function handles that case with the staging
-/// buffer.
-///
-/// # Contract
-///
-/// - `output` must not be empty. With no room, the inner codec cannot
-///   write, and the caller must not call this function.
-/// - `input` must not be empty. With no input, there is nothing to
-///   convert.
-/// - `staged` must be empty.
+/// The result has the guarantees of [`Codec::process`]: `input` is
+/// fully consumed, or `output` is fully filled. Staged bytes can be
+/// left only when `output` is full.
 fn convert_into_output<C: Inner>(
     inner: &mut C,
     input: &C::Input,
@@ -493,11 +484,10 @@ fn convert_into_output<C: Inner>(
         }
     }
 
-    //
-    // Convert into the staging buffer
-    //
-
-    // The next output unit does not fit into the rest of `output`.
+    // The inner codec stopped before `output` is full: the next output
+    // atomic unit does not fit into the rest of `output`. Convert the
+    // unit into the staging buffer, then write what fits into
+    // `output`.
 
     // `tail` should not fail:
     //
@@ -514,6 +504,7 @@ fn convert_into_output<C: Inner>(
         ));
     };
     let refill = step_into_staged(inner, rest, false, staged);
+
     // The counts of `refill` are relative to `rest`. Its `written`
     // counts staged bytes, not bytes in `output`. Thus only `consumed`
     // adds up.
@@ -548,7 +539,6 @@ fn convert_into_output<C: Inner>(
     }
     match staged.drain(&mut output[written..]) {
         DrainProgress::OutputFilled => Ok(Progress::OutputFilled { consumed }),
-        // After the checks above, the inner codec reported `InputEmpty`.
         DrainProgress::Done { written: drained } => Ok(Progress::InputConsumed {
             written: written + drained,
         }),
