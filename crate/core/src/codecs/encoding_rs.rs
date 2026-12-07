@@ -1052,21 +1052,6 @@ impl Inner for ToUtf8Inner {
 /// );
 /// ```
 ///
-/// # After `finish`
-///
-/// The adapter is in one of these states:
-///
-/// - The active state. `process`, `flush` and `finish` work.
-/// - The inner decoder finished. `encoding_rs` panics if a decoder is
-///   used after the end of its stream. To prevent that, `process` and
-///   `flush` fail with [`ErrorKind::ContractViolation`].
-///
-/// A `finish` call normally ends the active state. The adapter stays
-/// active in two cases:
-///
-/// - `finish` fails;
-/// - `output` fills up with output from earlier `process` calls.
-///
 /// # Errors
 ///
 /// In [`ErrorMode::Fatal`], a malformed byte sequence gives an error of
@@ -1074,6 +1059,11 @@ impl Inner for ToUtf8Inner {
 /// [`SUBCODE_MALFORMED`]. The `consumed` field counts the bytes up to
 /// the end of the malformed sequence. The next `process` call works with
 /// the input after `consumed`.
+///
+/// After `finish` ends the stream of the inner decoder, `process` and
+/// `flush` fail with [`ErrorKind::ContractViolation`]. `encoding_rs`
+/// panics if a decoder is used after the end of its stream, and this
+/// error prevents that.
 ///
 /// The adapter reports an error after it writes the output from before
 /// the error. If `output` fills up first, the call reports
@@ -1127,6 +1117,10 @@ impl DrainCodec for ToUtf8AsCodec {
     }
 
     /// Write the staged output, and end the stream of the inner decoder.
+    ///
+    /// Afterwards, `process` and `flush` will fail with
+    /// [`ErrorKind::ContractViolation`].
+    ///
     /// In [`ErrorMode::Replace`], an incomplete byte sequence at the end
     /// becomes U+FFFD. In [`ErrorMode::Fatal`], it is an error.
     fn finish(&mut self, output: &mut [u8]) -> Result<DrainProgress, Error> {
@@ -1242,21 +1236,6 @@ impl Inner for FromUtf8Inner {
 /// "replacement". `new_encoder()` for these encodings gives a UTF-8
 /// encoder. See `Encoding::output_encoding`.
 ///
-/// # After `finish`
-///
-/// The adapter is in one of these states:
-///
-/// - The active state. `process`, `flush` and `finish` work.
-/// - The inner encoder finished. `process` and `flush` fail with
-///   [`ErrorKind::ContractViolation`]. `finish` writes the rest of the
-///   final output.
-///
-/// A `finish` call normally ends the active state. The adapter stays
-/// active in two cases:
-///
-/// - `finish` fails;
-/// - `output` fills up with output from earlier `process` calls.
-///
 /// `encoding_rs` has no reset. For a new stream, make a new encoder
 /// and a new adapter.
 ///
@@ -1273,6 +1252,8 @@ impl Inner for FromUtf8Inner {
 ///   The `consumed` field counts the character. Call
 ///   [`unmappable`](Self::unmappable) to get it. The next `process`
 ///   call works with the input after `consumed`.
+/// - After `finish` ends the stream of the inner encoder, `process` and
+///   `flush` fail with [`ErrorKind::ContractViolation`].
 ///
 /// The adapter reports an error after it writes the output from before
 /// the error. For example, the ISO-2022-JP encoder can write an escape
@@ -1335,6 +1316,10 @@ impl DrainCodec for FromUtf8AsCodec {
     }
 
     /// Write the staged output, and end the stream of the inner encoder.
+    ///
+    /// Afterwards, `process` and `flush` will fail with
+    /// [`ErrorKind::ContractViolation`].
+    ///
     /// The ISO-2022-JP encoder writes the escape sequence back to ASCII
     /// here.
     fn finish(&mut self, output: &mut [u8]) -> Result<DrainProgress, Error> {
