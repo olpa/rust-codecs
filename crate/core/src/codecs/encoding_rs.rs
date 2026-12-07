@@ -93,8 +93,10 @@ use crate::{Codec, DrainCodec, DrainProgress, Error, ErrorKind, Progress, Transf
 //    back to ASCII. This output is small. It goes into the empty
 //    staging buffer, and then into the output.
 //
-// After step 3, the adapter does not call the inner codec again. Later
-// `finish` calls only write the staged bytes.
+// The phase becomes `Finishing` exactly when the inner codec has ended
+// its stream in step 3. If steps 1 or 2 end the call, the adapter stays
+// open, as after `flush`. After step 3, the adapter does not call the
+// inner codec again. Later `finish` calls only write the staged bytes.
 //
 // Example
 //
@@ -588,7 +590,8 @@ fn check_input_empty(consumed: usize, input_len: usize, written: usize) -> Resul
 ///   buffer is empty.
 /// - `process` and `finish` write into the staging buffer only when it
 ///   is empty. Their step 1 empties it, or the call ends.
-/// - After `inner_finished` is set, the adapter does not call the inner
+/// - The phase becomes `Finishing` exactly when the inner codec has
+///   ended its stream. After that, the adapter does not call the inner
 ///   codec again.
 /// - An error moves the stream forward. The adapter does not undo what
 ///   the inner codec did: the staged bytes stay, and a partial unit that
@@ -604,10 +607,11 @@ struct Adapter<C> {
     /// complete unit here. Then `process` and `finish` would need extra
     /// cases for it.
     in_partial_unit: PartialUnit,
+    /// `Open` until the inner codec ends its stream, then `Finishing`
+    /// until `finish` reports `Done`. Unlike in other codecs, a `finish`
+    /// call that ends before the inner codec ends its stream leaves the
+    /// phase `Open`.
     phase: FinishPhase,
-    /// The inner codec reported the end of the stream. Do not call it
-    /// again.
-    inner_finished: bool,
 }
 
 impl<C: Inner> Adapter<C> {
@@ -617,7 +621,6 @@ impl<C: Inner> Adapter<C> {
             out_staged: Staged::new(),
             in_partial_unit: PartialUnit::new(),
             phase: FinishPhase::Open,
-            inner_finished: false,
         }
     }
 
@@ -735,95 +738,107 @@ impl<C: Inner> Adapter<C> {
 
     /// End the stream.
     ///
-    /// The steps:
-    ///
     /// 1. Write the staged bytes.
     /// 2. Fail on a partial unit.
-    /// 3. End the stream of the inner codec, once, into the staging
-    ///    buffer. Then write the staged bytes.
+    /// 3. End the stream of the inner codec into the staging buffer.
+    ///    Then write the staged bytes.
+    ///
+    /// The phase becomes `Finishing` exactly when the inner codec has
+    /// ended its stream. Before that, steps 1 and 2 can end the call, and
+    /// the adapter stays open, as after `flush`. After that, `finish`
+    /// only writes the staged bytes.
     ///
     /// When `output` becomes full, the staged bytes stay for the next
-    /// call, and the call ends. Later `finish` calls only write them:
-    /// step 3 does not call the inner codec again.
+    /// call.
     fn finish(&mut self, output: &mut [u8]) -> Result<DrainProgress, Error> {
         self.inner.start_call();
         if self.phase.is_finished() {
             return Ok(DrainProgress::Done { written: 0 });
         }
-        self.phase.start_finish();
 
-        //
-        // Write the staged bytes
-        //
         let mut written = 0;
-        if !self.out_staged.is_empty() {
-            let DrainProgress::Done { written: drained } = self.out_staged.drain(output) else {
-                // `output` is full, and staged bytes are left.
-                return Ok(DrainProgress::OutputFilled);
-            };
-            written = drained;
+        if self.phase.is_open() {
+            //
+            // Write the staged bytes
+            //
+            if !self.out_staged.is_empty() {
+                let DrainProgress::Done { written: drained } = self.out_staged.drain(output) else {
+                    // `output` is full, and staged bytes are left.
+                    return Ok(DrainProgress::OutputFilled);
+                };
+                written = drained;
+            }
+
+            //
+            // End the stream of the inner codec
+            //
+            self.end_inner_stream()
+                .map_err(|e| shift_error(e, 0, written))?;
         }
 
         //
-        // Fail on a partial unit
+        // Write the final output
         //
 
-        // No more input comes, so the partial unit cannot complete. The
-        // unit stays: each `finish` call reports the error again.
+        // The staged bytes are the final output of the inner codec, or
+        // what an earlier `finish` call left.
+        if !self.out_staged.is_empty() {
+            let DrainProgress::Done { written: drained } =
+                self.out_staged.drain(&mut output[written..])
+            else {
+                // `output` is full, and staged bytes are left.
+                return Ok(DrainProgress::OutputFilled);
+            };
+            written += drained;
+        }
+
+        self.phase.finish_done();
+        Ok(DrainProgress::Done { written })
+    }
+
+    /// Fail on a partial unit, and end the stream of the inner codec into
+    /// the staging buffer. The staging buffer must be empty.
+    ///
+    /// On success, the phase becomes `Finishing`. After an error, it
+    /// stays `Open`, and the next `finish` call tries again.
+    fn end_inner_stream(&mut self) -> Result<(), Error> {
+        //
+        // Fail on a partial unit:
+        // No more input comes, so the partial unit cannot complete.
+        //
         if self.in_partial_unit.len > 0 {
-            return Err(error(
-                ErrorKind::CorruptStream,
-                C::SUBCODE_INCOMPLETE,
-                0,
-                written,
-            ));
+            return Err(error(ErrorKind::CorruptStream, C::SUBCODE_INCOMPLETE, 0, 0));
         }
 
         //
         // End the stream of the inner codec
         //
-        if !self.inner_finished {
-            // The final output is small. It always goes into the empty
-            // staging buffer, also when `output` is full.
-            let step = step_into_staged(
-                &mut self.inner,
-                C::Input::empty(),
-                true,
-                &mut self.out_staged,
-            );
-            match step.stop {
-                InnerStop::InputEmpty => {}
-                InnerStop::NextDoesNotFit => {
-                    return Err(error(
-                        ErrorKind::ContractViolation,
-                        SUBCODE_END_TOO_LONG,
-                        0,
-                        written,
-                    ));
-                }
-                InnerStop::Failed {
-                    kind,
-                    codec_subcode,
-                } => return Err(error(kind, codec_subcode, 0, written)),
-            }
-            self.inner_finished = true;
 
-            //
-            // Write the final output
-            //
-            if !self.out_staged.is_empty() {
-                let DrainProgress::Done { written: drained } =
-                    self.out_staged.drain(&mut output[written..])
-                else {
-                    // `output` is full, and staged bytes are left.
-                    return Ok(DrainProgress::OutputFilled);
-                };
-                written += drained;
+        // The final output is small. It always goes into the empty
+        // staging buffer, also when the output of the caller is full.
+        let step = step_into_staged(
+            &mut self.inner,
+            C::Input::empty(),
+            true,
+            &mut self.out_staged,
+        );
+        match step.stop {
+            InnerStop::InputEmpty => {}
+            InnerStop::NextDoesNotFit => {
+                return Err(error(
+                    ErrorKind::ContractViolation,
+                    SUBCODE_END_TOO_LONG,
+                    0,
+                    0,
+                ));
             }
+            InnerStop::Failed {
+                kind,
+                codec_subcode,
+            } => return Err(error(kind, codec_subcode, 0, 0)),
         }
-
-        self.phase.finish_done();
-        Ok(DrainProgress::Done { written })
+        self.phase.start_finish();
+        Ok(())
     }
 
     /// Complete the partial unit with bytes from `input`, and convert it
@@ -966,10 +981,12 @@ impl Inner for DecoderInner {
 /// # After `finish`
 ///
 /// `encoding_rs` panics if a decoder is used after the end of its
-/// stream. The adapter prevents that. After the first `finish` call,
-/// `process` and `flush` fail with [`ErrorKind::ContractViolation`].
-/// After `finish` reports `Done`, a new `finish` call reports `Done`
-/// again and writes nothing.
+/// stream. The adapter prevents that. After `finish` ends the stream of
+/// the inner decoder, `process` and `flush` fail with
+/// [`ErrorKind::ContractViolation`]. A `finish` call that returns before
+/// that, because staged bytes do not fit or because of an error,
+/// changes nothing: the adapter stays open. After `finish` reports
+/// `Done`, a new `finish` call reports `Done` again and writes nothing.
 ///
 /// `encoding_rs` has no reset. For a new stream, make a new decoder
 /// and a new adapter.
@@ -1151,9 +1168,12 @@ impl Inner for EncoderInner {
 ///
 /// # After `finish`
 ///
-/// After the first `finish` call, `process` and `flush` fail with
-/// [`ErrorKind::ContractViolation`]. After `finish` reports `Done`, a
-/// new `finish` call reports `Done` again and writes nothing.
+/// After `finish` ends the stream of the inner encoder, `process` and
+/// `flush` fail with [`ErrorKind::ContractViolation`]. A `finish` call
+/// that returns before that, because staged bytes do not fit or because
+/// of an error, changes nothing: the adapter stays open. After `finish`
+/// reports `Done`, a new `finish` call reports `Done` again and writes
+/// nothing.
 ///
 /// `encoding_rs` has no reset. For a new stream, make a new encoder
 /// and a new adapter.
