@@ -913,13 +913,13 @@ impl<C: Inner> Adapter<C> {
 
 /// An `encoding_rs::Decoder` with its error mode.
 #[derive(Debug)]
-struct DecoderInner {
+struct ToUtf8Inner {
     decoder: Decoder,
     mode: ErrorMode,
     had_replacements: bool,
 }
 
-impl Inner for DecoderInner {
+impl Inner for ToUtf8Inner {
     type Input = [u8];
 
     // `split` gives no `Invalid` and no `Incomplete` tail. The decoder
@@ -974,41 +974,38 @@ impl Inner for DecoderInner {
 /// );
 /// ```
 ///
-/// The decoder sets the BOM handling. Choose it when you make the
-/// decoder: `new_decoder`, `new_decoder_with_bom_removal`, or
-/// `new_decoder_without_bom_handling`.
-///
 /// # After `finish`
 ///
-/// `encoding_rs` panics if a decoder is used after the end of its
-/// stream. The adapter prevents that. After `finish` ends the stream of
-/// the inner decoder, `process` and `flush` fail with
-/// [`ErrorKind::ContractViolation`]. A `finish` call that returns before
-/// that, because staged bytes do not fit or because of an error,
-/// changes nothing: the adapter stays open. After `finish` reports
-/// `Done`, a new `finish` call reports `Done` again and writes nothing.
+/// The adapter is in one of these states:
 ///
-/// `encoding_rs` has no reset. For a new stream, make a new decoder
-/// and a new adapter.
+/// - The active state. `process`, `flush` and `finish` work.
+/// - The inner decoder finished. `encoding_rs` panics if a decoder is
+///   used after the end of its stream. To prevent that, `process` and
+///   `flush` fail with [`ErrorKind::ContractViolation`].
+///
+/// A `finish` call normally ends the active state. The adapter stays
+/// active in two cases:
+///
+/// - `finish` fails;
+/// - `output` fills up with output from earlier `process` calls.
 ///
 /// # Errors
 ///
 /// In [`ErrorMode::Fatal`], a malformed byte sequence gives an error of
 /// the kind [`ErrorKind::CorruptStream`] with the subcode
-/// [`SUBCODE_MALFORMED`]. The `consumed` field counts the malformed
-/// bytes. The malformed bytes can start in an earlier input. To
-/// continue after the error, call `process` with the input after
-/// `consumed`.
+/// [`SUBCODE_MALFORMED`]. The `consumed` field counts the bytes up to
+/// the end of the malformed sequence. The next `process` call works with
+/// the input after `consumed`.
 ///
 /// After an error, the output that is not written yet stays. The next
 /// call writes it first.
 #[derive(Debug)]
-pub struct ToUtf8AsCodec(Adapter<DecoderInner>);
+pub struct ToUtf8AsCodec(Adapter<ToUtf8Inner>);
 
 impl ToUtf8AsCodec {
     /// A decoder adapter for `inner`.
     pub fn new(inner: Decoder, mode: ErrorMode) -> Self {
-        Self(Adapter::new(DecoderInner {
+        Self(Adapter::new(ToUtf8Inner {
             decoder: inner,
             mode,
             had_replacements: false,
@@ -1079,7 +1076,7 @@ fn is_incomplete_char(bytes: &[u8]) -> bool {
 
 /// An `encoding_rs::Encoder` with its error mode.
 #[derive(Debug)]
-struct EncoderInner {
+struct FromUtf8Inner {
     encoder: Encoder,
     mode: ErrorMode,
     had_unmappables: bool,
@@ -1087,7 +1084,7 @@ struct EncoderInner {
     unmappable: Option<char>,
 }
 
-impl Inner for EncoderInner {
+impl Inner for FromUtf8Inner {
     type Input = str;
 
     const SUBCODE_INVALID: usize = SUBCODE_INVALID_UTF8;
@@ -1168,12 +1165,18 @@ impl Inner for EncoderInner {
 ///
 /// # After `finish`
 ///
-/// After `finish` ends the stream of the inner encoder, `process` and
-/// `flush` fail with [`ErrorKind::ContractViolation`]. A `finish` call
-/// that returns before that, because staged bytes do not fit or because
-/// of an error, changes nothing: the adapter stays open. After `finish`
-/// reports `Done`, a new `finish` call reports `Done` again and writes
-/// nothing.
+/// The adapter is in one of these states:
+///
+/// - The active state. `process`, `flush` and `finish` work.
+/// - The inner encoder finished. `process` and `flush` fail with
+///   [`ErrorKind::ContractViolation`]. `finish` writes the rest of the
+///   final output.
+///
+/// A `finish` call normally ends the active state. The adapter stays
+/// active in two cases:
+///
+/// - `finish` fails;
+/// - `output` fills up with output from earlier `process` calls.
 ///
 /// `encoding_rs` has no reset. For a new stream, make a new encoder
 /// and a new adapter.
@@ -1197,12 +1200,12 @@ impl Inner for EncoderInner {
 /// it reports an unmappable character. The next call writes this output
 /// first.
 #[derive(Debug)]
-pub struct FromUtf8AsCodec(Adapter<EncoderInner>);
+pub struct FromUtf8AsCodec(Adapter<FromUtf8Inner>);
 
 impl FromUtf8AsCodec {
     /// An encoder adapter for `inner`.
     pub fn new(inner: Encoder, mode: ErrorMode) -> Self {
-        Self(Adapter::new(EncoderInner {
+        Self(Adapter::new(FromUtf8Inner {
             encoder: inner,
             mode,
             had_unmappables: false,
