@@ -1138,15 +1138,6 @@ impl Codec for ToUtf8AsCodec {
 // Encoder
 // ----
 
-/// Whether `bytes` is the start of a valid UTF-8 character, but not a
-/// complete character.
-fn is_incomplete_char(bytes: &[u8]) -> bool {
-    match core::str::from_utf8(bytes) {
-        Ok(_) => false,
-        Err(e) => e.error_len().is_none(),
-    }
-}
-
 /// An `encoding_rs::Encoder` with its error mode.
 #[derive(Debug)]
 struct FromUtf8Inner {
@@ -1165,17 +1156,23 @@ impl Inner for FromUtf8Inner {
 
     /// The valid UTF-8 prefix of `bytes`, and what comes after it.
     fn split(bytes: &[u8]) -> (&str, Tail<'_>) {
+        // The first chunk of `utf8_chunks` has the longest valid prefix
+        // possible, then the invalid bytes after it.
         let Some(chunk) = bytes.utf8_chunks().next() else {
             return ("", Tail::Empty);
         };
         let valid = chunk.valid();
         let invalid = chunk.invalid();
-        let tail = if invalid.is_empty() {
-            Tail::Empty
-        } else if valid.len() + invalid.len() == bytes.len() && is_incomplete_char(invalid) {
-            Tail::Incomplete(invalid)
-        } else {
-            Tail::Invalid
+        if invalid.is_empty() {
+            return (valid, Tail::Empty);
+        }
+
+        // Only a cut-off character at the end of `bytes` can complete
+        // with the next input. `from_utf8` reports it with no
+        // `error_len`.
+        let tail = match core::str::from_utf8(bytes) {
+            Err(e) if e.error_len().is_none() => Tail::Incomplete(invalid),
+            Err(_) | Ok(_) => Tail::Invalid,
         };
         (valid, tail)
     }
