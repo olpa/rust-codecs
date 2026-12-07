@@ -75,6 +75,15 @@ use crate::{Codec, DrainCodec, DrainProgress, Error, ErrorKind, Progress, Transf
 // 4. Keep an incomplete character at the end of the input as the
 //    partial unit. Other bytes that are not valid UTF-8 give an error.
 //
+// Errors
+//
+// The adapter reports an error after the output from before the error.
+// A failed step of the inner codec can leave staged bytes, for example
+// the ISO-2022-JP escape sequence before an unmappable character. If
+// they do not fit into the output, the call reports `OutputFilled` and
+// keeps the error as pending. The next call writes the staged bytes,
+// then reports the pending error.
+//
 // The completed partial unit always goes into the staging buffer,
 // never into the output. Step 1 empties the staging buffer, and the
 // output for one input atomic unit always fits into it. Thus between
@@ -596,6 +605,8 @@ fn check_input_empty(consumed: usize, input_len: usize, written: usize) -> Resul
 /// - An error moves the stream forward. The adapter does not undo what
 ///   the inner codec did: the staged bytes stay, and a partial unit that
 ///   went into the inner codec is consumed.
+/// - Between calls, a pending error has staged bytes before it, and the
+///   phase is `Open`.
 #[derive(Debug)]
 struct Adapter<C> {
     inner: C,
@@ -612,6 +623,10 @@ struct Adapter<C> {
     /// call that ends before the inner codec ends its stream leaves the
     /// phase `Open`.
     phase: FinishPhase,
+    /// An error that waits for the staged bytes from before it. The next
+    /// call writes the staged bytes, then reports the error. Its counts
+    /// are zero.
+    pending_error: Option<Error>,
 }
 
 impl<C: Inner> Adapter<C> {
@@ -621,12 +636,49 @@ impl<C: Inner> Adapter<C> {
             out_staged: Staged::new(),
             in_partial_unit: PartialUnit::new(),
             phase: FinishPhase::Open,
+            pending_error: None,
+        }
+    }
+
+    /// Prepare the inner codec for a new call, unless an error is
+    /// pending: the inner codec keeps the details of this error, such as
+    /// the unmappable character.
+    fn start_call(&mut self) {
+        if self.pending_error.is_none() {
+            self.inner.start_call();
+        }
+    }
+
+    /// Report `error` after the output from before it. The counts of
+    /// `error` are relative to the current call.
+    ///
+    /// - Write the staged bytes into `output` after `error.written`.
+    /// - If all staged bytes fit, return `error` with the new `written`.
+    /// - Otherwise, keep `error` for the next call, and return `Ok`: the
+    ///   caller reports that `output` is full.
+    fn report_after_staged(&mut self, error: Error, output: &mut [u8]) -> Result<(), Error> {
+        if self.out_staged.is_empty() {
+            return Err(error);
+        }
+        match self.out_staged.drain(&mut output[error.written..]) {
+            DrainProgress::Done { written } => Err(Error {
+                written: error.written + written,
+                ..error
+            }),
+            DrainProgress::OutputFilled => {
+                self.pending_error = Some(Error {
+                    consumed: 0,
+                    written: 0,
+                    ..error
+                });
+                Ok(())
+            }
         }
     }
 
     /// Convert `input` into `output`.
     ///
-    /// 1. Write the staged bytes.
+    /// 1. Write the staged bytes. Then report a pending error.
     /// 2. Complete the partial unit and convert it into the staging
     ///    buffer. Then write the staged bytes.
     /// 3. Convert the rest of `input`. The output that does not fit goes
@@ -637,11 +689,11 @@ impl<C: Inner> Adapter<C> {
     /// After the call, the adapter can keep bytes for the next calls: the
     /// partial unit, and the staged bytes that did not fit into `output`.
     fn process(&mut self, input: &[u8], output: &mut [u8]) -> Result<Progress, Error> {
-        self.inner.start_call();
+        self.start_call();
         self.phase.check_open()?;
 
         //
-        // Write the staged bytes
+        // Write the staged bytes, then report a pending error
         //
         let mut written = 0;
         if !self.out_staged.is_empty() {
@@ -650,17 +702,25 @@ impl<C: Inner> Adapter<C> {
             };
             written = drained;
         }
+        if let Some(e) = self.pending_error.take() {
+            return Err(Error { written, ..e });
+        }
 
         //
         // Convert the partial unit
         //
         let mut partial_taken = 0;
         if self.in_partial_unit.len > 0 {
-            let Some(t) = self
-                .complete_and_stage_partial_unit(input)
-                .map_err(|e| shift_error(e, 0, written))?
-            else {
-                return Ok(Progress::InputConsumed { written });
+            let t = match self.complete_and_stage_partial_unit(input) {
+                Ok(Some(t)) => t,
+                Ok(None) => return Ok(Progress::InputConsumed { written }),
+                Err(e) => {
+                    let e = shift_error(e, 0, written);
+                    self.report_after_staged(e, output)?;
+                    return Ok(Progress::OutputFilled {
+                        consumed: e.consumed,
+                    });
+                }
             };
             partial_taken = t;
         }
@@ -698,13 +758,19 @@ impl<C: Inner> Adapter<C> {
                 rest,
                 &mut output[written..],
                 &mut self.out_staged,
-            )
-            .map_err(|e| shift_error(e, partial_taken, written))?;
+            );
             match progress {
-                Progress::InputConsumed { written: w } => written += w,
-                Progress::OutputFilled { consumed } => {
+                Ok(Progress::InputConsumed { written: w }) => written += w,
+                Ok(Progress::OutputFilled { consumed }) => {
                     return Ok(Progress::OutputFilled {
                         consumed: partial_taken + consumed,
+                    });
+                }
+                Err(e) => {
+                    let e = shift_error(e, partial_taken, written);
+                    self.report_after_staged(e, output)?;
+                    return Ok(Progress::OutputFilled {
+                        consumed: e.consumed,
                     });
                 }
             }
@@ -731,14 +797,21 @@ impl<C: Inner> Adapter<C> {
         }
     }
 
+    /// Write the staged bytes. Then report a pending error.
     fn flush(&mut self, output: &mut [u8]) -> Result<DrainProgress, Error> {
         self.phase.check_open()?;
-        Ok(self.out_staged.drain(output))
+        let DrainProgress::Done { written } = self.out_staged.drain(output) else {
+            return Ok(DrainProgress::OutputFilled);
+        };
+        if let Some(e) = self.pending_error.take() {
+            return Err(Error { written, ..e });
+        }
+        Ok(DrainProgress::Done { written })
     }
 
     /// End the stream.
     ///
-    /// 1. Write the staged bytes.
+    /// 1. Write the staged bytes. Then report a pending error.
     /// 2. Fail on a partial unit.
     /// 3. End the stream of the inner codec into the staging buffer.
     ///    Then write the staged bytes.
@@ -751,7 +824,7 @@ impl<C: Inner> Adapter<C> {
     /// When `output` becomes full, the staged bytes stay for the next
     /// call.
     fn finish(&mut self, output: &mut [u8]) -> Result<DrainProgress, Error> {
-        self.inner.start_call();
+        self.start_call();
         if self.phase.is_finished() {
             return Ok(DrainProgress::Done { written: 0 });
         }
@@ -759,7 +832,7 @@ impl<C: Inner> Adapter<C> {
         let mut written = 0;
         if self.phase.is_open() {
             //
-            // Write the staged bytes
+            // Write the staged bytes, then report a pending error
             //
             if !self.out_staged.is_empty() {
                 let DrainProgress::Done { written: drained } = self.out_staged.drain(output) else {
@@ -768,12 +841,17 @@ impl<C: Inner> Adapter<C> {
                 };
                 written = drained;
             }
+            if let Some(e) = self.pending_error.take() {
+                return Err(Error { written, ..e });
+            }
 
             //
             // End the stream of the inner codec
             //
-            self.end_inner_stream()
-                .map_err(|e| shift_error(e, 0, written))?;
+            if let Err(e) = self.end_inner_stream() {
+                self.report_after_staged(shift_error(e, 0, written), output)?;
+                return Ok(DrainProgress::OutputFilled);
+            }
         }
 
         //
@@ -997,8 +1075,9 @@ impl Inner for ToUtf8Inner {
 /// the end of the malformed sequence. The next `process` call works with
 /// the input after `consumed`.
 ///
-/// After an error, the output that is not written yet stays. The next
-/// call writes it first.
+/// The adapter reports an error after it writes the output from before
+/// the error. If `output` fills up first, the call reports
+/// `OutputFilled`, and a later call reports the error with `consumed` 0.
 #[derive(Debug)]
 pub struct ToUtf8AsCodec(Adapter<ToUtf8Inner>);
 
@@ -1080,7 +1159,7 @@ struct FromUtf8Inner {
     encoder: Encoder,
     mode: ErrorMode,
     had_unmappables: bool,
-    /// The unmappable character of the last failed call.
+    /// The unmappable character of the last error.
     unmappable: Option<char>,
 }
 
@@ -1139,7 +1218,7 @@ impl Inner for FromUtf8Inner {
         }
     }
 
-    /// Forget the unmappable character of the last call.
+    /// Forget the unmappable character of the last error.
     fn start_call(&mut self) {
         self.unmappable = None;
     }
@@ -1192,13 +1271,14 @@ impl Inner for FromUtf8Inner {
 /// - In [`ErrorMode::Fatal`], an unmappable character:
 ///   [`ErrorKind::Unsupported`] with the subcode [`SUBCODE_UNMAPPABLE`].
 ///   The `consumed` field counts the character. Call
-///   [`unmappable`](Self::unmappable) to get it. To continue after the
-///   error, call `process` with the input after `consumed`.
+///   [`unmappable`](Self::unmappable) to get it. The next `process`
+///   call works with the input after `consumed`.
 ///
-/// After an error, the output that is not written yet stays. For
-/// example, the ISO-2022-JP encoder can write an escape sequence before
-/// it reports an unmappable character. The next call writes this output
-/// first.
+/// The adapter reports an error after it writes the output from before
+/// the error. For example, the ISO-2022-JP encoder can write an escape
+/// sequence before it reports an unmappable character. If `output`
+/// fills up first, the call reports `OutputFilled`, and a later call
+/// reports the error with `consumed` 0.
 #[derive(Debug)]
 pub struct FromUtf8AsCodec(Adapter<FromUtf8Inner>);
 
@@ -1240,8 +1320,8 @@ impl FromUtf8AsCodec {
         self.0.inner.had_unmappables
     }
 
-    /// The unmappable character of the last failed call, if the call
-    /// failed for this reason. Only in [`ErrorMode::Fatal`].
+    /// The unmappable character of the last error, if the error has
+    /// this reason. Only in [`ErrorMode::Fatal`].
     pub fn unmappable(&self) -> Option<char> {
         self.0.inner.unmappable
     }
@@ -1502,6 +1582,58 @@ mod tests {
         assert_eq!(e.kind, ErrorKind::Unsupported);
         assert_eq!(e.consumed, 2);
         assert_eq!(enc.unmappable(), Some('日'));
+    }
+
+    #[test]
+    fn decoder_reports_an_error_after_the_output_before_it() {
+        let mut dec = ToUtf8AsCodec::new(
+            SHIFT_JIS.new_decoder_without_bom_handling(),
+            ErrorMode::Fatal,
+        );
+        // 0x82 0xA0 is "あ", 3 bytes in UTF-8. 0x82 0x20 is malformed.
+        // "あ" does not fit into the output, so it goes into the staging
+        // buffer, and then the decoder fails.
+        let input = b"\x82\xA0\x82\x20";
+        let mut out = [0u8; 2];
+        let Ok(Progress::OutputFilled { consumed }) = dec.process(input, &mut out) else {
+            panic!("the error should wait for the staged bytes");
+        };
+        assert!(consumed > 2, "the malformed bytes are consumed");
+        assert_eq!(&out, &"あ".as_bytes()[..2]);
+
+        let mut out = [0u8; 16];
+        let e = dec.process(&input[consumed..], &mut out).unwrap_err();
+        assert_eq!(e, error(ErrorKind::CorruptStream, SUBCODE_MALFORMED, 0, 1));
+        assert_eq!(&out[..1], &"あ".as_bytes()[2..]);
+    }
+
+    #[test]
+    fn encoder_reports_an_unmappable_character_after_the_output_before_it() {
+        let mut enc = FromUtf8AsCodec::new(ISO_2022_JP.new_encoder(), ErrorMode::Fatal);
+        // "日" is ESC $ B 46 7C. Before "€", the encoder writes ESC ( B
+        // and then reports that "€" is unmappable.
+        let input = "日€".as_bytes();
+        let mut out = [0u8; 4];
+        assert_eq!(
+            enc.process(input, &mut out),
+            Ok(Progress::OutputFilled { consumed: 6 })
+        );
+        assert_eq!(&out, b"\x1B$B\x46");
+
+        let mut out = [0u8; 16];
+        assert_eq!(
+            enc.flush(&mut out),
+            Err(error(ErrorKind::Unsupported, SUBCODE_UNMAPPABLE, 0, 4))
+        );
+        assert_eq!(&out[..4], b"\x7C\x1B(B");
+        assert_eq!(enc.unmappable(), Some('€'));
+
+        // The stream goes on.
+        assert_eq!(
+            enc.process(b"a", &mut out),
+            Ok(Progress::InputConsumed { written: 1 })
+        );
+        assert_eq!(enc.unmappable(), None);
     }
 
     #[test]
