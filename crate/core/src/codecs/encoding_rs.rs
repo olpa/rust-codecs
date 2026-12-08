@@ -213,7 +213,7 @@ const STAGING_LEN: usize = 64 - 2 * size_of::<usize>();
 struct Staged {
     buf: [u8; STAGING_LEN],
     pos: usize,
-    len: usize,
+    end: usize,
 }
 
 // See `STAGING_LEN`.
@@ -224,18 +224,18 @@ impl Staged {
         Self {
             buf: [0; STAGING_LEN],
             pos: 0,
-            len: 0,
+            end: 0,
         }
     }
 
     fn is_empty(&self) -> bool {
-        self.pos == self.len
+        self.pos == self.end
     }
 
     /// Copy the staged bytes to the start of `out`. Return `Done` if all
     /// bytes fit, or `OutputFilled` if bytes are left.
     fn drain(&mut self, out: &mut [u8]) -> DrainProgress {
-        let written = (self.len - self.pos).min(out.len());
+        let written = (self.end - self.pos).min(out.len());
         out[..written].copy_from_slice(&self.buf[self.pos..self.pos + written]);
         self.pos += written;
         if self.is_empty() {
@@ -427,7 +427,7 @@ fn step_into_staged<C: Inner>(
         return InnerStep::contract_violation(e.codec_subcode, e.consumed, e.written);
     }
     staged.pos = 0;
-    staged.len = written;
+    staged.end = written;
     match step.stop {
         InnerStop::InputEmpty => match check_input_empty(consumed, src.len(), written) {
             Ok(()) => step,
