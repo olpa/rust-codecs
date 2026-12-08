@@ -1054,16 +1054,18 @@ impl Inner for ToUtf8Inner {
 ///
 /// # Errors
 ///
-/// In [`ErrorMode::Fatal`], a malformed byte sequence gives an error of
-/// the kind [`ErrorKind::CorruptStream`] with the subcode
-/// [`SUBCODE_MALFORMED`]. The `consumed` field counts the bytes up to
-/// the end of the malformed sequence. The next `process` call works with
-/// the input after `consumed`.
-///
-/// After `finish` ends the stream of the inner decoder, `process` and
-/// `flush` fail with [`ErrorKind::ContractViolation`]. `encoding_rs`
-/// panics if a decoder is used after the end of its stream, and this
-/// error prevents that.
+/// - In [`ErrorMode::Fatal`], a malformed byte sequence:
+///   [`ErrorKind::CorruptStream`] with the subcode
+///   [`SUBCODE_MALFORMED`]. The `consumed` field counts the bytes up to
+///   the end of the malformed sequence. The next `process` call works
+///   with the input after `consumed`.
+/// - In [`ErrorMode::Fatal`], the input ends in the middle of a
+///   sequence: `finish` fails with [`ErrorKind::CorruptStream`] and the
+///   subcode [`SUBCODE_MALFORMED`].
+/// - After `finish` ends the stream of the inner decoder, `process` and
+///   `flush` fail with [`ErrorKind::ContractViolation`]. `encoding_rs`
+///   panics if a decoder is used after the end of its stream, and this
+///   error prevents that.
 ///
 /// The adapter reports an error after it writes the output from before
 /// the error. If `output` fills up first, the call reports
@@ -1154,7 +1156,7 @@ impl Inner for FromUtf8Inner {
     const SUBCODE_INVALID: usize = SUBCODE_INVALID_UTF8;
     const SUBCODE_INCOMPLETE: usize = SUBCODE_INCOMPLETE_UTF8;
 
-    /// The valid UTF-8 prefix of `bytes`, and what comes after it.
+    /// The longest valid UTF-8 prefix of `bytes`, and what comes after it.
     fn split(bytes: &[u8]) -> (&str, Tail<'_>) {
         // The first chunk of `utf8_chunks` has the longest valid prefix
         // possible, then the invalid bytes after it.
@@ -1218,8 +1220,7 @@ impl Inner for FromUtf8Inner {
 /// An `encoding_rs::Encoder` as a [`Codec`].
 ///
 /// The input is UTF-8. The output is bytes in the encoding of the
-/// encoder. The adapter checks the input. A UTF-8 character can be
-/// split between two inputs.
+/// encoder.
 ///
 /// ```
 /// # use rust_codecs_core::encoding_rs::{FromUtf8AsCodec, ErrorMode};
@@ -1228,13 +1229,6 @@ impl Inner for FromUtf8Inner {
 ///     ErrorMode::Fatal,
 /// );
 /// ```
-///
-/// `encoding_rs` has no encoders for UTF-16LE, UTF-16BE, and
-/// "replacement". `new_encoder()` for these encodings gives a UTF-8
-/// encoder. See `Encoding::output_encoding`.
-///
-/// `encoding_rs` has no reset. For a new stream, make a new encoder
-/// and a new adapter.
 ///
 /// # Errors
 ///
@@ -1253,10 +1247,8 @@ impl Inner for FromUtf8Inner {
 ///   `flush` fail with [`ErrorKind::ContractViolation`].
 ///
 /// The adapter reports an error after it writes the output from before
-/// the error. For example, the ISO-2022-JP encoder can write an escape
-/// sequence before it reports an unmappable character. If `output`
-/// fills up first, the call reports `OutputFilled`, and a later call
-/// reports the error with `consumed` 0.
+/// the error. If `output` fills up first, the call reports
+/// `OutputFilled`, and a later call reports the error with `consumed` 0.
 #[derive(Debug)]
 pub struct FromUtf8AsCodec(Adapter<FromUtf8Inner>);
 
