@@ -250,20 +250,24 @@ impl Staged {
 // Partial input unit
 // ----
 
+/// The longest UTF-8 character, in bytes. The partial unit is an
+/// incomplete UTF-8 character, so it always fits.
+const MAX_UTF8_CHAR_LEN: usize = 4;
+
 /// The bytes of an incomplete input unit at the end of an input. Only
 /// the encoder keeps a partial unit: an incomplete UTF-8 character. A
 /// decoder keeps a split byte sequence inside the `encoding_rs`
 /// decoder.
 #[derive(Debug, Clone)]
 struct PartialUnit {
-    buf: [u8; 4],
+    buf: [u8; MAX_UTF8_CHAR_LEN],
     len: usize,
 }
 
 impl PartialUnit {
     const fn new() -> Self {
         Self {
-            buf: [0; 4],
+            buf: [0; MAX_UTF8_CHAR_LEN],
             len: 0,
         }
     }
@@ -272,13 +276,13 @@ impl PartialUnit {
         &self.buf[..self.len]
     }
 
-    /// Replace the bytes with `bytes`. At most 4 bytes.
+    /// Replace the bytes with `bytes`. At most `MAX_UTF8_CHAR_LEN` bytes.
     fn set(&mut self, bytes: &[u8]) {
         self.buf[..bytes.len()].copy_from_slice(bytes);
         self.len = bytes.len();
     }
 
-    /// Add a byte. The unit must have fewer than 4 bytes.
+    /// Add a byte. The unit must have fewer than `MAX_UTF8_CHAR_LEN` bytes.
     fn push(&mut self, byte: u8) {
         self.buf[self.len] = byte;
         self.len += 1;
