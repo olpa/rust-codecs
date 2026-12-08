@@ -193,6 +193,12 @@ fn compcol_codec_names() -> Vec<String> {
 const ENCODING_PREFIX: &str = "encoding:";
 /// Suffix that selects an encoding_rs encoder: `encoding:shift_jis-enc`.
 const ENCODING_ENC: &str = "-enc";
+/// Optional mode suffix: `encoding:shift_jis-dec:fatal` fails on what
+/// the codec cannot convert.
+const ENCODING_FATAL: &str = ":fatal";
+/// Optional mode suffix: `encoding:shift_jis-dec:replace` replaces what
+/// the codec cannot convert. This is the default without a suffix.
+const ENCODING_REPLACE: &str = ":replace";
 /// Suffix that selects an encoding_rs decoder: `encoding:shift_jis-dec`.
 const ENCODING_DEC: &str = "-dec";
 
@@ -242,21 +248,30 @@ const ENCODINGS: &[&encoding_rs::Encoding] = &[
 ];
 
 /// Build a codec from an encoding label, named `encoding:<label>-enc`
-/// or `encoding:<label>-dec`. `None` if the name does not have this
-/// form, or encoding_rs does not know the label.
+/// or `encoding:<label>-dec`, with an optional `:fatal` or `:replace`
+/// suffix. `None` if the name does not have this form, or encoding_rs
+/// does not know the label.
 ///
 /// The label is any WHATWG label, for example `latin1` or `sjis`. Case
 /// does not matter.
 ///
-/// The decoder removes a BOM of its own encoding. Both directions
-/// replace what they cannot convert: the decoder writes U+FFFD, the
-/// encoder writes an HTML numeric character reference.
+/// The decoder removes a BOM of its own encoding. By default (and with
+/// `:replace`) both directions replace what they cannot convert: the
+/// decoder writes U+FFFD, the encoder writes an HTML numeric character
+/// reference. With `:fatal`, they fail with an error instead.
 ///
 /// There is no encoder for an encoding that encoding_rs cannot write
 /// (UTF-16LE, UTF-16BE, replacement). For these, `new_encoder` gives a
 /// UTF-8 encoder, so the name is rejected.
 fn make_encoding_codec(name: &str) -> Option<Box<dyn Codec>> {
     let name = name.strip_prefix(ENCODING_PREFIX)?;
+    let (name, mode) = if let Some(rest) = name.strip_suffix(ENCODING_FATAL) {
+        (rest, ErrorMode::Fatal)
+    } else if let Some(rest) = name.strip_suffix(ENCODING_REPLACE) {
+        (rest, ErrorMode::Replace)
+    } else {
+        (name, ErrorMode::Replace)
+    };
     if let Some(label) = name.strip_suffix(ENCODING_ENC) {
         let encoding = encoding_rs::Encoding::for_label(label.as_bytes())?;
         if encoding.output_encoding() != encoding {
@@ -264,14 +279,14 @@ fn make_encoding_codec(name: &str) -> Option<Box<dyn Codec>> {
         }
         return Some(Box::new(FromUtf8AsCodec::new(
             encoding.new_encoder(),
-            ErrorMode::Replace,
+            mode,
         )));
     }
     if let Some(label) = name.strip_suffix(ENCODING_DEC) {
         let encoding = encoding_rs::Encoding::for_label(label.as_bytes())?;
         return Some(Box::new(ToUtf8AsCodec::new(
             encoding.new_decoder_with_bom_removal(),
-            ErrorMode::Replace,
+            mode,
         )));
     }
     None
@@ -332,7 +347,9 @@ encoding:LABEL-enc converts from UTF-8 to the encoding. LABEL is any
 WHATWG encoding label, for example utf-16le, latin1 or sjis. The decoder
 writes U+FFFD for malformed input. The encoder writes an HTML numeric
 character reference, such as &#26085;, for a character that the encoding
-does not have. UTF-16LE, UTF-16BE and replacement have no encoder.
+does not have. Append :fatal to the name (encoding:latin1-enc:fatal) to
+fail with an error instead; :replace is the default. UTF-16LE, UTF-16BE
+and replacement have no encoder.
 
 Options:
   --list   print every codec name, one per line, and exit
@@ -1080,6 +1097,51 @@ mod tests {
         )
         .unwrap();
         assert_eq!(output, b"\xE9\x80&#26085;");
+    }
+
+    #[test]
+    fn fatal_encoder_fails_on_an_unmappable_character() {
+        let err = run_io(
+            &names(&["encoding:latin1-enc:fatal"]),
+            &[],
+            Cursor::new("é€日".as_bytes().to_vec()),
+            Vec::new(),
+        )
+        .unwrap_err();
+        assert!(!err.is_empty());
+    }
+
+    #[test]
+    fn fatal_decoder_fails_on_malformed_input() {
+        let run = |name: &str| {
+            run_io(
+                &[],
+                &names(&[name]),
+                Cursor::new(b"ok\xFFok".to_vec()),
+                Vec::new(),
+            )
+        };
+        assert!(run("encoding:utf-8-dec:fatal").is_err());
+        assert_eq!(run("encoding:utf-8-dec").unwrap(), "ok\u{FFFD}ok".as_bytes());
+        assert_eq!(
+            run("encoding:utf-8-dec:replace").unwrap(),
+            "ok\u{FFFD}ok".as_bytes()
+        );
+    }
+
+    #[test]
+    fn fatal_suffix_keeps_the_name_rules() {
+        assert!(make_codec("encoding:sjis-dec:fatal").is_ok());
+        assert!(make_codec("encoding:sjis-enc:replace").is_ok());
+        for name in [
+            "encoding:utf-16le-enc:fatal",
+            "encoding:sjis-dec:bogus",
+            "encoding:sjis:fatal",
+            "encoding:sjis-dec:fatal:fatal",
+            "encoding::fatal",
+        ] {
+            assert!(make_codec(name).is_err(), "{name}");
+        }
     }
 
     #[test]
