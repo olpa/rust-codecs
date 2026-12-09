@@ -1345,21 +1345,24 @@ mod tests {
 
     const TEXT: &str = "Hello, 日本語のテキスト, 中文, 한국어, ascii again. ";
 
+    /// The chunk sizes for the input and for the output.
+    const CHUNK_SIZES: [usize; 5] = [1, 2, 3, 7, 4096];
+
     /// Run `codec` over `input` with `stream_to_stream`. The source
-    /// gives at most `chunk_size` bytes at a time. If `chunk_size` is 1,
-    /// the sink also offers 1 byte at a time.
-    fn run(codec: &mut dyn Codec, input: &[u8], chunk_size: usize) -> Vec<u8> {
+    /// gives at most `in_chunk` bytes at a time. The sink offers at most
+    /// `out_chunk` bytes at a time.
+    fn run(codec: &mut dyn Codec, input: &[u8], in_chunk: usize, out_chunk: usize) -> Vec<u8> {
         let mut source = SplitSource {
             bytes: input,
             pos: 0,
-            chunk_size,
+            chunk_size: in_chunk,
         };
-        if chunk_size == 1 {
+        if out_chunk == 1 {
             let mut sink = OneByteAtATimeSink::new();
             stream_to_stream(&mut source, codec, &mut sink).unwrap();
             return sink.bytes;
         }
-        let mut sink = VecSink::with_max_window(Vec::new(), NonZeroUsize::new(chunk_size).unwrap());
+        let mut sink = VecSink::with_max_window(Vec::new(), NonZeroUsize::new(out_chunk).unwrap());
         stream_to_stream(&mut source, codec, &mut sink).unwrap();
         sink.into_inner()
     }
@@ -1425,19 +1428,21 @@ mod tests {
         for encoding in [SHIFT_JIS, EUC_JP, ISO_2022_JP, GB18030, BIG5, EUC_KR, UTF_8] {
             let (bytes, _, _) = encoding.encode(&text);
             let (expected, _) = encoding.decode_without_bom_handling(&bytes);
-            for chunk in [1, 2, 3, 7, 4096] {
-                let mut codec = ToUtf8AsCodec::new(
-                    encoding.new_decoder_without_bom_handling(),
-                    ErrorMode::Replace,
-                );
-                let output = run(&mut codec, &bytes, chunk);
-                assert_eq!(
-                    output,
-                    expected.as_bytes(),
-                    "{} chunk {chunk}",
-                    encoding.name()
-                );
-                assert!(!codec.had_replacements());
+            for in_chunk in CHUNK_SIZES {
+                for out_chunk in CHUNK_SIZES {
+                    let mut codec = ToUtf8AsCodec::new(
+                        encoding.new_decoder_without_bom_handling(),
+                        ErrorMode::Replace,
+                    );
+                    let output = run(&mut codec, &bytes, in_chunk, out_chunk);
+                    assert_eq!(
+                        output,
+                        expected.as_bytes(),
+                        "{} in {in_chunk} out {out_chunk}",
+                        encoding.name()
+                    );
+                    assert!(!codec.had_replacements());
+                }
             }
         }
     }
@@ -1450,7 +1455,7 @@ mod tests {
         }
         for chunk in [1, 3, 4096] {
             let mut codec = ToUtf8AsCodec::new(WINDOWS_1252.new_decoder(), ErrorMode::Fatal);
-            let output = run(&mut codec, &bytes, chunk);
+            let output = run(&mut codec, &bytes, chunk, chunk);
             assert_eq!(output, TEXT.as_bytes(), "chunk {chunk}");
             assert_eq!(codec.encoding(), UTF_16LE);
         }
@@ -1469,10 +1474,18 @@ mod tests {
             WINDOWS_1252,
         ] {
             let (expected, _, _) = encoding.encode(&text);
-            for chunk in [1, 2, 3, 7, 4096] {
-                let mut codec = FromUtf8AsCodec::new(encoding.new_encoder(), ErrorMode::Replace);
-                let output = run(&mut codec, text.as_bytes(), chunk);
-                assert_eq!(output, &expected[..], "{} chunk {chunk}", encoding.name());
+            for in_chunk in CHUNK_SIZES {
+                for out_chunk in CHUNK_SIZES {
+                    let mut codec =
+                        FromUtf8AsCodec::new(encoding.new_encoder(), ErrorMode::Replace);
+                    let output = run(&mut codec, text.as_bytes(), in_chunk, out_chunk);
+                    assert_eq!(
+                        output,
+                        &expected[..],
+                        "{} in {in_chunk} out {out_chunk}",
+                        encoding.name()
+                    );
+                }
             }
         }
     }
@@ -1481,11 +1494,11 @@ mod tests {
     fn replace_mode_reports_replacements() {
         let mut dec =
             ToUtf8AsCodec::new(UTF_8.new_decoder_without_bom_handling(), ErrorMode::Replace);
-        assert_eq!(run(&mut dec, b"a\xFFb", 1), "a\u{FFFD}b".as_bytes());
+        assert_eq!(run(&mut dec, b"a\xFFb", 1, 1), "a\u{FFFD}b".as_bytes());
         assert!(dec.had_replacements());
 
         let mut enc = FromUtf8AsCodec::new(WINDOWS_1252.new_encoder(), ErrorMode::Replace);
-        assert_eq!(run(&mut enc, "a日b".as_bytes(), 1), b"a&#26085;b");
+        assert_eq!(run(&mut enc, "a日b".as_bytes(), 1, 1), b"a&#26085;b");
         assert!(enc.had_unmappables());
     }
 
