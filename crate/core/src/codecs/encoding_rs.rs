@@ -4,9 +4,6 @@
 //! - documentation: <https://docs.rs/encoding_rs>
 //! - source: <https://github.com/hsivonen/encoding_rs>
 //!
-//! A decoder changes bytes in a legacy encoding to UTF-8. An encoder
-//! changes UTF-8 to bytes in a legacy encoding.
-//!
 //! Behind the `encoding_rs` feature flag.
 
 use ::encoding_rs::{CoderResult, Decoder, DecoderResult, Encoder, EncoderResult, Encoding};
