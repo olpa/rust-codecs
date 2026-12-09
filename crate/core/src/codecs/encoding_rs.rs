@@ -1076,7 +1076,8 @@ impl ToUtf8AsCodec {
         &self.0.inner.decoder
     }
 
-    /// The inner decoder, by value. The staged output is lost.
+    /// The inner decoder, by value. The adapter loses the output that it
+    /// did not write yet.
     pub fn into_inner(self) -> Decoder {
         self.0.inner.decoder
     }
@@ -1106,19 +1107,17 @@ impl ToUtf8AsCodec {
 }
 
 impl DrainCodec for ToUtf8AsCodec {
-    /// Write the staged output. A partial character stays in the inner
-    /// decoder: only more input or `finish` completes it.
+    /// Write the output that did not fit into an earlier `output`. A
+    /// partial character stays in the inner decoder.
     fn flush(&mut self, output: &mut [u8]) -> Result<DrainProgress, Error> {
         self.0.flush(output)
     }
 
-    /// Write the staged output, and end the stream of the inner decoder.
+    /// Write the output that did not fit into an earlier `output`, and
+    /// end the stream of the inner decoder.
     ///
-    /// Afterwards, `process` and `flush` will fail with
+    /// Afterwards, `process` and `flush` fail with
     /// [`ErrorKind::ContractViolation`].
-    ///
-    /// In [`ErrorMode::Replace`], an incomplete byte sequence at the end
-    /// becomes U+FFFD. In [`ErrorMode::Fatal`], it is an error.
     fn finish(&mut self, output: &mut [u8]) -> Result<DrainProgress, Error> {
         self.0.finish(output)
     }
@@ -1261,8 +1260,8 @@ impl FromUtf8AsCodec {
         &self.0.inner.encoder
     }
 
-    /// The inner encoder, by value. The staged output and a partial
-    /// character are lost.
+    /// The inner encoder, by value. The adapter loses the output that it
+    /// did not write yet, and a partial character.
     pub fn into_inner(self) -> Encoder {
         self.0.inner.encoder
     }
@@ -1303,19 +1302,17 @@ impl FromUtf8AsCodec {
 }
 
 impl DrainCodec for FromUtf8AsCodec {
-    /// Write the staged output. A partial character stays: only more
-    /// input completes it.
+    /// Write the output that did not fit into an earlier `output`. A
+    /// partial character stays: only more input completes it.
     fn flush(&mut self, output: &mut [u8]) -> Result<DrainProgress, Error> {
         self.0.flush(output)
     }
 
-    /// Write the staged output, and end the stream of the inner encoder.
+    /// Write the output that did not fit into an earlier `output`, and
+    /// end the stream of the inner encoder.
     ///
-    /// Afterwards, `process` and `flush` will fail with
+    /// Afterwards, `process` and `flush` fail with
     /// [`ErrorKind::ContractViolation`].
-    ///
-    /// The ISO-2022-JP encoder writes the escape sequence back to ASCII
-    /// here.
     fn finish(&mut self, output: &mut [u8]) -> Result<DrainProgress, Error> {
         self.0.finish(output)
     }
