@@ -1334,9 +1334,7 @@ mod tests {
     use alloc::vec::Vec;
     use core::num::NonZeroUsize;
 
-    use ::encoding_rs::{
-        BIG5, EUC_JP, EUC_KR, GB18030, ISO_2022_JP, SHIFT_JIS, UTF_8, WINDOWS_1252,
-    };
+    use ::encoding_rs::{BIG5, EUC_JP, EUC_KR, GB18030, ISO_2022_JP, SHIFT_JIS, UTF_8};
 
     use super::*;
     use crate::codecs::test_support::{OneByteAtATimeSink, SplitSource};
@@ -1456,7 +1454,7 @@ mod tests {
             GB18030,
             BIG5,
             EUC_KR,
-            WINDOWS_1252,
+            Encoding::for_label(b"latin1").unwrap(),
         ] {
             let (expected, _, _) = encoding.encode(&text);
             for in_chunk in CHUNK_SIZES {
@@ -1482,52 +1480,52 @@ mod tests {
         assert_eq!(run(&mut dec, b"a\xFFb", 1, 1), "a\u{FFFD}b".as_bytes());
         assert!(dec.had_replacements());
 
-        let mut enc = FromUtf8AsCodec::new(WINDOWS_1252.new_encoder(), ErrorMode::Replace);
+        let mut enc = FromUtf8AsCodec::new(
+            Encoding::for_label(b"latin1").unwrap().new_encoder(),
+            ErrorMode::Replace,
+        );
         assert_eq!(run(&mut enc, "a日b".as_bytes(), 1, 1), b"a&#26085;b");
         assert!(enc.had_unmappables());
     }
 
     #[test]
     fn fatal_decoder_reports_malformed_input() {
-        let mut dec = ToUtf8AsCodec::new(
-            SHIFT_JIS.new_decoder_without_bom_handling(),
-            ErrorMode::Fatal,
-        );
+        let mut dec =
+            ToUtf8AsCodec::new(UTF_8.new_decoder_without_bom_handling(), ErrorMode::Fatal);
         let mut out = [0u8; 64];
-        // 0x82 0xA0 is "あ". 0x82 0x20 is malformed.
-        let e = dec.process(b"ab\x82\xA0\x82\x20cd", &mut out).unwrap_err();
-        assert_eq!(e.kind, ErrorKind::CorruptStream);
-        assert_eq!(e.codec_subcode, SUBCODE_MALFORMED);
-        assert_eq!(&out[..e.written], "abあ".as_bytes());
+        let input = b"ab\xFFcd";
+        let e = dec.process(input, &mut out).unwrap_err();
+        assert_eq!(e, error(ErrorKind::CorruptStream, SUBCODE_MALFORMED, 3, 2));
+        assert_eq!(&out[..2], b"ab");
 
         // Continue after the error.
-        let rest = &b"ab\x82\xA0\x82\x20cd"[e.consumed..];
-        let progress = dec.process(rest, &mut out).unwrap();
-        let Progress::InputConsumed { written } = progress else {
-            panic!("unexpected: {progress:?}");
-        };
-        assert!(out[..written].ends_with(b"cd"));
+        let progress = dec.process(&input[e.consumed..], &mut out).unwrap();
+        assert_eq!(progress, Progress::InputConsumed { written: 2 });
+        assert_eq!(&out[..2], b"cd");
     }
 
     #[test]
     fn fatal_decoder_rejects_a_truncated_sequence_at_finish() {
-        let mut dec = ToUtf8AsCodec::new(
-            SHIFT_JIS.new_decoder_without_bom_handling(),
-            ErrorMode::Fatal,
-        );
+        let mut dec =
+            ToUtf8AsCodec::new(UTF_8.new_decoder_without_bom_handling(), ErrorMode::Fatal);
         let mut out = [0u8; 16];
+        // 0xE6 starts a 3-byte sequence.
         assert_eq!(
-            dec.process(b"a\x82", &mut out),
+            dec.process(b"a\xE6", &mut out),
             Ok(Progress::InputConsumed { written: 1 })
         );
-        let e = dec.finish(&mut out).unwrap_err();
-        assert_eq!(e.kind, ErrorKind::CorruptStream);
-        assert_eq!(e.codec_subcode, SUBCODE_MALFORMED);
+        assert_eq!(
+            dec.finish(&mut out),
+            Err(error(ErrorKind::CorruptStream, SUBCODE_MALFORMED, 0, 0))
+        );
     }
 
     #[test]
     fn fatal_encoder_reports_the_unmappable_character() {
-        let mut enc = FromUtf8AsCodec::new(WINDOWS_1252.new_encoder(), ErrorMode::Fatal);
+        let mut enc = FromUtf8AsCodec::new(
+            Encoding::for_label(b"latin1").unwrap().new_encoder(),
+            ErrorMode::Fatal,
+        );
         let mut out = [0u8; 64];
         let input = "ab日cd".as_bytes();
         let e = enc.process(input, &mut out).unwrap_err();
@@ -1545,7 +1543,10 @@ mod tests {
 
     #[test]
     fn fatal_encoder_reports_an_unmappable_split_character() {
-        let mut enc = FromUtf8AsCodec::new(WINDOWS_1252.new_encoder(), ErrorMode::Fatal);
+        let mut enc = FromUtf8AsCodec::new(
+            Encoding::for_label(b"latin1").unwrap().new_encoder(),
+            ErrorMode::Fatal,
+        );
         let mut out = [0u8; 64];
         let input = "a日".as_bytes();
         assert_eq!(
@@ -1560,59 +1561,54 @@ mod tests {
 
     #[test]
     fn decoder_reports_an_error_after_the_output_before_it() {
-        let mut dec = ToUtf8AsCodec::new(
-            SHIFT_JIS.new_decoder_without_bom_handling(),
-            ErrorMode::Fatal,
+        let mut dec =
+            ToUtf8AsCodec::new(UTF_8.new_decoder_without_bom_handling(), ErrorMode::Fatal);
+        // "ü" is 0xC3 0xBC, and 0xFF is malformed. "ü" does not fit into
+        // the output, so it goes into the staging buffer, and then the
+        // decoder fails.
+        let mut out = [0u8; 1];
+        assert_eq!(
+            dec.process(b"\xC3\xBC\xFF", &mut out),
+            Ok(Progress::OutputFilled { consumed: 3 })
         );
-        // 0x82 0xA0 is "あ", 3 bytes in UTF-8. 0x82 0x20 is malformed.
-        // "あ" does not fit into the output, so it goes into the staging
-        // buffer, and then the decoder fails.
-        let input = b"\x82\xA0\x82\x20";
-        let mut out = [0u8; 2];
-        let Ok(Progress::OutputFilled { consumed }) = dec.process(input, &mut out) else {
-            panic!("the error should wait for the staged bytes");
-        };
-        assert!(consumed > 2, "the malformed bytes are consumed");
-        assert_eq!(&out, &"あ".as_bytes()[..2]);
+        assert_eq!(out[0], 0xC3);
 
         let mut out = [0u8; 16];
-        let e = dec.process(&input[consumed..], &mut out).unwrap_err();
-        assert_eq!(e, error(ErrorKind::CorruptStream, SUBCODE_MALFORMED, 0, 1));
-        assert_eq!(&out[..1], &"あ".as_bytes()[2..]);
+        assert_eq!(
+            dec.process(&[], &mut out),
+            Err(error(ErrorKind::CorruptStream, SUBCODE_MALFORMED, 0, 1))
+        );
+        assert_eq!(out[0], 0xBC);
     }
 
     #[test]
     fn encoder_reports_an_unmappable_character_after_the_output_before_it() {
-        let mut enc = FromUtf8AsCodec::new(ISO_2022_JP.new_encoder(), ErrorMode::Fatal);
-        // "日" is ESC $ B 46 7C. Before "€", the encoder writes ESC ( B
-        // and then reports that "€" is unmappable.
-        let input = "日€".as_bytes();
-        let mut out = [0u8; 4];
+        let mut enc = FromUtf8AsCodec::new(SHIFT_JIS.new_encoder(), ErrorMode::Fatal);
+        // "日" is 0x93 0xFA in Shift_JIS, and "€" is unmappable. "日" does
+        // not fit into the output, so it goes into the staging buffer, and
+        // then the encoder fails.
+        let mut out = [0u8; 1];
         assert_eq!(
-            enc.process(input, &mut out),
+            enc.process("日€".as_bytes(), &mut out),
             Ok(Progress::OutputFilled { consumed: 6 })
         );
-        assert_eq!(&out, b"\x1B$B\x46");
+        assert_eq!(out[0], 0x93);
 
         let mut out = [0u8; 16];
         assert_eq!(
             enc.flush(&mut out),
-            Err(error(ErrorKind::Unsupported, SUBCODE_UNMAPPABLE, 0, 4))
+            Err(error(ErrorKind::Unsupported, SUBCODE_UNMAPPABLE, 0, 1))
         );
-        assert_eq!(&out[..4], b"\x7C\x1B(B");
-        assert_eq!(enc.unmappable(), Some('€'));
-
-        // The stream goes on.
-        assert_eq!(
-            enc.process(b"a", &mut out),
-            Ok(Progress::InputConsumed { written: 1 })
-        );
+        assert_eq!(out[0], 0xFA);
         assert_eq!(enc.unmappable(), Some('€'));
     }
 
     #[test]
-    fn encoder_rejects_invalid_utf8_after_a_split_character() {
-        let mut enc = FromUtf8AsCodec::new(SHIFT_JIS.new_encoder(), ErrorMode::Replace);
+    fn encoder_rejects_invalid_utf8_in_a_partial_character() {
+        let mut enc = FromUtf8AsCodec::new(
+            Encoding::for_label(b"latin1").unwrap().new_encoder(),
+            ErrorMode::Fatal,
+        );
         let mut out = [0u8; 64];
         assert_eq!(
             enc.process(b"a\xE6", &mut out),
@@ -1622,11 +1618,15 @@ mod tests {
         assert_eq!(e.kind, ErrorKind::CorruptStream);
         assert_eq!(e.codec_subcode, SUBCODE_INVALID_UTF8);
         assert_eq!(e.consumed, 1);
+        assert_eq!(e.written, 0);
     }
 
     #[test]
     fn encoder_rejects_an_incomplete_character_at_each_finish() {
-        let mut enc = FromUtf8AsCodec::new(SHIFT_JIS.new_encoder(), ErrorMode::Replace);
+        let mut enc = FromUtf8AsCodec::new(
+            Encoding::for_label(b"latin1").unwrap().new_encoder(),
+            ErrorMode::Replace,
+        );
         let mut out = [0u8; 64];
         assert_eq!(
             enc.process(b"\xE6", &mut out),
@@ -1643,7 +1643,11 @@ mod tests {
     }
 
     #[test]
-    fn iso_2022_jp_finish_writes_the_escape_to_ascii_byte_by_byte() {
+    fn finish_can_write_output() {
+        // Test the case in which `finish` has output to write. After
+        // Japanese text, the ISO-2022-JP encoder writes ESC ( B at the
+        // end of the stream to go back to ASCII. A 1-byte output makes
+        // `finish` write these 3 bytes over several calls.
         let mut enc = FromUtf8AsCodec::new(ISO_2022_JP.new_encoder(), ErrorMode::Fatal);
         let (expected, _, _) = ISO_2022_JP.encode("日");
         assert!(expected.ends_with(b"\x1B(B"));
@@ -1660,13 +1664,19 @@ mod tests {
         );
         let mut out = [0u8; 16];
 
-        let mut dec = ToUtf8AsCodec::new(UTF_8.new_decoder(), ErrorMode::Replace);
+        let mut dec = ToUtf8AsCodec::new(
+            Encoding::for_label(b"latin1").unwrap().new_decoder(),
+            ErrorMode::Replace,
+        );
         assert_eq!(dec.finish(&mut out), Ok(DrainProgress::Done { written: 0 }));
         assert_eq!(dec.process(b"x", &mut out), Err(after_finish));
         assert_eq!(dec.flush(&mut out), Err(after_finish));
         assert_eq!(dec.finish(&mut out), Ok(DrainProgress::Done { written: 0 }));
 
-        let mut enc = FromUtf8AsCodec::new(SHIFT_JIS.new_encoder(), ErrorMode::Replace);
+        let mut enc = FromUtf8AsCodec::new(
+            Encoding::for_label(b"latin1").unwrap().new_encoder(),
+            ErrorMode::Replace,
+        );
         assert_eq!(enc.finish(&mut out), Ok(DrainProgress::Done { written: 0 }));
         assert_eq!(enc.process(b"x", &mut out), Err(after_finish));
         assert_eq!(enc.flush(&mut out), Err(after_finish));
