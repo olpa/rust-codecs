@@ -1371,56 +1371,55 @@ mod tests {
         TEXT.repeat(repeat)
     }
 
-    // ----
-    // Sanity checks
-    // ----
-
-    /// "grüß" in Latin-1: `ü` is 0xFC, `ß` is 0xDF.
-    const GRUSS_LATIN1: &[u8] = b"gr\xFC\xDF";
-
-    /// The encoding for the label "latin1". The WHATWG Encoding Standard
-    /// maps it to windows-1252, which is the same as Latin-1 for "grüß".
-    fn latin1() -> &'static Encoding {
-        Encoding::for_label(b"latin1").unwrap()
-    }
+    const GRUESS_LATIN1: &[u8] = b"gr\xFC\xDF";
+    const GRUESS_UTF8: &[u8] = b"gr\xC3\xBC\xC3\x9F";
 
     #[test]
     fn sanity_decode_latin1_to_utf8() {
-        let mut dec = ToUtf8AsCodec::new(latin1().new_decoder(), ErrorMode::Fatal);
+        let mut dec = ToUtf8AsCodec::new(
+            Encoding::for_label(b"latin1").unwrap().new_decoder(),
+            ErrorMode::Fatal,
+        );
+        const OUT_LEN: usize = GRUESS_UTF8.len();
         let mut out = [0u8; 16];
-        let progress = dec.process(GRUSS_LATIN1, &mut out).unwrap();
-        assert_eq!(progress, Progress::InputConsumed { written: 6 });
-        assert_eq!(&out[..6], "grüß".as_bytes());
-        assert_eq!(dec.finish(&mut out), Ok(DrainProgress::Done { written: 0 }));
+        let progress = dec.process(GRUESS_LATIN1, &mut out).unwrap();
+        assert_eq!(progress, Progress::InputConsumed { written: OUT_LEN });
+        let progress = dec.finish(&mut out[OUT_LEN..]).unwrap();
+        assert_eq!(progress, DrainProgress::Done { written: 0 });
+        assert_eq!(&out[..OUT_LEN], GRUESS_UTF8);
     }
 
     #[test]
     fn sanity_encode_utf8_to_latin1() {
-        let mut enc = FromUtf8AsCodec::new(latin1().new_encoder(), ErrorMode::Fatal);
+        let mut enc = FromUtf8AsCodec::new(
+            Encoding::for_label(b"latin1").unwrap().new_encoder(),
+            ErrorMode::Fatal,
+        );
+        const OUT_LEN: usize = GRUESS_LATIN1.len();
         let mut out = [0u8; 16];
-        let progress = enc.process("grüß".as_bytes(), &mut out).unwrap();
-        assert_eq!(progress, Progress::InputConsumed { written: 4 });
-        assert_eq!(&out[..4], GRUSS_LATIN1);
-        assert_eq!(enc.finish(&mut out), Ok(DrainProgress::Done { written: 0 }));
+        let progress = enc.process(GRUESS_UTF8, &mut out).unwrap();
+        assert_eq!(progress, Progress::InputConsumed { written: OUT_LEN });
+        let progress = enc.finish(&mut out[OUT_LEN..]).unwrap();
+        assert_eq!(progress, DrainProgress::Done { written: 0 });
+        assert_eq!(&out[..OUT_LEN], GRUESS_LATIN1);
     }
 
     #[test]
     fn sanity_encoder_rejects_input_that_is_not_utf8() {
         // Latin-1 bytes are not valid UTF-8: 0xFC is not followed by
         // continuation bytes.
-        let mut enc = FromUtf8AsCodec::new(latin1().new_encoder(), ErrorMode::Fatal);
+        let mut enc = FromUtf8AsCodec::new(
+            Encoding::for_label(b"latin1").unwrap().new_encoder(),
+            ErrorMode::Fatal,
+        );
         let mut out = [0u8; 16];
-        let e = enc.process(GRUSS_LATIN1, &mut out).unwrap_err();
+        let e = enc.process(GRUESS_LATIN1, &mut out).unwrap_err();
         assert_eq!(
             e,
             error(ErrorKind::CorruptStream, SUBCODE_INVALID_UTF8, 2, 2)
         );
         assert_eq!(&out[..2], b"gr");
     }
-
-    // ----
-    // Detailed tests
-    // ----
 
     #[test]
     fn decode_matches_one_shot_decode() {
