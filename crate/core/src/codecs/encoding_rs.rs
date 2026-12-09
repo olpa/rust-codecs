@@ -1040,6 +1040,12 @@ impl Inner for ToUtf8Inner {
 ///
 /// # Errors
 ///
+/// The adapter reports an error after it writes the output from before
+/// the error. If `output` becomes full first, the call reports
+/// `OutputFilled`, and a later call reports the error with `consumed` 0.
+///
+/// The adapter reports these errors:
+///
 /// - In [`ErrorMode::Fatal`], a malformed byte sequence:
 ///   [`ErrorKind::CorruptStream`] with the subcode
 ///   [`SUBCODE_MALFORMED`]. The `consumed` field counts the bytes up to
@@ -1052,10 +1058,6 @@ impl Inner for ToUtf8Inner {
 ///   `flush` fail with [`ErrorKind::ContractViolation`]. `encoding_rs`
 ///   panics if a decoder is used after the end of its stream, and this
 ///   error prevents that.
-///
-/// The adapter reports an error after it writes the output from before
-/// the error. If `output` fills up first, the call reports
-/// `OutputFilled`, and a later call reports the error with `consumed` 0.
 #[derive(Debug)]
 pub struct ToUtf8AsCodec(Adapter<ToUtf8Inner>);
 
@@ -1219,6 +1221,12 @@ impl Inner for FromUtf8Inner {
 ///
 /// # Errors
 ///
+/// The adapter reports an error after it writes the output from before
+/// the error. If `output` becomes full first, the call reports
+/// `OutputFilled`, and a later call reports the error with `consumed` 0.
+///
+/// The adapter reports these errors:
+///
 /// - The input is not valid UTF-8: [`ErrorKind::CorruptStream`] with
 ///   the subcode [`SUBCODE_INVALID_UTF8`]. The `consumed` field points
 ///   to the invalid bytes. This error does not depend on the mode.
@@ -1231,11 +1239,9 @@ impl Inner for FromUtf8Inner {
 ///   [`unmappable`](Self::unmappable) to get it. The next `process`
 ///   call works with the input after `consumed`.
 /// - After `finish` ends the stream of the inner encoder, `process` and
-///   `flush` fail with [`ErrorKind::ContractViolation`].
-///
-/// The adapter reports an error after it writes the output from before
-/// the error. If `output` fills up first, the call reports
-/// `OutputFilled`, and a later call reports the error with `consumed` 0.
+///   `flush` fail with [`ErrorKind::ContractViolation`]. `encoding_rs`
+///   panics if an encoder is used after the end of its stream, and this
+///   error prevents that.
 #[derive(Debug)]
 pub struct FromUtf8AsCodec(Adapter<FromUtf8Inner>);
 
