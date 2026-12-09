@@ -401,10 +401,6 @@ trait Inner {
 
     /// Call the inner codec once. `last` marks the end of the stream.
     fn step(&mut self, src: &Self::Input, dst: &mut [u8], last: bool) -> InnerStep;
-
-    /// Prepare for a new `process` or `finish` call. The default does
-    /// nothing.
-    fn start_call(&mut self) {}
 }
 
 /// If the output of the caller has no room for a whole output atomic
@@ -644,15 +640,6 @@ impl<C: Inner> Adapter<C> {
         }
     }
 
-    /// Prepare the inner codec for a new call, unless an error is
-    /// pending: the inner codec keeps the details of this error, such as
-    /// the unmappable character.
-    fn start_call(&mut self) {
-        if self.pending_error.is_none() {
-            self.inner.start_call();
-        }
-    }
-
     /// Report `error` after the output from before it. The counts of
     /// `error` are relative to the current call.
     ///
@@ -693,7 +680,6 @@ impl<C: Inner> Adapter<C> {
     /// After the call, the adapter can keep bytes for the next calls: the
     /// partial unit, and the staged bytes that did not fit into `output`.
     fn process(&mut self, input: &[u8], output: &mut [u8]) -> Result<Progress, Error> {
-        self.start_call();
         self.phase.check_open()?;
 
         //
@@ -828,7 +814,6 @@ impl<C: Inner> Adapter<C> {
     /// When `output` becomes full, the staged bytes stay for the next
     /// call.
     fn finish(&mut self, output: &mut [u8]) -> Result<DrainProgress, Error> {
-        self.start_call();
         if self.phase.is_finished() {
             return Ok(DrainProgress::Done { written: 0 });
         }
@@ -1109,9 +1094,15 @@ impl ToUtf8AsCodec {
     }
 
     /// Whether the decoder wrote U+FFFD for malformed input. Only in
-    /// [`ErrorMode::Replace`].
+    /// [`ErrorMode::Replace`]. The value stays until
+    /// [`clear_had_replacements`](Self::clear_had_replacements).
     pub fn had_replacements(&self) -> bool {
         self.0.inner.had_replacements
+    }
+
+    /// Reset [`had_replacements`](Self::had_replacements) to `false`.
+    pub fn clear_had_replacements(&mut self) {
+        self.0.inner.had_replacements = false;
     }
 }
 
@@ -1150,7 +1141,7 @@ struct FromUtf8Inner {
     encoder: Encoder,
     mode: ErrorMode,
     had_unmappables: bool,
-    /// The unmappable character of the last error.
+    /// The character of the last unmappable error.
     unmappable: Option<char>,
 }
 
@@ -1213,11 +1204,6 @@ impl Inner for FromUtf8Inner {
                 InnerStep::new(stop, read, written)
             }
         }
-    }
-
-    /// Forget the unmappable character of the last error.
-    fn start_call(&mut self) {
-        self.unmappable = None;
     }
 }
 
@@ -1289,15 +1275,27 @@ impl FromUtf8AsCodec {
     }
 
     /// Whether the encoder wrote a numeric character reference for an
-    /// unmappable character. Only in [`ErrorMode::Replace`].
+    /// unmappable character. Only in [`ErrorMode::Replace`]. The value
+    /// stays until [`clear_had_unmappables`](Self::clear_had_unmappables).
     pub fn had_unmappables(&self) -> bool {
         self.0.inner.had_unmappables
     }
 
-    /// The unmappable character of the last error, if the error has
-    /// this reason. Only in [`ErrorMode::Fatal`].
+    /// Reset [`had_unmappables`](Self::had_unmappables) to `false`.
+    pub fn clear_had_unmappables(&mut self) {
+        self.0.inner.had_unmappables = false;
+    }
+
+    /// The character of the last unmappable error. Only in
+    /// [`ErrorMode::Fatal`]. The value stays until the next unmappable
+    /// error or [`clear_unmappable`](Self::clear_unmappable).
     pub fn unmappable(&self) -> Option<char> {
         self.0.inner.unmappable
+    }
+
+    /// Reset [`unmappable`](Self::unmappable) to `None`.
+    pub fn clear_unmappable(&mut self) {
+        self.0.inner.unmappable = None;
     }
 }
 
@@ -1544,7 +1542,7 @@ mod tests {
         let progress = enc.process(&input[e.consumed..], &mut out).unwrap();
         assert_eq!(progress, Progress::InputConsumed { written: 2 });
         assert_eq!(&out[..2], b"cd");
-        assert_eq!(enc.unmappable(), None);
+        assert_eq!(enc.unmappable(), Some('日'));
     }
 
     #[test]
@@ -1611,7 +1609,7 @@ mod tests {
             enc.process(b"a", &mut out),
             Ok(Progress::InputConsumed { written: 1 })
         );
-        assert_eq!(enc.unmappable(), None);
+        assert_eq!(enc.unmappable(), Some('€'));
     }
 
     #[test]
