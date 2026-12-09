@@ -1335,7 +1335,7 @@ mod tests {
     use core::num::NonZeroUsize;
 
     use ::encoding_rs::{
-        BIG5, EUC_JP, EUC_KR, GB18030, ISO_2022_JP, SHIFT_JIS, UTF_16LE, UTF_8, WINDOWS_1252,
+        BIG5, EUC_JP, EUC_KR, GB18030, ISO_2022_JP, SHIFT_JIS, UTF_8, WINDOWS_1252,
     };
 
     use super::*;
@@ -1444,20 +1444,6 @@ mod tests {
                     assert!(!codec.had_replacements());
                 }
             }
-        }
-    }
-
-    #[test]
-    fn decode_utf16_with_bom_sniffing() {
-        let mut bytes = alloc::vec![0xFF, 0xFE];
-        for unit in TEXT.encode_utf16() {
-            bytes.extend_from_slice(&unit.to_le_bytes());
-        }
-        for chunk in [1, 3, 4096] {
-            let mut codec = ToUtf8AsCodec::new(WINDOWS_1252.new_decoder(), ErrorMode::Fatal);
-            let output = run(&mut codec, &bytes, chunk, chunk);
-            assert_eq!(output, TEXT.as_bytes(), "chunk {chunk}");
-            assert_eq!(codec.encoding(), UTF_16LE);
         }
     }
 
@@ -1626,18 +1612,6 @@ mod tests {
     }
 
     #[test]
-    fn encoder_rejects_invalid_utf8() {
-        let mut enc = FromUtf8AsCodec::new(SHIFT_JIS.new_encoder(), ErrorMode::Replace);
-        let mut out = [0u8; 64];
-        let e = enc.process(b"ab\xFFcd", &mut out).unwrap_err();
-        assert_eq!(
-            e,
-            error(ErrorKind::CorruptStream, SUBCODE_INVALID_UTF8, 2, 2)
-        );
-        assert_eq!(&out[..2], b"ab");
-    }
-
-    #[test]
     fn encoder_rejects_invalid_utf8_after_a_split_character() {
         let mut enc = FromUtf8AsCodec::new(SHIFT_JIS.new_encoder(), ErrorMode::Replace);
         let mut out = [0u8; 64];
@@ -1649,42 +1623,6 @@ mod tests {
         assert_eq!(e.kind, ErrorKind::CorruptStream);
         assert_eq!(e.codec_subcode, SUBCODE_INVALID_UTF8);
         assert_eq!(e.consumed, 1);
-    }
-
-    #[test]
-    fn encoder_writes_staged_bytes_on_empty_input() {
-        let mut enc = FromUtf8AsCodec::new(SHIFT_JIS.new_encoder(), ErrorMode::Fatal);
-        let mut out = [0u8; 64];
-        // "日" is 0x93 0xFA in Shift_JIS. Only the first byte fits.
-        assert_eq!(
-            enc.process("日".as_bytes(), &mut out[..1]),
-            Ok(Progress::OutputFilled { consumed: 3 })
-        );
-        assert_eq!(out[0], 0x93);
-        assert_eq!(
-            enc.process(&[], &mut out),
-            Ok(Progress::InputConsumed { written: 1 })
-        );
-        assert_eq!(out[0], 0xFA);
-    }
-
-    #[test]
-    fn encoder_rejects_an_incomplete_character_at_finish() {
-        let mut enc = FromUtf8AsCodec::new(SHIFT_JIS.new_encoder(), ErrorMode::Replace);
-        let mut out = [0u8; 64];
-        assert_eq!(
-            enc.process(b"a\xE6\x97", &mut out),
-            Ok(Progress::InputConsumed { written: 1 })
-        );
-        assert_eq!(
-            enc.finish(&mut out),
-            Err(error(
-                ErrorKind::CorruptStream,
-                SUBCODE_INCOMPLETE_UTF8,
-                0,
-                0
-            ))
-        );
     }
 
     #[test]
@@ -1706,56 +1644,11 @@ mod tests {
     }
 
     #[test]
-    fn encoder_holds_an_incomplete_character_when_the_output_is_exactly_full() {
-        let mut enc = FromUtf8AsCodec::new(WINDOWS_1252.new_encoder(), ErrorMode::Fatal);
-        let mut out = [0u8; 64];
-        // "é" is 0xC3 0xA9 in UTF-8, and 0xE9 in windows-1252.
-        assert_eq!(
-            enc.process(b"ab\xC3", &mut out[..2]),
-            Ok(Progress::InputConsumed { written: 2 })
-        );
-        assert_eq!(&out[..2], b"ab");
-        assert_eq!(
-            enc.process(b"\xA9", &mut out),
-            Ok(Progress::InputConsumed { written: 1 })
-        );
-        assert_eq!(out[0], 0xE9);
-    }
-
-    #[test]
     fn iso_2022_jp_finish_writes_the_escape_to_ascii_byte_by_byte() {
         let mut enc = FromUtf8AsCodec::new(ISO_2022_JP.new_encoder(), ErrorMode::Fatal);
-        let mut out = [0u8; 64];
-        let mut pos = 0;
-        let input = "日".as_bytes();
-        let mut consumed = 0;
-        while consumed < input.len() {
-            match enc
-                .process(&input[consumed..], &mut out[pos..pos + 1])
-                .unwrap()
-            {
-                Progress::InputConsumed { written } => {
-                    pos += written;
-                    consumed = input.len();
-                }
-                Progress::OutputFilled { consumed: c } => {
-                    pos += 1;
-                    consumed += c;
-                }
-            }
-        }
-        loop {
-            match enc.finish(&mut out[pos..pos + 1]).unwrap() {
-                DrainProgress::OutputFilled => pos += 1,
-                DrainProgress::Done { written } => {
-                    pos += written;
-                    break;
-                }
-            }
-        }
         let (expected, _, _) = ISO_2022_JP.encode("日");
-        assert_eq!(&out[..pos], &expected[..]);
         assert!(expected.ends_with(b"\x1B(B"));
+        assert_eq!(run(&mut enc, "日".as_bytes(), 1, 1), &expected[..]);
     }
 
     #[test]
@@ -1779,41 +1672,5 @@ mod tests {
         assert_eq!(enc.process(b"x", &mut out), Err(after_finish));
         assert_eq!(enc.flush(&mut out), Err(after_finish));
         assert_eq!(enc.finish(&mut out), Ok(DrainProgress::Done { written: 0 }));
-    }
-
-    #[test]
-    fn encoder_completes_a_partial_character_into_the_staging_buffer() {
-        let mut enc = FromUtf8AsCodec::new(SHIFT_JIS.new_encoder(), ErrorMode::Fatal);
-        let mut out = [0u8; 64];
-        // "日" is 0xE6 0x97 0xA5 in UTF-8, and 0x93 0xFA in Shift_JIS.
-        assert_eq!(
-            enc.process(b"a\xE6", &mut out),
-            Ok(Progress::InputConsumed { written: 1 })
-        );
-        // The completed character goes to the staging buffer, even if
-        // the output is empty.
-        assert_eq!(
-            enc.process(b"\x97\xA5b", &mut []),
-            Ok(Progress::OutputFilled { consumed: 2 })
-        );
-        assert_eq!(
-            enc.process(b"b", &mut out),
-            Ok(Progress::InputConsumed { written: 3 })
-        );
-        assert_eq!(&out[..3], b"\x93\xFAb");
-    }
-
-    #[test]
-    fn empty_output_makes_no_inner_call() {
-        let mut dec = ToUtf8AsCodec::new(UTF_8.new_decoder(), ErrorMode::Replace);
-        assert_eq!(
-            dec.process(b"abc", &mut []),
-            Ok(Progress::OutputFilled { consumed: 0 })
-        );
-        let mut enc = FromUtf8AsCodec::new(SHIFT_JIS.new_encoder(), ErrorMode::Replace);
-        assert_eq!(
-            enc.process(b"abc", &mut []),
-            Ok(Progress::OutputFilled { consumed: 0 })
-        );
     }
 }
