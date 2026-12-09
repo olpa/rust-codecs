@@ -529,7 +529,7 @@ fn convert_into_output_and_staged<C: Inner>(
         InnerStop::NextDoesNotFit => {
             // A unit that did not fit into the rest of `output` must be
             // longer than the rest.
-            if staged.len <= output.len() - written {
+            if staged.end <= output.len() - written {
                 return Err(error(
                     ErrorKind::ContractViolation,
                     SUBCODE_NO_PROGRESS,
