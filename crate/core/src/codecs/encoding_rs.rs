@@ -5,6 +5,41 @@
 //! - source: <https://github.com/hsivonen/encoding_rs>
 //!
 //! Behind the `encoding_rs` feature flag.
+//!
+//! # Example
+//!
+//! Convert Russian text from IBM866 (DOS) to windows-1251. A
+//! [`Chain`](crate::Chain) of two adapters does it: the decoder
+//! converts IBM866 to UTF-8, and the encoder converts UTF-8 to
+//! windows-1251.
+//!
+//! ```
+//! # #[cfg(feature = "alloc")]
+//! # {
+//! use encoding_rs::{IBM866, WINDOWS_1251};
+//! use rust_codecs_core::encoding_rs::{ErrorMode, FromUtf8AsCodec, ToUtf8AsCodec};
+//! use rust_codecs_core::sources_and_sinks::slice::SliceSource;
+//! use rust_codecs_core::sources_and_sinks::vec::VecSink;
+//! use rust_codecs_core::{stream_to_stream, Chain};
+//!
+//! // "Привет, мир!" ("Hello, world!") in IBM866.
+//! let ibm866 = b"\x8F\xE0\xA8\xA2\xA5\xE2, \xAC\xA8\xE0!";
+//!
+//! let chain = Chain::new(
+//!     ToUtf8AsCodec::new(IBM866.new_decoder(), ErrorMode::Fatal),
+//!     FromUtf8AsCodec::new(WINDOWS_1251.new_encoder(), ErrorMode::Fatal),
+//!     vec![0u8; 4096],
+//! )
+//! .unwrap();
+//!
+//! let mut source = SliceSource::new(ibm866);
+//! let mut sink = VecSink::default();
+//! stream_to_stream(&mut source, chain, &mut sink).unwrap();
+//!
+//! // "Привет, мир!" in windows-1251.
+//! assert_eq!(sink.into_inner(), b"\xCF\xF0\xE8\xE2\xE5\xF2, \xEC\xE8\xF0!");
+//! # }
+//! ```
 
 use ::encoding_rs::{CoderResult, Decoder, DecoderResult, Encoder, EncoderResult, Encoding};
 
