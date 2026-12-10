@@ -1008,8 +1008,9 @@ impl Inner for ToUtf8Inner {
 /// - In [`ErrorMode::Fatal`], a malformed byte sequence:
 ///   [`ErrorKind::CorruptStream`] with the subcode
 ///   [`SUBCODE_MALFORMED`]. The `consumed` field counts the bytes up to
-///   the end of the malformed sequence. The next `process` call works
-///   with the input after `consumed`.
+///   the end of the malformed sequence. It can also count a few bytes
+///   after the sequence, because the decoder already read them. The
+///   next `process` call works with the input after `consumed`.
 /// - In [`ErrorMode::Fatal`], the input ends in the middle of a
 ///   sequence: `finish` fails with [`ErrorKind::CorruptStream`] and the
 ///   subcode [`SUBCODE_MALFORMED`].
