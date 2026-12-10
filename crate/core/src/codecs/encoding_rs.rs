@@ -63,7 +63,8 @@ use crate::{Codec, DrainCodec, DrainProgress, Error, ErrorKind, Progress, Transf
 // `finish` has three steps.
 //
 // 1. Write the staged bytes.
-// 2. If there is a partial unit, fail: it cannot complete any more.
+// 2. If there is a partial unit, drop it and fail: it cannot complete
+//    any more.
 // 3. Call the inner codec with empty input and `last` set. The inner
 //    codec then writes its last bytes. They are few: they go into the
 //    empty staging buffer, and then into the output.
@@ -335,8 +336,9 @@ enum Tail<'a> {
     /// The bytes are the start of an input unit. The input ends before
     /// the unit is complete.
     Incomplete(&'a [u8]),
-    /// The bytes are not valid input.
-    Invalid,
+    /// The bytes at the start of the tail are not valid input. The
+    /// slice holds these bytes only, not the bytes after them.
+    Invalid(&'a [u8]),
 }
 
 /// The part of an adapter that is specific to the inner codec: an
@@ -728,10 +730,12 @@ impl<C: Inner> Adapter<C> {
                 self.in_partial_unit.set(bytes);
                 Ok(Progress::InputConsumed { written })
             }
-            Tail::Invalid => Err(error(
+            // The invalid bytes count as consumed. The next call starts
+            // after them.
+            Tail::Invalid(bytes) => Err(error(
                 ErrorKind::CorruptStream,
                 C::SUBCODE_INVALID,
-                partial_taken + rest_len,
+                partial_taken + rest_len + bytes.len(),
                 written,
             )),
         }
@@ -752,7 +756,7 @@ impl<C: Inner> Adapter<C> {
     /// End the stream.
     ///
     /// 1. Write the staged bytes. Then report a pending error.
-    /// 2. Fail on a partial unit.
+    /// 2. Drop a partial unit, and fail.
     /// 3. End the stream of the inner codec into the staging buffer.
     ///    Then write the staged bytes.
     ///
@@ -813,8 +817,8 @@ impl<C: Inner> Adapter<C> {
         Ok(DrainProgress::Done { written })
     }
 
-    /// Fail on a partial unit, and end the stream of the inner codec into
-    /// the staging buffer. The staging buffer must be empty.
+    /// Drop a partial unit and fail, or end the stream of the inner
+    /// codec into the staging buffer. The staging buffer must be empty.
     ///
     /// On success, the phase becomes `Finishing`. After an error, it
     /// stays `Open`, and the next `finish` call tries again.
@@ -822,8 +826,10 @@ impl<C: Inner> Adapter<C> {
         //
         // Fail on a partial unit:
         // No more input comes, so the partial unit cannot complete.
+        // Drop it, so that the next call ends the stream.
         //
         if self.in_partial_unit.len > 0 {
+            self.in_partial_unit.len = 0;
             return Err(error(ErrorKind::CorruptStream, C::SUBCODE_INCOMPLETE, 0, 0));
         }
 
@@ -883,7 +889,7 @@ impl<C: Inner> Adapter<C> {
             match C::split(self.in_partial_unit.bytes()) {
                 (unit, Tail::Empty) => break unit,
                 (_, Tail::Incomplete(_)) => {}
-                (_, Tail::Invalid) => {
+                (_, Tail::Invalid(_)) => {
                     self.in_partial_unit.len = 0;
                     // The byte that broke the unit is not consumed.
                     return Err(error(
@@ -1120,7 +1126,7 @@ impl Inner for FromUtf8Inner {
         // `error_len`.
         let tail = match core::str::from_utf8(bytes) {
             Err(e) if e.error_len().is_none() => Tail::Incomplete(invalid),
-            Err(_) | Ok(_) => Tail::Invalid,
+            Err(_) | Ok(_) => Tail::Invalid(invalid),
         };
         (valid, tail)
     }
@@ -1180,11 +1186,13 @@ impl Inner for FromUtf8Inner {
 /// The adapter reports these errors:
 ///
 /// - The input is not valid UTF-8: [`ErrorKind::CorruptStream`] with
-///   the subcode [`SUBCODE_INVALID_UTF8`]. The `consumed` field points
-///   to the invalid bytes. This error does not depend on the mode.
+///   the subcode [`SUBCODE_INVALID_UTF8`]. The `consumed` field counts
+///   the invalid bytes. The next `process` call works with the input
+///   after `consumed`. This error does not depend on the mode.
 /// - The input ends in the middle of a character: `finish` fails with
 ///   [`ErrorKind::CorruptStream`] and the subcode
-///   [`SUBCODE_INCOMPLETE_UTF8`].
+///   [`SUBCODE_INCOMPLETE_UTF8`]. The adapter drops the incomplete
+///   character, and the next `finish` call ends the stream.
 /// - In [`ErrorMode::Fatal`], an unmappable character:
 ///   [`ErrorKind::Unsupported`] with the subcode [`SUBCODE_UNMAPPABLE`].
 ///   The `consumed` field counts the character. Call
@@ -1367,7 +1375,7 @@ mod tests {
         let e = enc.process(GRUESS_LATIN1, &mut out).unwrap_err();
         assert_eq!(
             e,
-            error(ErrorKind::CorruptStream, SUBCODE_INVALID_UTF8, 2, 2)
+            error(ErrorKind::CorruptStream, SUBCODE_INVALID_UTF8, 3, 2)
         );
         assert_eq!(&out[..2], b"gr");
     }
@@ -1575,7 +1583,24 @@ mod tests {
     }
 
     #[test]
-    fn encoder_rejects_an_incomplete_character_at_each_finish() {
+    fn encoder_continues_after_invalid_utf8() {
+        let mut enc = FromUtf8AsCodec::new(SHIFT_JIS.new_encoder(), ErrorMode::Fatal);
+        let mut out = [0u8; 64];
+        let input = b"ab\xFFcd";
+        assert_eq!(
+            enc.process(input, &mut out),
+            Err(error(ErrorKind::CorruptStream, SUBCODE_INVALID_UTF8, 3, 2))
+        );
+        assert_eq!(&out[..2], b"ab");
+        assert_eq!(
+            enc.process(&input[3..], &mut out),
+            Ok(Progress::InputConsumed { written: 2 })
+        );
+        assert_eq!(&out[..2], b"cd");
+    }
+
+    #[test]
+    fn encoder_drops_an_incomplete_character_at_finish() {
         let mut enc = FromUtf8AsCodec::new(
             Encoding::for_label(b"latin1").unwrap().new_encoder(),
             ErrorMode::Replace,
@@ -1585,14 +1610,16 @@ mod tests {
             enc.process(b"\xE6", &mut out),
             Ok(Progress::InputConsumed { written: 0 })
         );
-        let incomplete = Err(error(
-            ErrorKind::CorruptStream,
-            SUBCODE_INCOMPLETE_UTF8,
-            0,
-            0,
-        ));
-        assert_eq!(enc.finish(&mut out), incomplete);
-        assert_eq!(enc.finish(&mut out), incomplete);
+        assert_eq!(
+            enc.finish(&mut out),
+            Err(error(
+                ErrorKind::CorruptStream,
+                SUBCODE_INCOMPLETE_UTF8,
+                0,
+                0,
+            ))
+        );
+        assert_eq!(enc.finish(&mut out), Ok(DrainProgress::Done { written: 0 }));
     }
 
     #[test]
