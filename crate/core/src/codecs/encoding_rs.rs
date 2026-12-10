@@ -549,7 +549,7 @@ fn check_input_empty(consumed: usize, input_len: usize, written: usize) -> Resul
 /// # Invariants
 ///
 /// - Between calls, `in_partial_unit` is empty or holds an incomplete
-///   unit. It never holds a complete unit, also not after an error.
+///   unit. It never holds a complete unit, not even after an error.
 /// - For the decoder, `in_partial_unit` is always empty: the
 ///   `encoding_rs` decoder keeps the partial unit.
 /// - After a call that reported `InputConsumed` or `Done`, the staging
@@ -566,23 +566,16 @@ fn check_input_empty(consumed: usize, input_len: usize, written: usize) -> Resul
 ///   phase is `Open`.
 #[derive(Debug)]
 struct Adapter<C> {
+    /// The `encoding_rs` decoder or encoder, wrapped in an [`Inner`].
     inner: C,
-    out_staged: Staged,
-    /// An incomplete unit at the end of the last input.
-    ///
-    /// A completed unit goes into the empty staging buffer, not into
-    /// `output`. If it went into `output`, a full output could leave a
-    /// complete unit here. Then `process` and `finish` would need extra
-    /// cases for it.
+    /// An incomplete atomic unit at the end of the last input.
     in_partial_unit: PartialUnit,
+    /// Bytes that wait for room in `output`.
+    out_staged: Staged,
     /// `Open` until the inner codec ends its stream, then `Finishing`
-    /// until `finish` reports `Done`. Unlike in other codecs, a `finish`
-    /// call that ends before the inner codec ends its stream leaves the
-    /// phase `Open`.
+    /// until `finish` reports `Done`.
     phase: FinishPhase,
-    /// An error that waits for the staged bytes from before it. The next
-    /// call writes the staged bytes, then reports the error. Its counts
-    /// are zero.
+    /// An error that waits for the staged bytes from before it.
     pending_error: Option<Error>,
 }
 
@@ -590,8 +583,8 @@ impl<C: Inner> Adapter<C> {
     const fn new(inner: C) -> Self {
         Self {
             inner,
-            out_staged: Staged::new(),
             in_partial_unit: PartialUnit::new(),
+            out_staged: Staged::new(),
             phase: FinishPhase::Open,
             pending_error: None,
         }
