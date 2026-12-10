@@ -19,32 +19,24 @@ use crate::{Codec, DrainCodec, DrainProgress, Error, ErrorKind, Progress, Transf
 //
 // - Inner codec: the `encoding_rs` decoder or encoder.
 // - Input atomic unit: the smallest input that the inner codec
-//   converts. For the encoder, it is one UTF-8 character. A decoder
-//   takes any bytes.
+//   converts. For the encoder, it is one UTF-8 character. For a
+//   decoder, it is the byte sequence of one character, for example
+//   2 bytes in Shift_JIS.
 // - Output atomic unit: the bytes that the inner codec writes as a
 //   whole, for example one character, a numeric character reference,
 //   or an escape sequence.
-// - Partial unit (`in_partial_unit`): an incomplete input atomic unit
-//   at the end of an input. Only the encoder keeps a partial unit. A
-//   decoder keeps a split byte sequence inside the `encoding_rs`
-//   decoder.
-// - Staged bytes (`out_staged`): output that the inner codec wrote, but
-//   that did not fit into the output of the caller.
+// - Partial unit: an incomplete input atomic unit at the end of an
+//   input.
+// - Staged bytes: output that the inner codec wrote, but that did not
+//   fit into the output of the caller. The adapter keeps them in the
+//   staging buffer.
 //
 // Why the adapter needs the partial unit and the staged bytes
 //
 // To fulfill the `Codec` contract, the adapter must accept the input
-// and the output split at any byte. The inner codec cannot accept
-// every split:
-//
-// - The encoder reads `&str`. An input can end inside a UTF-8
-//   character. The adapter keeps these bytes as the partial unit until
-//   the next input completes the character.
-// - The inner codec writes only whole output atomic units. If the next
-//   output atomic unit does not fit, the inner codec stops, even if
-//   some bytes of output are free. With a small output, it makes no
-//   progress. The adapter then converts into the staging buffer, and
-//   copies from there.
+// and the output split at any byte. `encoding_rs` cannot split an
+// atomic unit: the encoder reads only whole input units, and both
+// codecs write only whole output units.
 //
 // Data flow
 //
@@ -56,53 +48,25 @@ use crate::{Codec, DrainCodec, DrainProgress, Error, ErrorKind, Progress, Transf
 //           |
 //           +-- incomplete unit at the end --> partial unit
 //
-// One call
+// `process` has four steps.
 //
-// `process` has four steps. Each step can end the call.
-//
-// 1. Write the staged bytes. If they do not all fit, report
-//    `OutputFilled` with nothing consumed.
+// 1. Write the staged bytes.
 // 2. If there is a partial unit, take bytes from the input to complete
 //    it. Convert the unit into the staging buffer, then write the
-//    staged bytes. If the input ends before the unit is complete, the
-//    partial unit takes all of the input.
-// 3. Convert the rest of the input into the output. If the next output
-//    atomic unit does not fit into the rest of the output, convert into
-//    the staging buffer, and write what fits.
+//    staged bytes.
+// 3. Convert the input into the output. If the next output atomic unit
+//    does not fit into the output, convert into the staging buffer,
+//    and write what fits.
 // 4. Keep an incomplete character at the end of the input as the
-//    partial unit. Other bytes that are not valid UTF-8 give an error.
+//    partial unit.
 //
-// Errors
+// `finish` has three steps.
 //
-// The adapter reports an error after the output from before the error.
-// A failed step of the inner codec can leave staged bytes, for example
-// the ISO-2022-JP escape sequence before an unmappable character. If
-// they do not fit into the output, the call reports `OutputFilled` and
-// keeps the error as pending. The next call writes the staged bytes,
-// then reports the pending error.
-//
-// The completed partial unit always goes into the staging buffer,
-// never into the output. Step 1 empties the staging buffer, and the
-// output for one input atomic unit always fits into it. Thus between
-// calls, the partial unit is never a complete input atomic unit.
-//
-// The end of the stream
-//
-// `finish` has three steps. Each step can end the call.
-//
-// 1. Write the staged bytes. If they do not all fit, report
-//    `OutputFilled`.
+// 1. Write the staged bytes.
 // 2. If there is a partial unit, fail: it cannot complete any more.
 // 3. Call the inner codec with empty input and `last` set. The inner
-//    codec then writes the output that it still keeps, such as U+FFFD
-//    for a truncated byte sequence, or the ISO-2022-JP escape sequence
-//    back to ASCII. This output is small. It goes into the empty
-//    staging buffer, and then into the output.
-//
-// The phase becomes `Finishing` exactly when the inner codec has ended
-// its stream in step 3. If steps 1 or 2 end the call, the adapter stays
-// open, as after `flush`. After step 3, the adapter does not call the
-// inner codec again. Later `finish` calls only write the staged bytes.
+//    codec then writes its last bytes. They are few: they go into the
+//    empty staging buffer, and then into the output.
 //
 // Example
 //
@@ -252,9 +216,8 @@ impl Staged {
 const MAX_UTF8_CHAR_LEN: usize = 4;
 
 /// The bytes of an incomplete input unit at the end of an input. Only
-/// the encoder keeps a partial unit: an incomplete UTF-8 character. A
-/// decoder keeps a split byte sequence inside the `encoding_rs`
-/// decoder.
+/// the encoder adapter uses it: for a decoder, the `encoding_rs`
+/// decoder keeps the partial unit.
 #[derive(Debug, Clone)]
 struct PartialUnit {
     buf: [u8; MAX_UTF8_CHAR_LEN],
@@ -590,8 +553,8 @@ fn check_input_empty(consumed: usize, input_len: usize, written: usize) -> Resul
 ///
 /// - Between calls, `in_partial_unit` is empty or holds an incomplete
 ///   unit. It never holds a complete unit, also not after an error.
-/// - Only the encoder keeps a partial unit. For the decoder,
-///   `in_partial_unit` is always empty.
+/// - For the decoder, `in_partial_unit` is always empty: the
+///   `encoding_rs` decoder keeps the partial unit.
 /// - After a call that reported `InputConsumed` or `Done`, the staging
 ///   buffer is empty.
 /// - `process` and `finish` write into the staging buffer only when it
@@ -991,7 +954,7 @@ impl Inner for ToUtf8Inner {
     const SUBCODE_INVALID: usize = SUBCODE_MALFORMED;
     const SUBCODE_INCOMPLETE: usize = SUBCODE_MALFORMED;
 
-    /// A decoder reads any bytes. It keeps a split byte sequence itself.
+    /// A decoder reads any bytes. It keeps a partial unit itself.
     fn split(bytes: &[u8]) -> (&[u8], Tail<'_>) {
         (bytes, Tail::Empty)
     }
