@@ -153,23 +153,20 @@ fn shift_error(e: Error, consumed: usize, written: usize) -> Error {
 
 /// The size of the staging buffer.
 ///
-/// `encoding_rs` writes only whole output units. It returns `OutputFull`
-/// when the next output unit does not fit, even if some bytes of output
-/// are free. With too small an output, it makes no progress. The
-/// adapter then converts into the staging buffer and copies from it.
+/// If an output atomic unit does not fit into `output`, the adapter
+/// writes it into the staging buffer first. One step of the inner codec
+/// must fit into this buffer.
 ///
-/// One step must fit into the buffer. The worst case is an encoder in
-/// [`ErrorMode::Replace`]: it needs room for a numeric character
-/// reference (10 bytes) and a character (4 bytes for GB18030), and
-/// ISO-2022-JP adds an escape sequence (3 bytes).
+/// The worst case is an encoder in [`ErrorMode::Replace`]: it needs
+/// room for a numeric character reference (10 bytes) and a character
+/// (4 bytes for GB18030), and ISO-2022-JP adds an escape sequence
+/// (3 bytes).
 ///
-/// The buffer takes the rest of 64 bytes after the two counters of
-/// [`Staged`]: 48 bytes with 64-bit `usize`, 56 bytes with 32-bit.
-/// The reason for the round size is aesthetics.
+/// The size makes `Staged` exactly 64 bytes, for aesthetics.
 const STAGING_LEN: usize = 64 - 2 * size_of::<usize>();
 
-/// The output that the inner codec wrote, but that did not fit into
-/// the output of the caller.
+/// The staging buffer: bytes from the inner codec that wait for room
+/// in `output`. The bytes `buf[pos..end]` are still to write.
 #[derive(Debug, Clone)]
 struct Staged {
     buf: [u8; STAGING_LEN],
