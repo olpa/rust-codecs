@@ -55,10 +55,17 @@ pub trait Sink {
     /// This method returns an error on failure. Unlike `Source::consume`,
     /// it can do I/O.
     ///
+    /// If `commit(n)` fails after it sent `k` bytes, the other `n - k`
+    /// bytes stay offered and unchanged. A later `commit(m)` with
+    /// `m <= n - k` commits the next `m` of them. A call to `spare` ends
+    /// the offer: the bytes that were not sent are dropped, and `spare`
+    /// lends space as usual. The error gives `k` in
+    /// [`CommitError::committed`].
+    ///
     /// If `amount` is larger than the space that `spare` returned, the
     /// sinks in this crate fail a `debug_assert!`. In release builds,
     /// they clamp the amount to the length of that space.
-    fn commit(&mut self, amount: usize) -> Result<(), Self::Error>;
+    fn commit(&mut self, amount: usize) -> Result<(), CommitError<Self::Error>>;
 }
 
 // ----
@@ -488,6 +495,23 @@ impl<E> StreamError<E> {
     }
 }
 
+/// A failed [`Sink::commit`], and the bytes that it sent before the
+/// error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CommitError<E> {
+    /// The bytes that the sink sent before the error. At most the
+    /// `amount` of the call.
+    pub committed: usize,
+    /// The error of the sink.
+    pub error: E,
+}
+
+impl<E> CommitError<E> {
+    pub fn new(committed: usize, error: E) -> Self {
+        Self { committed, error }
+    }
+}
+
 impl core::fmt::Display for EmptyBufferError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.write_str("buffer is empty")
@@ -538,6 +562,22 @@ impl<E: core::fmt::Display> core::fmt::Display for StreamError<E> {
             "{} (after {} input bytes, {} output bytes)",
             self.kind, self.moved.consumed, self.moved.written
         )
+    }
+}
+
+impl<E: core::fmt::Display> core::fmt::Display for CommitError<E> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(
+            f,
+            "{} (after {} committed bytes)",
+            self.error, self.committed
+        )
+    }
+}
+
+impl<E: core::error::Error + 'static> core::error::Error for CommitError<E> {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        Some(&self.error)
     }
 }
 

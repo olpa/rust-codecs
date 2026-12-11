@@ -19,7 +19,7 @@ pub trait Source {
 pub trait Sink {
     type Error;
     fn spare(&mut self) -> Result<Option<&mut [u8]>, Self::Error>;
-    fn commit(&mut self, amount: usize) -> Result<(), Self::Error>;
+    fn commit(&mut self, amount: usize) -> Result<(), CommitError<Self::Error>>;
 }
 ```
 
@@ -46,6 +46,12 @@ not committed may be overwritten.
 
 `spare` returns `None` when there is no room left. It never returns
 `Some` of an empty slice. Return `None` instead.
+
+If `commit(n)` fails after it sent `k` bytes, the other `n - k` bytes
+stay offered and unchanged. A later `commit(m)` with `m <= n - k`
+commits the next `m` of them. A call to `spare` ends the offer: the
+bytes that were not sent are dropped, and `spare` lends space as usual.
+The error gives `k` in `CommitError::committed`.
 
 ### `shared_io`
 

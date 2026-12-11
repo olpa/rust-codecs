@@ -254,6 +254,22 @@ impl<C: BoundaryAwareCodec> Pump<C> {
         self.total.written = self.total.written.wrapping_add(amount);
     }
 
+    /// Commit `amount` bytes to `output`. If the commit fails, no bytes
+    /// count as written.
+    //
+    // FIXME: The driver ignores `CommitError::committed`, and it does
+    // not send the rest of the offer again. Track Write::write failure
+    // handling: https://github.com/olpa/rust-codecs/issues/20
+    fn commit_to<EI, O: Sink>(
+        &self,
+        output: &mut O,
+        amount: usize,
+    ) -> Result<(), DriveError<EI, O::Error>> {
+        output
+            .commit(amount)
+            .map_err(|failed| self.drive_error(DriveErrorKind::Sink(failed.error)))
+    }
+
     /// Return the latched codec error, if any, before a call to the
     /// codec.
     fn check_not_failed<EI, EO>(&self) -> Result<(), DriveError<EI, EO>> {
@@ -378,10 +394,7 @@ impl<C: BoundaryAwareCodec> Pump<C> {
                     self.count_consumed(error.consumed);
                 }
                 if error.written > 0 {
-                    // If the commit fails, no bytes count as written.
-                    output
-                        .commit(error.written)
-                        .map_err(|sink_error| self.drive_error(DriveErrorKind::Sink(sink_error)))?;
+                    self.commit_to(output, error.written)?;
                     self.count_written(error.written);
                 }
                 return Err(self.drive_error(DriveErrorKind::Codec(error)));
@@ -421,10 +434,7 @@ impl<C: BoundaryAwareCodec> Pump<C> {
             self.count_consumed(moved.consumed);
         }
         if moved.written > 0 {
-            // If the commit fails, no bytes count as written.
-            output
-                .commit(moved.written)
-                .map_err(|error| self.drive_error(DriveErrorKind::Sink(error)))?;
+            self.commit_to(output, moved.written)?;
             self.count_written(moved.written);
         }
         Ok(if boundary {
@@ -501,9 +511,7 @@ impl<C: BoundaryAwareCodec> Pump<C> {
                             .unwrap_or_else(|violation| violation);
                         self.latch_failure(&error);
                         if error.written > 0 {
-                            output.commit(error.written).map_err(|sink_error| {
-                                self.drive_error(DriveErrorKind::Sink(sink_error))
-                            })?;
+                            self.commit_to(output, error.written)?;
                             self.count_written(error.written);
                         }
                         return Err(self.drive_error(DriveErrorKind::Codec(error)));
@@ -525,9 +533,7 @@ impl<C: BoundaryAwareCodec> Pump<C> {
                 }
             };
             if step_written > 0 {
-                output
-                    .commit(step_written)
-                    .map_err(|error| self.drive_error(DriveErrorKind::Sink(error)))?;
+                self.commit_to(output, step_written)?;
                 self.count_written(step_written);
             }
             if done {
@@ -569,7 +575,7 @@ mod tests {
     use crate::identity::identity;
     use crate::sources_and_sinks::slice::{SliceSink, SliceSource};
     use crate::{
-        BoundaryAwareProgress, DrainProgress, DriveErrorKind, Error, ErrorKind, Sink,
+        BoundaryAwareProgress, CommitError, DrainProgress, DriveErrorKind, Error, ErrorKind, Sink,
         TransferCounts,
     };
 
@@ -589,7 +595,7 @@ mod tests {
             Ok(Some(&mut []))
         }
 
-        fn commit(&mut self, amount: usize) -> Result<(), Self::Error> {
+        fn commit(&mut self, amount: usize) -> Result<(), CommitError<Self::Error>> {
             assert_eq!(amount, 0, "NullSink never offers room to write into");
             Ok(())
         }
@@ -607,7 +613,7 @@ mod tests {
             Ok(Some(&mut self.bytes[self.written..]))
         }
 
-        fn commit(&mut self, amount: usize) -> Result<(), Self::Error> {
+        fn commit(&mut self, amount: usize) -> Result<(), CommitError<Self::Error>> {
             self.written += amount;
             Ok(())
         }
@@ -628,7 +634,7 @@ mod tests {
             Ok((self.written < end).then(|| &mut self.bytes[self.written..end]))
         }
 
-        fn commit(&mut self, amount: usize) -> Result<(), Self::Error> {
+        fn commit(&mut self, amount: usize) -> Result<(), CommitError<Self::Error>> {
             self.written += amount;
             Ok(())
         }
@@ -651,9 +657,9 @@ mod tests {
             Ok((self.written < end).then(|| &mut self.bytes[self.written..end]))
         }
 
-        fn commit(&mut self, amount: usize) -> Result<(), Self::Error> {
+        fn commit(&mut self, amount: usize) -> Result<(), CommitError<Self::Error>> {
             if self.ok_commits == 0 {
-                return Err(());
+                return Err(CommitError::new(0, ()));
             }
             self.ok_commits -= 1;
             self.written += amount;

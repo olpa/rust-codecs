@@ -1,4 +1,4 @@
-use crate::{EmptyBufferError, Sink};
+use crate::{CommitError, EmptyBufferError, Sink};
 
 /// A backend's "write this whole buffer out", already retrying
 /// internally on partial writes and on whatever that backend calls
@@ -75,15 +75,21 @@ impl<W: RetryingWrite, S: AsMut<[u8]>> Sink for ScratchSink<W, S> {
         Ok(Some(buf))
     }
 
-    fn commit(&mut self, amount: usize) -> Result<(), Self::Error> {
+    fn commit(&mut self, amount: usize) -> Result<(), CommitError<Self::Error>> {
         debug_assert!(
             amount <= self.offered,
             "commit({amount}) exceeds the {} bytes offered by spare()",
             self.offered
         );
         let amount = amount.min(self.offered);
+        // FIXME: This breaks the `Sink::commit` contract. The error
+        // reports 0 sent bytes, but `retrying_write_all` can send a
+        // prefix before it fails. The rest of the offer also does not
+        // stay offered. Track Write::write failure handling:
+        // https://github.com/olpa/rust-codecs/issues/20
         self.inner
-            .retrying_write_all(&self.buffer.as_mut()[..amount])?;
+            .retrying_write_all(&self.buffer.as_mut()[..amount])
+            .map_err(|error| CommitError::new(0, error))?;
         self.offered = 0;
         Ok(())
     }

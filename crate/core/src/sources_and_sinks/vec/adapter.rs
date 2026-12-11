@@ -2,7 +2,7 @@ use alloc::vec::Vec;
 use core::convert::Infallible;
 use core::num::NonZeroUsize;
 
-use crate::{Sink, Source};
+use crate::{CommitError, Sink, Source};
 
 // `VecSource` and `VecSink` have no `get_mut` method. `get_ref` and
 // `into_inner` exist, so `get_mut` may look missing by accident. It is
@@ -153,7 +153,7 @@ impl Sink for VecSink {
         Ok(Some(spare))
     }
 
-    fn commit(&mut self, amount: usize) -> Result<(), Self::Error> {
+    fn commit(&mut self, amount: usize) -> Result<(), CommitError<Self::Error>> {
         debug_assert!(
             amount <= self.offered,
             "commit({amount}) exceeds the {} bytes offered by spare()",

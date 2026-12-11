@@ -356,7 +356,7 @@ impl crate::Sink for OneByteAtATimeSink {
         Ok(Some(&mut self.slot))
     }
 
-    fn commit(&mut self, amount: usize) -> Result<(), Self::Error> {
+    fn commit(&mut self, amount: usize) -> Result<(), crate::CommitError<Self::Error>> {
         if amount > 0 {
             self.bytes.push(self.slot[0]);
         }

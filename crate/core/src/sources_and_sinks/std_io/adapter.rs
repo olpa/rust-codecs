@@ -3,7 +3,7 @@ use std::io::{BufRead, Read, Write};
 use crate::sources_and_sinks::shared_io::{
     EintrFillBuf, EintrRead, LendingSource, RetryingWrite, ScratchSink, ScratchSource,
 };
-use crate::{Sink, Source};
+use crate::{CommitError, Sink, Source};
 
 fn is_interrupted(e: &std::io::Error) -> bool {
     e.kind() == std::io::ErrorKind::Interrupted
@@ -195,7 +195,7 @@ impl<W: Write, S: AsMut<[u8]>> Sink for StdSink<W, S> {
         self.0.spare()
     }
 
-    fn commit(&mut self, amount: usize) -> Result<(), Self::Error> {
+    fn commit(&mut self, amount: usize) -> Result<(), CommitError<Self::Error>> {
         self.0.commit(amount)
     }
 }
