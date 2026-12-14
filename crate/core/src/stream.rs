@@ -106,6 +106,15 @@ where
 ///
 /// Returns the bytes consumed from `input` and written to `output`.
 /// On failure, the [`DriveError`] has these counts too.
+///
+/// An error ends the stream. The function drops the codec state, so
+/// you cannot continue after an error. After a sink error, the bytes
+/// that the failed commit did not send are lost. The counts include
+/// only the bytes that the sink took.
+///
+/// For non-blocking I/O, use `CodecWriter` or `CodecReader` from
+/// `sources_and_sinks::std_io` or `sources_and_sinks::embedded_io`.
+/// You can call them again after an error such as `WouldBlock`.
 pub fn stream_to_stream<I, O, C>(
     input: &mut I,
     codec: C,
