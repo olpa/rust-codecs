@@ -20,9 +20,12 @@ use crate::{Codec, DriveError, DriveErrorKind, Sink};
 /// The `Write` contract says: if `write` returns an error, it took no
 /// bytes of `buf`. Therefore, if an error happens after the function
 /// took bytes of `buf`, then `pump_write` returns the number of bytes
-/// taken, and reports the error on the next call. (FIXME: Only codec
-/// errors work this way now. The comment in the code lists the other
-/// errors.)
+/// taken, and reports the error on the next call. (FIXME: `NoProgress`
+/// does not work this way yet.)
+///
+/// After a sink error, pass the same `output` to the next call. The
+/// sink still offers the bytes that the failed commit did not send,
+/// and the next call sends them first.
 ///
 /// After [`pump_finish`], the function takes no bytes. It returns
 /// `DriveErrorKind::Codec` with the kind `ErrorKind::ContractViolation`.
@@ -33,12 +36,7 @@ pub fn pump_write<O: Sink, C: Codec>(
 ) -> Result<usize, DriveError<Infallible, O::Error>> {
     let mut input = SliceSource::new(buf);
     // FIXME: `write` can still return `Err` after it took bytes from
-    // `buf`. Only codec errors are latched. These errors are not fixed yet:
-    // - A sink error (`spare` or `commit`) after an earlier step
-    //   committed output.
-    // - A failed commit. The codec has consumed the input of that step.
-    //   A retry duplicates output.
-    // - `NoProgress` after an earlier step moved bytes.
+    // `buf`: `NoProgress` after an earlier step moved bytes.
     // Track Write::write failure handling: https://github.com/olpa/rust-codecs/issues/20
     match pump.transfer_from(&mut input, output) {
         Ok(PumpStop::SinkExhausted) if input.consumed() == 0 => {
@@ -50,6 +48,11 @@ pub fn pump_write<O: Sink, C: Codec>(
         Err(error) if input.consumed() > 0 && matches!(error.kind, DriveErrorKind::Codec(_)) => {
             // `Pump::transfer_step` latched the error. The next call returns it.
         }
+        Err(error) if input.consumed() > 0 && matches!(error.kind, DriveErrorKind::Sink(_)) => {
+            // The error is not latched. The next call sends the pending
+            // bytes first, so it meets the error again if the sink
+            // still fails.
+        }
         Err(error) => return Err(error),
     }
     Ok(input.consumed())
@@ -59,6 +62,10 @@ pub fn pump_write<O: Sink, C: Codec>(
 /// held output to write. The codec stream does not end.
 ///
 /// This is the transport-independent core of a `Write::flush` impl.
+///
+/// After a sink error, pass the same `output` to the next call. The
+/// sink still offers the bytes that the failed commit did not send,
+/// and the next call sends them first.
 ///
 /// # Errors
 ///
@@ -83,6 +90,10 @@ pub fn pump_flush<O: Sink, C: Codec>(
 ///
 /// This is the transport-independent core of a `finish` method.
 /// That method consumes the wrapper and gives back its endpoint.
+///
+/// After a sink error, pass the same `output` to the next call. The
+/// sink still offers the bytes that the failed commit did not send,
+/// and the next call sends them first.
 ///
 /// # Errors
 ///

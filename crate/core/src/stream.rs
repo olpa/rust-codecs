@@ -187,6 +187,9 @@ pub struct Pump<C> {
     /// The bytes that the pump moved since its creation. The pump counts a
     /// byte after the source or the sink has taken it.
     total: TransferCounts,
+    /// The bytes that a failed commit did not send. They stay offered in
+    /// the sink. The next call sends them before it does anything else.
+    pending: usize,
 }
 
 impl<C: BoundaryAwareCodec> Pump<C> {
@@ -196,6 +199,7 @@ impl<C: BoundaryAwareCodec> Pump<C> {
             finish_phase: FinishPhase::Open,
             failed: None,
             total: TransferCounts::default(),
+            pending: 0,
         }
     }
 
@@ -254,20 +258,39 @@ impl<C: BoundaryAwareCodec> Pump<C> {
         self.total.written = self.total.written.wrapping_add(amount);
     }
 
-    /// Commit `amount` bytes to `output`. If the commit fails, no bytes
-    /// count as written.
-    //
-    // FIXME: The driver ignores `CommitError::committed`, and it does
-    // not send the rest of the offer again. Track Write::write failure
-    // handling: https://github.com/olpa/rust-codecs/issues/20
+    /// Commit `amount` bytes to `output`, and count the bytes that it
+    /// sent. If the commit fails, count the bytes that it sent before
+    /// the error, and keep the rest as pending.
     fn commit_to<EI, O: Sink>(
-        &self,
+        &mut self,
         output: &mut O,
         amount: usize,
     ) -> Result<(), DriveError<EI, O::Error>> {
-        output
-            .commit(amount)
-            .map_err(|failed| self.drive_error(DriveErrorKind::Sink(failed.error)))
+        match output.commit(amount) {
+            Ok(()) => {
+                self.count_written(amount);
+                self.pending = 0;
+                Ok(())
+            }
+            Err(failed) => {
+                let sent = failed.committed.min(amount);
+                self.count_written(sent);
+                self.pending = amount - sent;
+                Err(self.drive_error(DriveErrorKind::Sink(failed.error)))
+            }
+        }
+    }
+
+    /// Send the bytes that a failed commit did not send. The sink still
+    /// offers them, so this must happen before the next `spare`.
+    fn send_pending<EI, O: Sink>(
+        &mut self,
+        output: &mut O,
+    ) -> Result<(), DriveError<EI, O::Error>> {
+        if self.pending > 0 {
+            self.commit_to(output, self.pending)?;
+        }
+        Ok(())
     }
 
     /// Return the latched codec error, if any, before a call to the
@@ -348,6 +371,9 @@ impl<C: BoundaryAwareCodec> Pump<C> {
     ) -> Result<PumpTransfer, DriveError<I::Error, O::Error>> {
         self.check_not_failed()?;
         self.check_open()?;
+        // Send the pending bytes before the step asks for input. A
+        // blocking source must not delay them.
+        self.send_pending(output)?;
         // Design note: this step must call `input.chunk()` before
         // `output.spare()`. Only the source can tell end of input from
         // more input. If the sink were checked first, a sink that the
@@ -395,7 +421,6 @@ impl<C: BoundaryAwareCodec> Pump<C> {
                 }
                 if error.written > 0 {
                     self.commit_to(output, error.written)?;
-                    self.count_written(error.written);
                 }
                 return Err(self.drive_error(DriveErrorKind::Codec(error)));
             }
@@ -435,7 +460,6 @@ impl<C: BoundaryAwareCodec> Pump<C> {
         }
         if moved.written > 0 {
             self.commit_to(output, moved.written)?;
-            self.count_written(moved.written);
         }
         Ok(if boundary {
             PumpTransfer::InputEnded
@@ -494,6 +518,7 @@ impl<C: BoundaryAwareCodec> Pump<C> {
         mut step: impl FnMut(&mut Self, &mut [u8]) -> Result<DrainProgress, Error>,
     ) -> Result<PumpDrain, DriveError<core::convert::Infallible, O::Error>> {
         self.check_not_failed()?;
+        self.send_pending(output)?;
         loop {
             let spare = output
                 .spare()
@@ -512,7 +537,6 @@ impl<C: BoundaryAwareCodec> Pump<C> {
                         self.latch_failure(&error);
                         if error.written > 0 {
                             self.commit_to(output, error.written)?;
-                            self.count_written(error.written);
                         }
                         return Err(self.drive_error(DriveErrorKind::Codec(error)));
                     }
@@ -534,7 +558,6 @@ impl<C: BoundaryAwareCodec> Pump<C> {
             };
             if step_written > 0 {
                 self.commit_to(output, step_written)?;
-                self.count_written(step_written);
             }
             if done {
                 return Ok(PumpDrain::Done);
@@ -642,11 +665,13 @@ mod tests {
 
     /// Like `OneByteWindowSink`, but each `spare` call offers a
     /// maximum of 2 bytes. It accepts `ok_commits` commits, then fails
-    /// every commit.
+    /// every commit. A failing commit first sends at most
+    /// `sent_on_failure` bytes.
     struct FailsOnCommit {
         bytes: [u8; 8],
         written: usize,
         ok_commits: usize,
+        sent_on_failure: usize,
     }
 
     impl Sink for FailsOnCommit {
@@ -659,7 +684,9 @@ mod tests {
 
         fn commit(&mut self, amount: usize) -> Result<(), CommitError<Self::Error>> {
             if self.ok_commits == 0 {
-                return Err(CommitError::new(0, ()));
+                let sent = self.sent_on_failure.min(amount);
+                self.written += sent;
+                return Err(CommitError::new(sent, ()));
             }
             self.ok_commits -= 1;
             self.written += amount;
@@ -795,6 +822,7 @@ mod tests {
             bytes: [0; 8],
             written: 0,
             ok_commits: 0,
+            sent_on_failure: 0,
         };
         let mut pump = Pump::new(FailsAfterInner {
             inner: HoldsOutput {
@@ -993,6 +1021,7 @@ mod tests {
             bytes: [0; 8],
             written: 0,
             ok_commits: 0,
+            sent_on_failure: 0,
         };
         let mut pump = Pump::new(FailsAfterInner {
             inner: HoldsOutput {
@@ -1148,6 +1177,7 @@ mod tests {
             bytes: [0; 8],
             written: 0,
             ok_commits: 0,
+            sent_on_failure: 0,
         };
         let mut pump = Pump::new(FailsAfterInner {
             inner: HoldsOutput {
@@ -1438,6 +1468,7 @@ mod tests {
             bytes: [0; 8],
             written: 0,
             ok_commits: 1,
+            sent_on_failure: 0,
         };
 
         let error = super::stream_to_stream(&mut input, identity(), &mut output).unwrap_err();
@@ -1522,6 +1553,7 @@ mod tests {
             bytes: [0; 8],
             written: 0,
             ok_commits: 2,
+            sent_on_failure: 0,
         };
         let codec = HoldsOutput {
             per_input: 1,
@@ -1542,6 +1574,63 @@ mod tests {
             }
         );
         assert_eq!(&output.bytes[..output.written], b"XXTA");
+    }
+
+    // Like `stream_to_stream_reports_the_counts_on_a_sink_error_in_process`,
+    // but the failed commit sends "c" of "cd" before the error. The
+    // counts must include the "c".
+    #[test]
+    fn stream_to_stream_counts_the_bytes_that_a_failed_commit_sent_in_process() {
+        let mut input = SliceSource::new(b"abcdef");
+        let mut output = FailsOnCommit {
+            bytes: [0; 8],
+            written: 0,
+            ok_commits: 1,
+            sent_on_failure: 1,
+        };
+
+        let error = super::stream_to_stream(&mut input, identity(), &mut output).unwrap_err();
+
+        assert!(matches!(error.kind, DriveErrorKind::Sink(())));
+        assert_eq!(
+            error.moved,
+            TransferCounts {
+                consumed: 4,
+                written: 3,
+            }
+        );
+        assert_eq!(&output.bytes[..output.written], b"abc");
+    }
+
+    // Like `stream_to_stream_reports_the_counts_on_a_sink_error_in_finish`,
+    // but the failed commit sends "I" of "IL" before the error. The
+    // counts must include the "I".
+    #[test]
+    fn stream_to_stream_counts_the_bytes_that_a_failed_commit_sent_in_finish() {
+        let mut input = SliceSource::new(b"ab");
+        let mut output = FailsOnCommit {
+            bytes: [0; 8],
+            written: 0,
+            ok_commits: 2,
+            sent_on_failure: 1,
+        };
+        let codec = HoldsOutput {
+            per_input: 1,
+            trailer: b"TAIL",
+            ..Default::default()
+        };
+
+        let error = super::stream_to_stream(&mut input, codec, &mut output).unwrap_err();
+
+        assert!(matches!(error.kind, DriveErrorKind::Sink(())));
+        assert_eq!(
+            error.moved,
+            TransferCounts {
+                consumed: 2,
+                written: 5,
+            }
+        );
+        assert_eq!(&output.bytes[..output.written], b"XXTAI");
     }
 
     // ----
