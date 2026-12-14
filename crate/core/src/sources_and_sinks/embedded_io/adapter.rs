@@ -182,7 +182,7 @@ struct EmbeddedWriter<W>(W);
 impl<W: Write> RetryingWrite for EmbeddedWriter<W> {
     type Error = WriteError<W::Error>;
 
-    fn retrying_write_all(&mut self, buf: &[u8]) -> Result<(), Self::Error> {
+    fn retrying_write_all(&mut self, buf: &[u8]) -> Result<(), CommitError<Self::Error>> {
         retry_write_all(
             &mut self.0,
             |w, buf| w.write(buf).map_err(WriteError::Io),

@@ -12,6 +12,8 @@
 // Passing a backend-specific predicate avoids this coherence problem while
 // keeping the retry loops shared.
 
+use crate::CommitError;
+
 /// Retry `attempt` for as long as `is_interrupted` says its error is
 /// interrupted, returning the first result that either succeeds or
 /// fails for a real reason.
@@ -62,17 +64,22 @@ pub fn retry_fill_buf<T, E>(
 }
 
 /// `write_all` reimplementation, calling `write` retryable.
+///
+/// Unlike `std::io::Write::write_all`, the error tells how many bytes
+/// of `buf` were written before it, in [`CommitError::committed`].
 pub fn retry_write_all<T, E>(
     target: &mut T,
     mut write: impl FnMut(&mut T, &[u8]) -> Result<usize, E>,
-    mut buf: &[u8],
+    buf: &[u8],
     is_interrupted: impl Fn(&E) -> bool,
     zero_write_error: impl FnOnce() -> E,
-) -> Result<(), E> {
-    while !buf.is_empty() {
-        match retry_on_interrupted(|| write(target, buf), &is_interrupted)? {
-            0 => return Err(zero_write_error()),
-            n => buf = &buf[n..],
+) -> Result<(), CommitError<E>> {
+    let mut sent = 0;
+    while sent < buf.len() {
+        match retry_on_interrupted(|| write(target, &buf[sent..]), &is_interrupted) {
+            Ok(0) => return Err(CommitError::new(sent, zero_write_error())),
+            Ok(n) => sent += n,
+            Err(error) => return Err(CommitError::new(sent, error)),
         }
     }
     Ok(())
@@ -82,6 +89,7 @@ pub fn retry_write_all<T, E>(
 mod tests {
     use super::{retry_fill_buf, retry_on_interrupted, retry_write_all};
     use crate::codecs::test_support::Collected;
+    use crate::CommitError;
 
     fn is_interrupted(e: &&str) -> bool {
         *e == "eintr"
@@ -258,6 +266,24 @@ mod tests {
             Ok(0)
         }
         let result = retry_write_all(&mut (), always_zero, b"x", is_interrupted, || "zero-write");
-        assert_eq!(result, Err("zero-write"));
+        assert_eq!(result, Err(CommitError::new(0, "zero-write")));
+    }
+
+    // The writer takes 2 bytes, then fails. The error must report the
+    // 2 bytes, so that the caller knows what reached the destination.
+    #[test]
+    fn retry_write_all_reports_the_bytes_written_before_an_error() {
+        fn two_then_fail(written: &mut usize, buf: &[u8]) -> Result<usize, &'static str> {
+            if *written == 2 {
+                return Err("would-block");
+            }
+            *written += 1;
+            Ok(buf.len().min(1))
+        }
+        let mut written = 0;
+        let result = retry_write_all(&mut written, two_then_fail, b"abc", is_interrupted, || {
+            "unreachable"
+        });
+        assert_eq!(result, Err(CommitError::new(2, "would-block")));
     }
 }

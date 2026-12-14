@@ -6,7 +6,9 @@ use crate::{CommitError, EmptyBufferError, Sink};
 pub trait RetryingWrite {
     type Error;
 
-    fn retrying_write_all(&mut self, buf: &[u8]) -> Result<(), Self::Error>;
+    /// Write all of `buf`. On error, [`CommitError::committed`] tells
+    /// how many bytes of `buf` were written before the error.
+    fn retrying_write_all(&mut self, buf: &[u8]) -> Result<(), CommitError<Self::Error>>;
 }
 
 /// A `Sink` over any [`RetryingWrite`], staging writes in an owned
@@ -82,14 +84,12 @@ impl<W: RetryingWrite, S: AsMut<[u8]>> Sink for ScratchSink<W, S> {
             self.offered
         );
         let amount = amount.min(self.offered);
-        // FIXME: This breaks the `Sink::commit` contract. The error
-        // reports 0 sent bytes, but `retrying_write_all` can send a
-        // prefix before it fails. The rest of the offer also does not
-        // stay offered. Track Write::write failure handling:
+        // FIXME: This breaks the `Sink::commit` contract. After an
+        // error, the rest of the offer does not stay offered. Track
+        // Write::write failure handling:
         // https://github.com/olpa/rust-codecs/issues/20
         self.inner
-            .retrying_write_all(&self.buffer.as_mut()[..amount])
-            .map_err(|error| CommitError::new(0, error))?;
+            .retrying_write_all(&self.buffer.as_mut()[..amount])?;
         self.offered = 0;
         Ok(())
     }
@@ -113,7 +113,10 @@ mod tests {
     impl RetryingWrite for RecordingWriter {
         type Error = Infallible;
 
-        fn retrying_write_all(&mut self, buf: &[u8]) -> Result<(), Self::Error> {
+        fn retrying_write_all(
+            &mut self,
+            buf: &[u8],
+        ) -> Result<(), crate::CommitError<Self::Error>> {
             let end = self.written + buf.len();
             self.bytes[self.written..end].copy_from_slice(buf);
             self.written = end;

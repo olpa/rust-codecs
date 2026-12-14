@@ -1,7 +1,8 @@
 use std::io::{BufRead, Read, Write};
 
 use crate::sources_and_sinks::shared_io::{
-    EintrFillBuf, EintrRead, LendingSource, RetryingWrite, ScratchSink, ScratchSource,
+    retry_write_all, EintrFillBuf, EintrRead, LendingSource, RetryingWrite, ScratchSink,
+    ScratchSource,
 };
 use crate::{CommitError, Sink, Source};
 
@@ -139,15 +140,19 @@ impl<R: BufRead> Source for BufReadSource<R> {
     }
 }
 
-/// Wraps a `std::io::Write`, delegating to its own `write_all`.
+/// Wraps a `std::io::Write`, retrying via `retry_write_all`. It does
+/// not use `std::io::Write::write_all`, because that function does not
+/// tell how many bytes it wrote before an error.
 #[derive(Debug)]
 struct StdWriter<W>(W);
 
 impl<W: Write> RetryingWrite for StdWriter<W> {
     type Error = std::io::Error;
 
-    fn retrying_write_all(&mut self, buf: &[u8]) -> Result<(), Self::Error> {
-        self.0.write_all(buf)
+    fn retrying_write_all(&mut self, buf: &[u8]) -> Result<(), CommitError<Self::Error>> {
+        retry_write_all(&mut self.0, W::write, buf, is_interrupted, || {
+            std::io::ErrorKind::WriteZero.into()
+        })
     }
 }
 
@@ -207,6 +212,7 @@ mod tests {
     use super::{is_interrupted, StdSink, StdSource};
     use crate::identity::identity;
     use crate::stream_to_stream;
+    use crate::Sink;
 
     #[test]
     fn is_interrupted_recognizes_the_std_io_kind() {
@@ -215,6 +221,43 @@ mod tests {
             "eintr"
         )));
         assert!(!is_interrupted(&std::io::Error::other("boom")));
+    }
+
+    /// Takes 1 byte per call. Then it returns `WouldBlock`.
+    struct OneByteThenWouldBlock {
+        received: Vec<u8>,
+    }
+
+    impl std::io::Write for OneByteThenWouldBlock {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if !self.received.is_empty() {
+                return Err(std::io::ErrorKind::WouldBlock.into());
+            }
+            self.received.push(buf[0]);
+            Ok(1)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    // Issue #20. The writer takes "a" of "abc", then fails. The error of
+    // `commit` must report the 1 byte that reached the writer.
+    #[test]
+    fn std_sink_commit_reports_the_bytes_written_before_an_error() {
+        let writer = OneByteThenWouldBlock {
+            received: Vec::new(),
+        };
+        let mut output = StdSink::new(writer, [0u8; 8]).unwrap();
+        output.spare().unwrap().unwrap()[..3].copy_from_slice(b"abc");
+
+        // Act
+        let error = output.commit(3).unwrap_err();
+
+        assert_eq!(error.committed, 1);
+        assert_eq!(error.error.kind(), std::io::ErrorKind::WouldBlock);
+        assert_eq!(output.get_ref().received, b"a");
     }
 
     #[test]
