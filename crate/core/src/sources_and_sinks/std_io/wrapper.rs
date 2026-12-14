@@ -392,37 +392,40 @@ mod tests {
     }
 
     /// A non-blocking writer. It accepts `budget` bytes, then returns
-    /// `WouldBlock` once, then accepts all bytes. It records the bytes
-    /// that it accepts.
+    /// `WouldBlock`. It does this `stalls` times. Then it accepts all
+    /// bytes. It records the bytes that it accepts.
     #[derive(Debug)]
-    struct StallsOnce {
+    struct Stalls {
         received: Vec<u8>,
         budget: usize,
-        stalled: bool,
+        left: usize,
+        stalls: usize,
     }
 
-    impl StallsOnce {
-        fn new(budget: usize) -> Self {
+    impl Stalls {
+        fn new(budget: usize, stalls: usize) -> Self {
             Self {
                 received: Vec::new(),
                 budget,
-                stalled: false,
+                left: budget,
+                stalls,
             }
         }
     }
 
-    impl io::Write for StallsOnce {
+    impl io::Write for Stalls {
         fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-            if self.stalled {
+            if self.stalls == 0 {
                 self.received.extend_from_slice(buf);
                 return Ok(buf.len());
             }
-            if self.budget == 0 {
-                self.stalled = true;
+            if self.left == 0 {
+                self.stalls -= 1;
+                self.left = self.budget;
                 return Err(io::ErrorKind::WouldBlock.into());
             }
-            let n = buf.len().min(self.budget);
-            self.budget -= n;
+            let n = buf.len().min(self.left);
+            self.left -= n;
             self.received.extend_from_slice(&buf[..n]);
             Ok(n)
         }
@@ -439,7 +442,7 @@ mod tests {
     // "aabc".
     #[test]
     fn write_after_would_block_neither_repeats_nor_loses_output() {
-        let mut writer = CodecWriter::new(StallsOnce::new(1), identity(), [0u8; 8]).unwrap();
+        let mut writer = CodecWriter::new(Stalls::new(1, 1), identity(), [0u8; 8]).unwrap();
 
         // Act
         let mut buf = &b"abc"[..];
@@ -467,7 +470,7 @@ mod tests {
             trailer: b"abcd",
             ..Default::default()
         };
-        let writer = CodecWriter::new(StallsOnce::new(3), codec, [0u8; 8]).unwrap();
+        let writer = CodecWriter::new(Stalls::new(3, 1), codec, [0u8; 8]).unwrap();
 
         // Act
         let (error, writer) = writer.finish().unwrap_err().into_parts();
@@ -475,5 +478,43 @@ mod tests {
 
         assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
         assert_eq!(inner.received, b"abcd");
+    }
+
+    // Issue #20. The codec holds its output until `flush`. The wrapped
+    // writer takes "X" of "XXX", then returns `WouldBlock`. A second
+    // `flush` must send the rest.
+    #[test]
+    fn flush_again_after_would_block_writes_the_held_output() {
+        let codec = HoldsOutput {
+            per_input: 1,
+            ..Default::default()
+        };
+        let mut writer = CodecWriter::new(Stalls::new(1, 1), codec, [0u8; 8]).unwrap();
+        assert_eq!(writer.write(b"abc").unwrap(), 3);
+
+        // Act
+        let first = writer.flush().unwrap_err();
+        writer.flush().unwrap();
+
+        assert_eq!(first.kind(), io::ErrorKind::WouldBlock);
+        assert_eq!(writer.get_ref().received, b"XXX");
+    }
+
+    // Issue #20. The wrapped writer takes 1 byte, then returns
+    // `WouldBlock`, two times. The second failure happens while the
+    // writer sends the bytes that the first failure left. The output
+    // must be complete after the third call.
+    #[test]
+    fn a_second_would_block_while_sending_the_pending_bytes_loses_nothing() {
+        let mut writer = CodecWriter::new(Stalls::new(1, 2), identity(), [0u8; 8]).unwrap();
+        assert_eq!(writer.write(b"abcd").unwrap(), 4);
+
+        // Act
+        let (first, writer) = writer.finish().unwrap_err().into_parts();
+        let (inner, total) = writer.finish().unwrap();
+
+        assert_eq!(first.kind(), io::ErrorKind::WouldBlock);
+        assert_eq!(inner.received, b"abcd");
+        assert_eq!(total.written, 4);
     }
 }
