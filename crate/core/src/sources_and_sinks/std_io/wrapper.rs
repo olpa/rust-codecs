@@ -289,7 +289,9 @@ impl<W: Write, C: Codec, S: AsMut<[u8]>> CodecWriter<W, C, S> {
     /// trailer, checksum, or padding bytes. This produces no compiler
     /// warning or runtime error.
     ///
-    /// If the wrapped writer reports an error, do not call `finish` again.
+    /// If the wrapped writer reports an error, the error gives back the
+    /// `CodecWriter`. You can call `finish` on it again. It first sends the
+    /// bytes that the failed write did not send.
     pub fn finish(
         mut self,
     ) -> Result<(W, TransferCounts), CodecWriterFinishError<io::Error, Self>> {
