@@ -224,7 +224,7 @@ impl Sink for DummyWriter {
 
     fn commit(&mut self, amount: usize) -> Result<(), CommitError<Infallible>> {
         self.len += amount;
-        self.offered = 0;
+        self.offered -= amount;
         Ok(())
     }
 }

@@ -156,11 +156,12 @@ impl Sink for VecSink {
     fn commit(&mut self, amount: usize) -> Result<(), CommitError<Self::Error>> {
         debug_assert!(
             amount <= self.offered,
-            "commit({amount}) exceeds the {} bytes offered by spare()",
+            "commit({amount}) exceeds the {} bytes still offered by spare()",
             self.offered
         );
-        self.pos += amount.min(self.offered);
-        self.offered = 0;
+        let amount = amount.min(self.offered);
+        self.pos += amount;
+        self.offered -= amount;
         Ok(())
     }
 }
@@ -213,6 +214,20 @@ mod tests {
         assert_eq!(spare.as_ptr(), first_ptr.wrapping_add(1));
         assert_eq!(spare.len(), first_len - 1);
         assert_eq!(spare[0], b'b');
+    }
+
+    // The rest of the offer stays offered after a commit. A second
+    // commit without `spare` takes the next bytes of the same offer.
+    #[test]
+    fn sink_second_commit_takes_the_next_bytes_of_the_offer() {
+        let mut sink = VecSink::with_max_window(Vec::new(), NonZeroUsize::new(8).unwrap());
+        sink.spare().unwrap().unwrap()[..5].copy_from_slice(b"abcde");
+
+        // Act
+        sink.commit(2).unwrap();
+        sink.commit(3).unwrap();
+
+        assert_eq!(sink.into_inner(), b"abcde");
     }
 
     #[test]

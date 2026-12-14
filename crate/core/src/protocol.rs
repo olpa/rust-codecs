@@ -50,21 +50,19 @@ pub trait Sink {
     /// can then write over the bytes that it did not commit.
     fn spare(&mut self) -> Result<Option<&mut [u8]>, Self::Error>;
 
-    /// Commit the first `amount` bytes of the space that `spare` returned.
+    /// Commit the next `amount` bytes of the offer that `spare` returned.
+    /// The rest of the offer stays offered until the next `spare`.
     ///
     /// This method returns an error on failure. Unlike `Source::consume`,
     /// it can do I/O.
     ///
-    /// If `commit(n)` fails after it sent `k` bytes, the other `n - k`
-    /// bytes stay offered and unchanged. A later `commit(m)` with
-    /// `m <= n - k` commits the next `m` of them. A call to `spare` ends
-    /// the offer: the bytes that were not sent are dropped, and `spare`
-    /// lends space as usual. The error gives `k` in
+    /// If the commit fails after it sent `k` bytes, the state is as
+    /// after `commit(k)`. The error gives `k` in
     /// [`CommitError::committed`].
     ///
-    /// If `amount` is larger than the space that `spare` returned, the
-    /// sinks in this crate fail a `debug_assert!`. In release builds,
-    /// they clamp the amount to the length of that space.
+    /// If `amount` is larger than the rest of the offer, the sinks in
+    /// this crate fail a `debug_assert!`. In release builds, they clamp
+    /// the amount to the rest of the offer.
     fn commit(&mut self, amount: usize) -> Result<(), CommitError<Self::Error>>;
 }
 
