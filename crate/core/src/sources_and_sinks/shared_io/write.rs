@@ -20,8 +20,7 @@ use crate::{Codec, DriveError, DriveErrorKind, Sink};
 /// The `Write` contract says: if `write` returns an error, it took no
 /// bytes of `buf`. Therefore, if an error happens after the function
 /// took bytes of `buf`, then `pump_write` returns the number of bytes
-/// taken, and reports the error on the next call. (FIXME: `NoProgress`
-/// does not work this way yet.)
+/// taken, and reports the error on the next call.
 ///
 /// After a sink error, pass the same `output` to the next call. The
 /// sink still offers the bytes that the failed commit did not send,
@@ -35,9 +34,6 @@ pub fn pump_write<O: Sink, C: Codec>(
     buf: &[u8],
 ) -> Result<usize, DriveError<Infallible, O::Error>> {
     let mut input = SliceSource::new(buf);
-    // FIXME: `write` can still return `Err` after it took bytes from
-    // `buf`: `NoProgress` after an earlier step moved bytes.
-    // Track Write::write failure handling: https://github.com/olpa/rust-codecs/issues/20
     match pump.transfer_from(&mut input, output) {
         Ok(PumpStop::SinkExhausted) if input.consumed() == 0 => {
             // A `Write` caller reads `Ok(0)` for a non-empty `buf` as
@@ -52,6 +48,10 @@ pub fn pump_write<O: Sink, C: Codec>(
             // The error is not latched. The next call sends the pending
             // bytes first, so it meets the error again if the sink
             // still fails.
+        }
+        Err(error) if input.consumed() > 0 && matches!(error.kind, DriveErrorKind::NoProgress) => {
+            // The stall is not latched. The next call gets the same
+            // input, so it stalls again before it takes bytes.
         }
         Err(error) => return Err(error),
     }
@@ -117,7 +117,8 @@ mod tests {
     use crate::codecs::test_support::HoldsOutput;
     use crate::sources_and_sinks::slice::SliceSink;
     use crate::stream::Pump;
-    use crate::{DriveErrorKind, Error, ErrorKind, TransferCounts};
+    use crate::{CommitError, DriveErrorKind, Error, ErrorKind, Sink, TransferCounts};
+    use core::convert::Infallible;
 
     #[test]
     fn reports_sink_exhausted_instead_of_silently_truncating_the_trailer() {
@@ -294,5 +295,57 @@ mod tests {
         pump_finish(&mut pump, &mut sink).unwrap();
         assert_eq!(pump.total(), total);
         assert_eq!(sink.written(), 1);
+    }
+
+    /// Breaks the `Sink::spare` contract on purpose: after 2 bytes,
+    /// `spare` returns an empty slice instead of `None`. The drivers
+    /// report the empty slice as a stall (`NoProgress`).
+    struct StallsAfterTwoBytes {
+        bytes: [u8; 2],
+        written: usize,
+    }
+
+    impl Sink for StallsAfterTwoBytes {
+        type Error = Infallible;
+
+        fn spare(&mut self) -> Result<Option<&mut [u8]>, Self::Error> {
+            Ok(Some(&mut self.bytes[self.written..]))
+        }
+
+        fn commit(&mut self, amount: usize) -> Result<(), CommitError<Self::Error>> {
+            self.written += amount;
+            Ok(())
+        }
+    }
+
+    // Issue #20. The first step takes "ab", the second step stalls. A
+    // `Write::write` that returns an error must have taken no bytes. So
+    // `pump_write` must report `Ok(2)`. The next call stalls before it
+    // takes bytes, so it returns the error.
+    #[test]
+    fn a_stall_after_progress_is_reported_by_the_next_call() {
+        use crate::identity::identity;
+
+        let mut pump = Pump::new(identity());
+        let mut sink = StallsAfterTwoBytes {
+            bytes: [0; 2],
+            written: 0,
+        };
+
+        // Act
+        let first = pump_write(&mut pump, &mut sink, b"abcd");
+        let second = pump_write(&mut pump, &mut sink, b"cd");
+
+        assert_eq!(first.unwrap(), 2);
+        let error = second.unwrap_err();
+        assert!(matches!(error.kind, DriveErrorKind::NoProgress));
+        assert_eq!(
+            error.moved,
+            TransferCounts {
+                consumed: 2,
+                written: 2,
+            }
+        );
+        assert_eq!(&sink.bytes, b"ab");
     }
 }
