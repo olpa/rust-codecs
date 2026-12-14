@@ -60,9 +60,9 @@ impl<W: RetryingWrite, S: AsMut<[u8]>> ScratchSink<W, S> {
         &mut self.inner
     }
 
-    /// Reclaim the writer, discarding the scratch buffer and any bytes
-    /// staged in it via `spare` but not yet handed to `commit` — they
-    /// are not written to `inner`.
+    /// Reclaim the writer, and discard the scratch buffer. The bytes of
+    /// the offer that were not sent are lost: the bytes not handed to
+    /// `commit`, and the bytes that a failed `commit` did not send.
     pub fn into_inner(self) -> W {
         self.inner
     }
