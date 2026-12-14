@@ -334,10 +334,10 @@ impl<T> From<CodecWriterFinishError<io::Error, T>> for io::Error {
 
 #[cfg(test)]
 mod tests {
-    use std::io::{self, Read};
+    use std::io::{self, Read, Write};
 
     use super::{BufReadCodecReader, CodecReader, CodecWriter};
-    use crate::codecs::test_support::{EndsAtBar, FailsAfterInner};
+    use crate::codecs::test_support::{EndsAtBar, FailsAfterInner, HoldsOutput};
     use crate::identity::identity;
 
     #[test]
@@ -387,5 +387,91 @@ mod tests {
 
         assert_eq!(output, b"abc");
         assert_eq!(reader.into_inner(), b"tail");
+    }
+
+    /// A non-blocking writer. It accepts `budget` bytes, then returns
+    /// `WouldBlock` once, then accepts all bytes. It records the bytes
+    /// that it accepts.
+    #[derive(Debug)]
+    struct StallsOnce {
+        received: Vec<u8>,
+        budget: usize,
+        stalled: bool,
+    }
+
+    impl StallsOnce {
+        fn new(budget: usize) -> Self {
+            Self {
+                received: Vec::new(),
+                budget,
+                stalled: false,
+            }
+        }
+    }
+
+    impl io::Write for StallsOnce {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if self.stalled {
+                self.received.extend_from_slice(buf);
+                return Ok(buf.len());
+            }
+            if self.budget == 0 {
+                self.stalled = true;
+                return Err(io::ErrorKind::WouldBlock.into());
+            }
+            let n = buf.len().min(self.budget);
+            self.budget -= n;
+            self.received.extend_from_slice(&buf[..n]);
+            Ok(n)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    // Issue #20. The wrapped writer takes "a", then returns
+    // `WouldBlock`. The caller follows the `Write` contract: after
+    // `Ok(n)` it continues after `n` bytes, and after an error it
+    // sends the same bytes again. The destination must get "abc", not
+    // "aabc".
+    #[test]
+    fn write_after_would_block_neither_repeats_nor_loses_output() {
+        let mut writer = CodecWriter::new(StallsOnce::new(1), identity(), [0u8; 8]).unwrap();
+
+        // Act
+        let mut buf = &b"abc"[..];
+        while !buf.is_empty() {
+            match writer.write(buf) {
+                Ok(n) => {
+                    assert!(n > 0, "a write of a non-empty buf returned Ok(0)");
+                    buf = &buf[n..];
+                }
+                Err(error) => assert_eq!(error.kind(), io::ErrorKind::WouldBlock),
+            }
+        }
+        let (inner, _) = writer.finish().unwrap();
+
+        assert_eq!(inner.received, b"abc");
+    }
+
+    // Issue #20. The wrapped writer takes the first 3 bytes of the
+    // trailer, then returns `WouldBlock`. `finish` gives the writer
+    // back, and the caller calls `finish` again. The destination must
+    // get the whole trailer.
+    #[test]
+    fn finish_again_after_would_block_writes_the_whole_trailer() {
+        let codec = HoldsOutput {
+            trailer: b"abcd",
+            ..Default::default()
+        };
+        let writer = CodecWriter::new(StallsOnce::new(3), codec, [0u8; 8]).unwrap();
+
+        // Act
+        let (error, writer) = writer.finish().unwrap_err().into_parts();
+        let (inner, _) = writer.finish().unwrap();
+
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+        assert_eq!(inner.received, b"abcd");
     }
 }
