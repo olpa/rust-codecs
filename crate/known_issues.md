@@ -277,3 +277,8 @@ documentation on the constructors. Do not report it.
 
 - `Pump` and `Chain` cannot check that a codec reports its counts
   honestly. They check only that the counts fit the buffers.
+- A codec error can come with valid output for the input before the
+  error. If the commit of that output fails, the output is lost.
+  `Pump` keeps the bytes as pending, but every later call returns the
+  latched codec error before it sends them. The stream has failed
+  anyway.
