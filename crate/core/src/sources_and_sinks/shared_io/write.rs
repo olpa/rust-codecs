@@ -22,9 +22,10 @@ use crate::{Codec, DriveError, DriveErrorKind, Sink};
 /// took bytes of `buf`, then `pump_write` returns the number of bytes
 /// taken, and reports the error on the next call.
 ///
-/// After a sink error, pass the same `output` to the next call. The
-/// sink still offers the bytes that the failed commit did not send,
-/// and the next call sends them first.
+/// A sink error can be temporary, for example `WouldBlock` or
+/// `TimedOut`. To continue after such an error, pass the same `output`
+/// to the next call. The sink still offers the bytes that the failed
+/// commit did not send, and the next call sends them first.
 ///
 /// After [`pump_finish`], the function takes no bytes. It returns
 /// `DriveErrorKind::Codec` with the kind `ErrorKind::ContractViolation`.
@@ -40,20 +41,27 @@ pub fn pump_write<O: Sink, C: Codec>(
             // end of stream. Return the full-sink error instead.
             return Err(pump.drive_error(DriveErrorKind::SinkExhausted));
         }
-        Ok(_) => {}
-        Err(error) if input.consumed() > 0 && matches!(error.kind, DriveErrorKind::Codec(_)) => {
-            // `Pump::transfer_step` latched the error. The next call returns it.
-        }
-        Err(error) if input.consumed() > 0 && matches!(error.kind, DriveErrorKind::Sink(_)) => {
-            // The error is not latched. The next call sends the pending
-            // bytes first, so it meets the error again if the sink
-            // still fails.
-        }
-        Err(error) if input.consumed() > 0 && matches!(error.kind, DriveErrorKind::NoProgress) => {
-            // The stall is not latched. The next call gets the same
-            // input, so it stalls again before it takes bytes.
-        }
-        Err(error) => return Err(error),
+        Ok(PumpStop::SourceExhausted | PumpStop::SinkExhausted | PumpStop::InputEnded) => {}
+        Err(error) if input.consumed() == 0 => return Err(error),
+        Err(error) => match error.kind {
+            DriveErrorKind::Codec(_) => {
+                // `Pump::transfer_step` latched the error. The next call returns it.
+            }
+            DriveErrorKind::Sink(_) => {
+                // The error is not latched. The next call sends the pending
+                // bytes first, so it meets the error again if the sink
+                // still fails.
+            }
+            DriveErrorKind::NoProgress => {
+                // The stall is not latched. The next call gets the same
+                // input, so it stalls again before it takes bytes.
+            }
+            DriveErrorKind::Source(never) => match never {},
+            DriveErrorKind::SinkExhausted => {
+                // `transfer_from` reports a full sink as
+                // `Ok(PumpStop::SinkExhausted)`, not as this error.
+            }
+        },
     }
     Ok(input.consumed())
 }
@@ -63,9 +71,7 @@ pub fn pump_write<O: Sink, C: Codec>(
 ///
 /// This is the transport-independent core of a `Write::flush` impl.
 ///
-/// After a sink error, pass the same `output` to the next call. The
-/// sink still offers the bytes that the failed commit did not send,
-/// and the next call sends them first.
+/// To continue after a temporary sink error, see [`pump_write`].
 ///
 /// # Errors
 ///
@@ -91,9 +97,7 @@ pub fn pump_flush<O: Sink, C: Codec>(
 /// This is the transport-independent core of a `finish` method.
 /// That method consumes the wrapper and gives back its endpoint.
 ///
-/// After a sink error, pass the same `output` to the next call. The
-/// sink still offers the bytes that the failed commit did not send,
-/// and the next call sends them first.
+/// To continue after a temporary sink error, see [`pump_write`].
 ///
 /// # Errors
 ///
