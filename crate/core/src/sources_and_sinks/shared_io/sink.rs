@@ -1,17 +1,7 @@
+use super::retry::EintrWrite;
 use crate::{CommitError, EmptyBufferError, Sink};
 
-/// A backend's "write this whole buffer out", already retrying
-/// internally on partial writes and on whatever that backend calls
-/// "interrupted".
-pub trait RetryingWrite {
-    type Error;
-
-    /// Write all of `buf`. On error, [`CommitError::committed`] tells
-    /// how many bytes of `buf` were written before the error.
-    fn retrying_write_all(&mut self, buf: &[u8]) -> Result<(), CommitError<Self::Error>>;
-}
-
-/// A `Sink` over any [`RetryingWrite`], staging writes in an owned
+/// A `Sink` over any [`EintrWrite`], staging writes in an owned
 /// scratch buffer.
 pub struct ScratchSink<W, S> {
     inner: W,
@@ -34,7 +24,7 @@ impl<W: core::fmt::Debug, S> core::fmt::Debug for ScratchSink<W, S> {
     }
 }
 
-impl<W: RetryingWrite, S: AsMut<[u8]>> ScratchSink<W, S> {
+impl<W: EintrWrite, S: AsMut<[u8]>> ScratchSink<W, S> {
     /// Build a `ScratchSink`.
     ///
     /// # Errors
@@ -74,7 +64,7 @@ impl<W: RetryingWrite, S: AsMut<[u8]>> ScratchSink<W, S> {
     }
 }
 
-impl<W: RetryingWrite, S: AsMut<[u8]>> Sink for ScratchSink<W, S> {
+impl<W: EintrWrite, S: AsMut<[u8]>> Sink for ScratchSink<W, S> {
     type Error = W::Error;
 
     fn spare(&mut self) -> Result<Option<&mut [u8]>, Self::Error> {
@@ -93,7 +83,7 @@ impl<W: RetryingWrite, S: AsMut<[u8]>> Sink for ScratchSink<W, S> {
         let end = self.sent + amount.min(rest);
         let result = self
             .inner
-            .retrying_write_all(&self.buffer.as_mut()[self.sent..end]);
+            .retry_write_all(&self.buffer.as_mut()[self.sent..end]);
         // On error, the state is as after `commit(committed)`.
         self.sent = match &result {
             Ok(()) => end,
@@ -105,16 +95,16 @@ impl<W: RetryingWrite, S: AsMut<[u8]>> Sink for ScratchSink<W, S> {
 
 #[cfg(test)]
 mod tests {
-    use super::{RetryingWrite, ScratchSink};
+    use super::{EintrWrite, ScratchSink};
     use crate::{CommitError, Sink};
 
     /// A writer double that records the bytes it gets, to prove that
     /// `ScratchSink` actually reaches the wrapped writer. Panics if a
     /// test writes more than 32 bytes.
     ///
-    /// If `fail_after` is `Some(k)`, the next call writes at most `k`
-    /// bytes. If the call has more bytes, it fails after `k` bytes.
-    /// Then the writer works normally again.
+    /// If `fail_after` is `Some(k)`, the writer writes at most `k`
+    /// bytes. Then one `write` fails, and the writer works normally
+    /// again.
     #[derive(Default)]
     struct RecordingWriter {
         bytes: [u8; 32],
@@ -135,21 +125,34 @@ mod tests {
         }
     }
 
-    impl RetryingWrite for RecordingWriter {
+    impl EintrWrite for RecordingWriter {
         type Error = &'static str;
 
-        fn retrying_write_all(&mut self, buf: &[u8]) -> Result<(), CommitError<Self::Error>> {
-            let take = match self.fail_after.take() {
-                Some(k) if k < buf.len() => k,
-                Some(_) | None => buf.len(),
+        fn write(&mut self, buf: &[u8]) -> Result<usize, Self::Error> {
+            let take = match self.fail_after {
+                Some(0) => {
+                    self.fail_after = None;
+                    return Err("would-block");
+                }
+                Some(k) => {
+                    let take = k.min(buf.len());
+                    self.fail_after = Some(k - take);
+                    take
+                }
+                None => buf.len(),
             };
             let end = self.written + take;
             self.bytes[self.written..end].copy_from_slice(&buf[..take]);
             self.written = end;
-            if take < buf.len() {
-                return Err(CommitError::new(take, "would-block"));
-            }
-            Ok(())
+            Ok(take)
+        }
+
+        fn is_interrupted(_err: &Self::Error) -> bool {
+            false
+        }
+
+        fn zero_write_error() -> Self::Error {
+            "zero-write"
         }
     }
 

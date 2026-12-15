@@ -1,8 +1,7 @@
 use std::io::{BufRead, Read, Write};
 
 use crate::sources_and_sinks::shared_io::{
-    retry_write_all, EintrFillBuf, EintrRead, LendingSource, RetryingWrite, ScratchSink,
-    ScratchSource,
+    EintrFillBuf, EintrRead, EintrWrite, LendingSource, ScratchSink, ScratchSource,
 };
 use crate::{CommitError, Sink, Source};
 
@@ -140,19 +139,23 @@ impl<R: BufRead> Source for BufReadSource<R> {
     }
 }
 
-/// Wraps a `std::io::Write`, retrying via `retry_write_all`. It does
-/// not use `std::io::Write::write_all`, because that function does not
-/// tell how many bytes it wrote before an error.
+/// Wraps a `std::io::Write`, recognizing `Interrupted`.
 #[derive(Debug)]
 struct StdWriter<W>(W);
 
-impl<W: Write> RetryingWrite for StdWriter<W> {
+impl<W: Write> EintrWrite for StdWriter<W> {
     type Error = std::io::Error;
 
-    fn retrying_write_all(&mut self, buf: &[u8]) -> Result<(), CommitError<Self::Error>> {
-        retry_write_all(&mut self.0, W::write, buf, is_interrupted, || {
-            std::io::ErrorKind::WriteZero.into()
-        })
+    fn write(&mut self, buf: &[u8]) -> Result<usize, Self::Error> {
+        self.0.write(buf)
+    }
+
+    fn is_interrupted(err: &Self::Error) -> bool {
+        is_interrupted(err)
+    }
+
+    fn zero_write_error() -> Self::Error {
+        std::io::ErrorKind::WriteZero.into()
     }
 }
 

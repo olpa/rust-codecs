@@ -1,16 +1,5 @@
-use super::retry::{retry_fill_buf, retry_on_interrupted};
+use super::retry::{EintrFillBuf, EintrRead};
 use crate::{EmptyBufferError, Source};
-
-/// A backend's raw, unretried `read`, plus how that backend's error
-/// says "interrupted" (`std::io::ErrorKind::Interrupted`,
-/// `embedded_io::ErrorKind::Interrupted`, ...).
-pub trait EintrRead {
-    type Error;
-
-    fn read(&mut self, buf: &mut [u8]) -> Result<usize, Self::Error>;
-
-    fn is_interrupted(err: &Self::Error) -> bool;
-}
 
 /// A `Source`, Eintr-reading into an owned scratch buffer.
 pub struct ScratchSource<R, S> {
@@ -75,8 +64,7 @@ impl<R: EintrRead, S: AsMut<[u8]>> Source for ScratchSource<R, S> {
 
     fn chunk(&mut self) -> Result<Option<&[u8]>, Self::Error> {
         if self.pos == self.len {
-            let count =
-                retry_on_interrupted(|| self.inner.read(self.buffer.as_mut()), R::is_interrupted)?;
+            let count = self.inner.retry_read(self.buffer.as_mut())?;
             let capacity = self.buffer.as_mut().len();
             debug_assert!(
                 count <= capacity,
@@ -111,24 +99,6 @@ impl<R, S: AsRef<[u8]>> ScratchSource<R, S> {
     }
 }
 
-/// A backend's raw, unretried `BufRead::fill_buf`, plus how that
-/// backend's error says "interrupted" (`std::io::ErrorKind::Interrupted`,
-/// `embedded_io::ErrorKind::Interrupted`, ...).
-pub trait EintrFillBuf {
-    type Error;
-
-    /// Like `std::io::BufRead::fill_buf`/`embedded_io::BufRead::fill_buf`.
-    /// As in both, refill the buffer only "if it is empty": while
-    /// unconsumed bytes remain, return them and do not fail.
-    fn fill_buf(&mut self) -> Result<&[u8], Self::Error>;
-
-    /// Whether `err` means "the call was interrupted, try again".
-    fn is_interrupted(err: &Self::Error) -> bool;
-
-    /// Like `std::io::BufRead::consume`/`embedded_io::BufRead::consume`.
-    fn consume(&mut self, amount: usize);
-}
-
 /// A `Source`, Eintr-reading into the buffer of `inner`, so that
 /// a `BufRead`-implementing reader can be adapted with no extra copy.
 #[derive(Debug)]
@@ -158,7 +128,7 @@ impl<R: EintrFillBuf> Source for LendingSource<R> {
     type Error = R::Error;
 
     fn chunk(&mut self) -> Result<Option<&[u8]>, Self::Error> {
-        let buf = retry_fill_buf(&mut self.inner, R::fill_buf, R::is_interrupted)?;
+        let buf = self.inner.retry_fill_buf()?;
         Ok((!buf.is_empty()).then_some(buf))
     }
 
@@ -218,7 +188,7 @@ mod tests {
 
     /// Fails its first `read`/`fill_buf` with `Interrupted`, then
     /// delegates — proves `ScratchSource`/`LendingSource` route a
-    /// reader's error through `retry_on_interrupted`/`retry_fill_buf`
+    /// reader's error through `retry_read`/`retry_fill_buf`
     /// rather than a bare, unretried call.
     struct FlakyOnce<R> {
         inner: R,

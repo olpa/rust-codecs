@@ -11,10 +11,10 @@ mod codec_writer_finish_error;
 pub use codec_writer_finish_error::CodecWriterFinishError;
 
 mod sink;
-pub use sink::{RetryingWrite, ScratchSink};
+pub use sink::ScratchSink;
 
 mod source;
-pub use source::{EintrFillBuf, EintrRead, LendingSource, ScratchSource};
+pub use source::{LendingSource, ScratchSource};
 
 mod retry;
-pub use retry::{retry_fill_buf, retry_on_interrupted, retry_write_all};
+pub use retry::{EintrFillBuf, EintrRead, EintrWrite};

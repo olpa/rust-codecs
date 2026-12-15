@@ -1,8 +1,7 @@
 use embedded_io::{BufRead, ErrorKind, Read, Write};
 
 use crate::sources_and_sinks::shared_io::{
-    retry_write_all, EintrFillBuf, EintrRead, LendingSource, RetryingWrite, ScratchSink,
-    ScratchSource,
+    EintrFillBuf, EintrRead, EintrWrite, LendingSource, ScratchSink, ScratchSource,
 };
 use crate::{CommitError, Sink, Source};
 
@@ -173,23 +172,23 @@ impl<E: embedded_io::Error> embedded_io::Error for WriteError<E> {
     }
 }
 
-/// Wraps an `embedded_io::Write`, retrying via `retry_write_all` —
-/// unlike `std::io::Write::write_all`, `embedded_io`'s doesn't retry
-/// on its own.
+/// Wraps an `embedded_io::Write`, recognizing `Interrupted`.
 #[derive(Debug)]
 struct EmbeddedWriter<W>(W);
 
-impl<W: Write> RetryingWrite for EmbeddedWriter<W> {
+impl<W: Write> EintrWrite for EmbeddedWriter<W> {
     type Error = WriteError<W::Error>;
 
-    fn retrying_write_all(&mut self, buf: &[u8]) -> Result<(), CommitError<Self::Error>> {
-        retry_write_all(
-            &mut self.0,
-            |w, buf| w.write(buf).map_err(WriteError::Io),
-            buf,
-            is_interrupted,
-            || WriteError::ZeroWrite,
-        )
+    fn write(&mut self, buf: &[u8]) -> Result<usize, Self::Error> {
+        self.0.write(buf).map_err(WriteError::Io)
+    }
+
+    fn is_interrupted(err: &Self::Error) -> bool {
+        is_interrupted(err)
+    }
+
+    fn zero_write_error() -> Self::Error {
+        WriteError::ZeroWrite
     }
 }
 
