@@ -493,12 +493,11 @@ impl<E> StreamError<E> {
     }
 }
 
-/// A failed [`Sink::commit`], and the bytes that it sent before the
-/// error.
+/// An error from [`Sink::commit`], and the bytes that the sink sent
+/// before the error.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CommitError<E> {
-    /// The bytes that the sink sent before the error. At most the
-    /// `amount` of the call.
+    /// The count of bytes that the sink sent before the error.
     pub committed: usize,
     /// The error of the sink.
     pub error: E,
@@ -573,12 +572,6 @@ impl<E: core::fmt::Display> core::fmt::Display for CommitError<E> {
     }
 }
 
-impl<E: core::error::Error + 'static> core::error::Error for CommitError<E> {
-    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
-        Some(&self.error)
-    }
-}
-
 /// `source` returns the codec [`Error`] only. An `Io` error would need
 /// a `'static` bound on `E`.
 impl<E: core::fmt::Debug + core::fmt::Display> core::error::Error for StreamError<E> {
@@ -587,5 +580,11 @@ impl<E: core::fmt::Debug + core::fmt::Display> core::error::Error for StreamErro
             StreamErrorKind::Codec(error) => Some(error),
             _ => None,
         }
+    }
+}
+
+impl<E: core::error::Error + 'static> core::error::Error for CommitError<E> {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        Some(&self.error)
     }
 }

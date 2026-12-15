@@ -37,8 +37,7 @@ an empty slice. Return `None` instead.
 
 ### `spare`/`commit`
 
-A caller calls `commit` to say how many of the next bytes of the space
-it filled. The rest of the space stays offered until the next `spare`.
+A caller calls `commit` to say how many bytes of the space it filled.
 The next `spare` returns space for new bytes.
 
 A caller can call `spare` again without committing first. The adapter
@@ -47,9 +46,6 @@ not committed may be overwritten.
 
 `spare` returns `None` when there is no room left. It never returns
 `Some` of an empty slice. Return `None` instead.
-
-If a commit fails after it sent `k` bytes, the state is as after
-`commit(k)`. The error gives `k` in `CommitError::committed`.
 
 ### `shared_io`
 
