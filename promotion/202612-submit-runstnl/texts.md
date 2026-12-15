@@ -8,5 +8,7 @@ Rather than an API walkthrough, the talk is a tour of the design decisions I nev
 
 ----
 
-Oleg is a software engineer with background in mathematics and system programming. He has a history of niche but successful products such as bbAntiSpam or TeXML and CALS tables for LaTeX. Now, with Ailets, he explores streaming AI agentic runtime. When not programming, he devotes time to the family, leisure sports like swimming and jogging, and plays chess.
+About the author:
+
+Oleg is a software engineer with a background in mathematics and systems programming. His products, such as bbAntiSpam, TeXML, and CALS tables for LaTeX, earned a loyal following. Today he writes Rust: he's the author of the streaming JSON crates `rjiter` and `scan_json`, and is building Ailets, a streaming runtime for AI agents. Away from the keyboard, he enjoys time with his family, swimming, jogging, and chess.
 
