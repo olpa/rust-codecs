@@ -213,6 +213,7 @@ mod tests {
     use std::io::Cursor;
 
     use super::{is_interrupted, StdSink, StdSource};
+    use crate::codecs::test_support::Stalls;
     use crate::identity::identity;
     use crate::stream_to_stream;
     use crate::Sink;
@@ -226,33 +227,11 @@ mod tests {
         assert!(!is_interrupted(&std::io::Error::other("boom")));
     }
 
-    /// Takes 1 byte per call. Then it returns `WouldBlock`.
-    struct OneByteThenWouldBlock {
-        received: Vec<u8>,
-    }
-
-    impl std::io::Write for OneByteThenWouldBlock {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            if !self.received.is_empty() {
-                return Err(std::io::ErrorKind::WouldBlock.into());
-            }
-            self.received.push(buf[0]);
-            Ok(1)
-        }
-
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
     // Issue #20. The writer takes "a" of "abc", then fails. The error of
     // `commit` must report the 1 byte that reached the writer.
     #[test]
     fn std_sink_commit_reports_the_bytes_written_before_an_error() {
-        let writer = OneByteThenWouldBlock {
-            received: Vec::new(),
-        };
-        let mut output = StdSink::new(writer, [0u8; 8]).unwrap();
+        let mut output = StdSink::new(Stalls::new(1, 1), [0u8; 8]).unwrap();
         output.spare().unwrap().unwrap()[..3].copy_from_slice(b"abc");
 
         // Act
@@ -260,7 +239,7 @@ mod tests {
 
         assert_eq!(error.committed, 1);
         assert_eq!(error.error.kind(), std::io::ErrorKind::WouldBlock);
-        assert_eq!(output.get_ref().received, b"a");
+        assert_eq!(output.get_ref().received(), b"a");
     }
 
     #[test]

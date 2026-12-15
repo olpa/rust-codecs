@@ -319,7 +319,7 @@ mod tests {
     use embedded_io::{ErrorKind as IoErrorKind, ErrorType, Read, Write};
 
     use super::{BufReadCodecReader, CodecReader, CodecWriter};
-    use crate::codecs::test_support::{Collected, EndsAtBar, FailsAfterInner, HoldsOutput};
+    use crate::codecs::test_support::{Collected, EndsAtBar, FailsAfterInner, HoldsOutput, Stalls};
     use crate::identity::{identity, Identity};
     use crate::{ErrorKind, StreamError, StreamErrorKind};
 
@@ -388,66 +388,13 @@ mod tests {
         assert_eq!(reader.into_inner(), b"tail");
     }
 
-    /// A writer that accepts `budget` bytes, then returns `TimedOut`
-    /// once, then accepts all bytes. It records the bytes that it
-    /// accepts. `embedded_io` has no `WouldBlock`. `TimedOut` is an
-    /// error that a caller can recover from in the same way.
-    struct TimesOutOnce {
-        received: Collected,
-        budget: usize,
-        timed_out: bool,
-    }
-
-    impl TimesOutOnce {
-        fn new(budget: usize) -> Self {
-            Self {
-                received: Collected::new(),
-                budget,
-                timed_out: false,
-            }
-        }
-    }
-
-    impl core::fmt::Debug for TimesOutOnce {
-        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-            f.debug_struct("TimesOutOnce")
-                .field("received", &self.received.as_slice())
-                .finish_non_exhaustive()
-        }
-    }
-
-    impl ErrorType for TimesOutOnce {
-        type Error = IoErrorKind;
-    }
-
-    impl Write for TimesOutOnce {
-        fn write(&mut self, buf: &[u8]) -> Result<usize, Self::Error> {
-            if self.timed_out {
-                self.received.extend_from_slice(buf);
-                return Ok(buf.len());
-            }
-            if self.budget == 0 {
-                self.timed_out = true;
-                return Err(IoErrorKind::TimedOut);
-            }
-            let n = buf.len().min(self.budget);
-            self.budget -= n;
-            self.received.extend_from_slice(&buf[..n]);
-            Ok(n)
-        }
-
-        fn flush(&mut self) -> Result<(), Self::Error> {
-            Ok(())
-        }
-    }
-
     // Issue #20. Like the `std_io` test of the same name, but with
     // `TimedOut`. The wrapped writer takes "a", then fails. The caller
     // continues after `Ok(n)`, and sends the same bytes again after an
     // error. The destination must get "abc", not "aabc".
     #[test]
     fn write_after_timed_out_neither_repeats_nor_loses_output() {
-        let mut writer = CodecWriter::new(TimesOutOnce::new(1), identity(), [0u8; 8]).unwrap();
+        let mut writer = CodecWriter::new(Stalls::new(1, 1), identity(), [0u8; 8]).unwrap();
 
         // Act
         let mut buf = &b"abc"[..];
@@ -462,7 +409,7 @@ mod tests {
         }
         let (inner, _) = writer.finish().unwrap();
 
-        assert_eq!(inner.received.as_slice(), b"abc");
+        assert_eq!(inner.received(), b"abc");
     }
 
     // Issue #20. Like the `std_io` test of the same name, but with
@@ -476,13 +423,13 @@ mod tests {
             trailer: b"abcd",
             ..Default::default()
         };
-        let writer = CodecWriter::new(TimesOutOnce::new(3), codec, [0u8; 8]).unwrap();
+        let writer = CodecWriter::new(Stalls::new(3, 1), codec, [0u8; 8]).unwrap();
 
         // Act
         let (error, writer) = writer.finish().unwrap_err().into_parts();
         let (inner, _) = writer.finish().unwrap();
 
         assert_eq!(error.kind, StreamErrorKind::Io(IoErrorKind::TimedOut));
-        assert_eq!(inner.received.as_slice(), b"abcd");
+        assert_eq!(inner.received(), b"abcd");
     }
 }

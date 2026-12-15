@@ -339,7 +339,7 @@ mod tests {
     use std::io::{self, Read, Write};
 
     use super::{BufReadCodecReader, CodecReader, CodecWriter};
-    use crate::codecs::test_support::{EndsAtBar, FailsAfterInner, HoldsOutput};
+    use crate::codecs::test_support::{EndsAtBar, FailsAfterInner, HoldsOutput, Stalls};
     use crate::identity::identity;
 
     #[test]
@@ -391,50 +391,6 @@ mod tests {
         assert_eq!(reader.into_inner(), b"tail");
     }
 
-    /// A non-blocking writer. It accepts `budget` bytes, then returns
-    /// `WouldBlock`. It does this `stalls` times. Then it accepts all
-    /// bytes. It records the bytes that it accepts.
-    #[derive(Debug)]
-    struct Stalls {
-        received: Vec<u8>,
-        budget: usize,
-        left: usize,
-        stalls: usize,
-    }
-
-    impl Stalls {
-        fn new(budget: usize, stalls: usize) -> Self {
-            Self {
-                received: Vec::new(),
-                budget,
-                left: budget,
-                stalls,
-            }
-        }
-    }
-
-    impl io::Write for Stalls {
-        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-            if self.stalls == 0 {
-                self.received.extend_from_slice(buf);
-                return Ok(buf.len());
-            }
-            if self.left == 0 {
-                self.stalls -= 1;
-                self.left = self.budget;
-                return Err(io::ErrorKind::WouldBlock.into());
-            }
-            let n = buf.len().min(self.left);
-            self.left -= n;
-            self.received.extend_from_slice(&buf[..n]);
-            Ok(n)
-        }
-
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
-
     // Issue #20. The wrapped writer takes "a", then returns
     // `WouldBlock`. The caller follows the `Write` contract: after
     // `Ok(n)` it continues after `n` bytes, and after an error it
@@ -457,7 +413,7 @@ mod tests {
         }
         let (inner, _) = writer.finish().unwrap();
 
-        assert_eq!(inner.received, b"abc");
+        assert_eq!(inner.received(), b"abc");
     }
 
     // Issue #20. The wrapped writer takes the first 3 bytes of the
@@ -477,7 +433,7 @@ mod tests {
         let (inner, _) = writer.finish().unwrap();
 
         assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
-        assert_eq!(inner.received, b"abcd");
+        assert_eq!(inner.received(), b"abcd");
     }
 
     // Issue #20. The codec holds its output until `flush`. The wrapped
@@ -497,7 +453,7 @@ mod tests {
         writer.flush().unwrap();
 
         assert_eq!(first.kind(), io::ErrorKind::WouldBlock);
-        assert_eq!(writer.get_ref().received, b"XXX");
+        assert_eq!(writer.get_ref().received(), b"XXX");
     }
 
     // Issue #20. The wrapped writer takes 1 byte, then returns
@@ -514,7 +470,7 @@ mod tests {
         let (inner, total) = writer.finish().unwrap();
 
         assert_eq!(first.kind(), io::ErrorKind::WouldBlock);
-        assert_eq!(inner.received, b"abcd");
+        assert_eq!(inner.received(), b"abcd");
         assert_eq!(total.written, 4);
     }
 }

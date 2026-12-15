@@ -120,7 +120,7 @@ fn retry_on_interrupted<T, E>(
 #[cfg(test)]
 mod tests {
     use super::{EintrFillBuf, EintrRead, EintrWrite};
-    use crate::codecs::test_support::Collected;
+    use crate::codecs::test_support::{Collected, Stalls};
     use crate::CommitError;
 
     fn is_interrupted(e: &&str) -> bool {
@@ -339,37 +339,11 @@ mod tests {
         assert_eq!(result, Err(CommitError::new(0, "zero-write")));
     }
 
-    /// A writer that writes 1 byte for each call. After 2 bytes, it
-    /// fails.
-    struct TwoThenFail {
-        written: usize,
-    }
-
-    impl EintrWrite for TwoThenFail {
-        type Error = &'static str;
-
-        fn write(&mut self, buf: &[u8]) -> Result<usize, Self::Error> {
-            if self.written == 2 {
-                return Err("would-block");
-            }
-            self.written += 1;
-            Ok(buf.len().min(1))
-        }
-
-        fn is_interrupted(err: &Self::Error) -> bool {
-            is_interrupted(err)
-        }
-
-        fn zero_write_error() -> Self::Error {
-            "unreachable"
-        }
-    }
-
     // The writer takes 2 bytes, then fails. The error must report the
     // 2 bytes, so that the caller knows what reached the destination.
     #[test]
     fn retry_write_all_reports_the_bytes_written_before_an_error() {
-        let result = TwoThenFail { written: 0 }.retry_write_all(b"abc");
+        let result = Stalls::new(2, 1).retry_write_all(b"abc");
         assert_eq!(result, Err(CommitError::new(2, "would-block")));
     }
 }

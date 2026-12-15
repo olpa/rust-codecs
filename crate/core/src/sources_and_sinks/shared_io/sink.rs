@@ -95,73 +95,16 @@ impl<W: EintrWrite, S: AsMut<[u8]>> Sink for ScratchSink<W, S> {
 
 #[cfg(test)]
 mod tests {
-    use super::{EintrWrite, ScratchSink};
+    use super::ScratchSink;
+    use crate::codecs::test_support::Stalls;
     use crate::{CommitError, Sink};
-
-    /// A writer double that records the bytes it gets, to prove that
-    /// `ScratchSink` actually reaches the wrapped writer. Panics if a
-    /// test writes more than 32 bytes.
-    ///
-    /// If `fail_after` is `Some(k)`, the writer writes at most `k`
-    /// bytes. Then one `write` fails, and the writer works normally
-    /// again.
-    #[derive(Default)]
-    struct RecordingWriter {
-        bytes: [u8; 32],
-        written: usize,
-        fail_after: Option<usize>,
-    }
-
-    impl RecordingWriter {
-        fn fails_after(k: usize) -> Self {
-            Self {
-                fail_after: Some(k),
-                ..Self::default()
-            }
-        }
-
-        fn received(&self) -> &[u8] {
-            &self.bytes[..self.written]
-        }
-    }
-
-    impl EintrWrite for RecordingWriter {
-        type Error = &'static str;
-
-        fn write(&mut self, buf: &[u8]) -> Result<usize, Self::Error> {
-            let take = match self.fail_after {
-                Some(0) => {
-                    self.fail_after = None;
-                    return Err("would-block");
-                }
-                Some(k) => {
-                    let take = k.min(buf.len());
-                    self.fail_after = Some(k - take);
-                    take
-                }
-                None => buf.len(),
-            };
-            let end = self.written + take;
-            self.bytes[self.written..end].copy_from_slice(&buf[..take]);
-            self.written = end;
-            Ok(take)
-        }
-
-        fn is_interrupted(_err: &Self::Error) -> bool {
-            false
-        }
-
-        fn zero_write_error() -> Self::Error {
-            "zero-write"
-        }
-    }
 
     // The writer takes "ab" of "abcde", then fails. The state is as
     // after `commit(2)`, so "cde" stays offered. The next commit sends
     // it.
     #[test]
     fn commit_after_an_error_sends_the_rest_of_the_offer() {
-        let mut output = ScratchSink::new(RecordingWriter::fails_after(2), [0u8; 8]).unwrap();
+        let mut output = ScratchSink::new(Stalls::new(2, 1), [0u8; 8]).unwrap();
         output.spare().unwrap().unwrap()[..5].copy_from_slice(b"abcde");
 
         // Act
@@ -176,7 +119,7 @@ mod tests {
     // sent are dropped.
     #[test]
     fn spare_after_an_error_drops_the_rest_of_the_offer() {
-        let mut output = ScratchSink::new(RecordingWriter::fails_after(2), [0u8; 8]).unwrap();
+        let mut output = ScratchSink::new(Stalls::new(2, 1), [0u8; 8]).unwrap();
         output.spare().unwrap().unwrap()[..5].copy_from_slice(b"abcde");
         output.commit(5).unwrap_err();
 
@@ -191,7 +134,7 @@ mod tests {
     // too. A second commit without `spare` sends the next bytes.
     #[test]
     fn commit_after_a_success_sends_the_next_bytes_of_the_offer() {
-        let mut output = ScratchSink::new(RecordingWriter::default(), [0u8; 8]).unwrap();
+        let mut output = ScratchSink::new(Stalls::never(), [0u8; 8]).unwrap();
         output.spare().unwrap().unwrap()[..5].copy_from_slice(b"abcde");
 
         // Act
@@ -203,13 +146,13 @@ mod tests {
 
     #[test]
     fn spare_offers_the_whole_buffer() {
-        let mut output = ScratchSink::new(RecordingWriter::default(), [0u8; 6]).unwrap();
+        let mut output = ScratchSink::new(Stalls::never(), [0u8; 6]).unwrap();
         assert_eq!(output.spare().unwrap().unwrap().len(), 6);
     }
 
     #[test]
     fn spare_without_commit_is_reissuable() {
-        let mut output = ScratchSink::new(RecordingWriter::default(), [0u8; 6]).unwrap();
+        let mut output = ScratchSink::new(Stalls::never(), [0u8; 6]).unwrap();
         let first_len = output.spare().unwrap().unwrap().len();
         let second_len = output.spare().unwrap().unwrap().len();
         assert_eq!(first_len, second_len);
@@ -217,19 +160,19 @@ mod tests {
 
     #[test]
     fn commit_writes_only_the_committed_prefix_through() {
-        let mut output = ScratchSink::new(RecordingWriter::default(), [0u8; 8]).unwrap();
+        let mut output = ScratchSink::new(Stalls::never(), [0u8; 8]).unwrap();
         let spare = output.spare().unwrap().unwrap();
         spare[..5].copy_from_slice(b"abcde");
         output.commit(3).unwrap();
         let inner = output.get_ref();
-        assert_eq!(&inner.bytes[..inner.written], b"abc");
+        assert_eq!(inner.received(), b"abc");
     }
 
     #[test]
     #[cfg(debug_assertions)]
     #[should_panic]
     fn commit_more_than_offered_panics_in_debug() {
-        let mut output = ScratchSink::new(RecordingWriter::default(), [0u8; 4]).unwrap();
+        let mut output = ScratchSink::new(Stalls::never(), [0u8; 4]).unwrap();
         output.spare().unwrap();
         output.commit(5).unwrap();
     }
@@ -237,10 +180,10 @@ mod tests {
     #[test]
     #[cfg(not(debug_assertions))]
     fn commit_more_than_offered_clamps_in_release() {
-        let mut output = ScratchSink::new(RecordingWriter::default(), [0u8; 4]).unwrap();
+        let mut output = ScratchSink::new(Stalls::never(), [0u8; 4]).unwrap();
         output.spare().unwrap();
         output.commit(5).unwrap();
         let inner = output.get_ref();
-        assert_eq!(inner.written, 4);
+        assert_eq!(inner.received().len(), 4);
     }
 }
