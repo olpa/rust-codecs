@@ -1,10 +1,10 @@
 Title: Generalizing streaming byte transformations: discoveries along the way
 
-I'm the author of the streaming JSON crates `rjiter` (parsing) and `scan_json` (transformation). They do their job, but the bigger picture always bothered me: there was a generic solution waiting to be found.
+It started as a need for a common interface to different encoding schemes, such as escaping and base64, in my streaming JSON crates. While working on it, I stumbled upon a general solution for any streaming byte transformation, and proved it by adapting existing implementations of compression algorithms and character encodings.
 
-While exploring, I stumbled upon interfaces that felt right not only for my original use case, but for streaming byte transformations in general, with zero-copy and `no_std` where possible. Since then, I've adapted existing base64 and compression implementations to them, and I now consider the design stable.
+The resulting interface is small, zero-copy, and `no_std`-friendly. Write a codec once, and it works with `std::io`, `embedded-io`, in-memory buffers, and in chains with other codecs.
 
-Rather than an API walkthrough, the talk is a tour of the design decisions I never expected to make, and why I made them, plus a glimpse of what else becomes possible. I'd like to get your feedback before releasing version 1.0.0.
+Rather than an API walkthrough, the talk is a tour of the design decisions I never expected to make, and why I made them, plus a glimpse of what else becomes possible.
 
 ----
 
