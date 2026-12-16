@@ -273,6 +273,11 @@ impl<C: BoundaryAwareCodec> Pump<C> {
                 Ok(())
             }
             Err(failed) => {
+                debug_assert!(
+                    failed.committed < amount,
+                    "a failed commit({amount}) reports {} bytes sent; it must be less",
+                    failed.committed
+                );
                 let sent = failed.committed.min(amount);
                 self.count_written(sent);
                 self.pending = amount - sent;

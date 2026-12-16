@@ -60,6 +60,11 @@ pub trait Sink {
     /// after `commit(k)`. The error gives `k` in
     /// [`CommitError::committed`].
     ///
+    /// `k` must be less than `amount`. If the sink sent all the bytes
+    /// and then meets an error, it must return `Ok` and report the error
+    /// from the next `spare` or `commit`. The drivers in this crate fail
+    /// a `debug_assert!` if `k` is not less than `amount`.
+    ///
     /// If `amount` is larger than the rest of the offer, the sinks in
     /// this crate fail a `debug_assert!`. In release builds, they clamp
     /// the amount to the rest of the offer.
@@ -497,7 +502,8 @@ impl<E> StreamError<E> {
 /// before the error.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CommitError<E> {
-    /// The count of bytes that the sink sent before the error.
+    /// The count of bytes that the sink sent before the error. It must
+    /// be less than the `amount` of [`Sink::commit`].
     pub committed: usize,
     /// The error of the sink.
     pub error: E,
