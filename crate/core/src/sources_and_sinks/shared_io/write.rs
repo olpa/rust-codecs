@@ -118,7 +118,8 @@ pub fn pump_finish<O: Sink, C: Codec>(
 #[cfg(test)]
 mod tests {
     use super::{pump_finish, pump_flush, pump_write};
-    use crate::codecs::test_support::HoldsOutput;
+    use crate::codecs::test_support::{Collected, HoldsOutput, Stalls};
+    use crate::sources_and_sinks::shared_io::ScratchSink;
     use crate::sources_and_sinks::slice::SliceSink;
     use crate::stream::Pump;
     use crate::{CommitError, DriveErrorKind, Error, ErrorKind, Sink, TransferCounts};
@@ -351,5 +352,110 @@ mod tests {
             }
         );
         assert_eq!(&sink.bytes, b"ab");
+    }
+
+    // Issue #20. The writer takes "a", then stalls. The caller follows
+    // the `Write` contract: after `Ok(n)` it continues after `n` bytes,
+    // and after an error it sends the same bytes again. The destination
+    // must get "abc", not "aabc".
+    #[test]
+    fn write_after_a_stall_neither_repeats_nor_loses_output() {
+        use crate::identity::identity;
+
+        let mut pump = Pump::new(identity());
+        let mut output = ScratchSink::new(Stalls::new(1, 1), [0u8; 8]).unwrap();
+
+        // Act
+        let mut buf = &b"abc"[..];
+        while !buf.is_empty() {
+            match pump_write(&mut pump, &mut output, buf) {
+                Ok(n) => {
+                    assert!(n > 0, "a write of a non-empty buf returned Ok(0)");
+                    buf = &buf[n..];
+                }
+                Err(error) => assert!(matches!(error.kind, DriveErrorKind::Sink("would-block"))),
+            }
+        }
+        pump_finish(&mut pump, &mut output).unwrap();
+
+        assert_eq!(output.get_ref().received(), b"abc");
+    }
+
+    // Issue #20. The writer takes the first 3 bytes of the trailer, then
+    // stalls. The caller calls `pump_finish` again. The destination must
+    // get the whole trailer.
+    #[test]
+    fn finish_again_after_a_stall_writes_the_whole_trailer() {
+        let mut pump = Pump::new(HoldsOutput {
+            trailer: b"abcd",
+            ..Default::default()
+        });
+        let mut output = ScratchSink::new(Stalls::new(3, 1), [0u8; 8]).unwrap();
+
+        // Act
+        let first = pump_finish(&mut pump, &mut output);
+        let mut received_after_error = Collected::new();
+        received_after_error.extend_from_slice(output.get_ref().received());
+        pump_finish(&mut pump, &mut output).unwrap();
+
+        assert!(matches!(
+            first.unwrap_err().kind,
+            DriveErrorKind::Sink("would-block")
+        ));
+        assert_eq!(received_after_error.as_slice(), b"abc");
+        assert_eq!(output.get_ref().received(), b"abcd");
+    }
+
+    // Issue #20. The codec holds its output until `flush`. The writer
+    // takes "X" of "XXX", then stalls. A second `pump_flush` must send
+    // the rest.
+    #[test]
+    fn flush_again_after_a_stall_writes_the_held_output() {
+        let mut pump = Pump::new(HoldsOutput {
+            per_input: 1,
+            ..Default::default()
+        });
+        let mut output = ScratchSink::new(Stalls::new(1, 1), [0u8; 8]).unwrap();
+        assert_eq!(pump_write(&mut pump, &mut output, b"abc").unwrap(), 3);
+
+        // Act
+        let first = pump_flush(&mut pump, &mut output);
+        pump_flush(&mut pump, &mut output).unwrap();
+
+        assert!(matches!(
+            first.unwrap_err().kind,
+            DriveErrorKind::Sink("would-block")
+        ));
+        assert_eq!(output.get_ref().received(), b"XXX");
+    }
+
+    // Issue #20. The writer takes 1 byte, then stalls, two times. The
+    // second stall happens while the pump sends the bytes that the first
+    // stall left. The output and the counts must be complete after the
+    // third call.
+    #[test]
+    fn a_second_stall_while_sending_the_pending_bytes_loses_nothing() {
+        use crate::identity::identity;
+
+        let mut pump = Pump::new(identity());
+        let mut output = ScratchSink::new(Stalls::new(1, 2), [0u8; 8]).unwrap();
+        assert_eq!(pump_write(&mut pump, &mut output, b"abcd").unwrap(), 4);
+
+        // Act
+        let first = pump_finish(&mut pump, &mut output);
+        pump_finish(&mut pump, &mut output).unwrap();
+
+        assert!(matches!(
+            first.unwrap_err().kind,
+            DriveErrorKind::Sink("would-block")
+        ));
+        assert_eq!(output.get_ref().received(), b"abcd");
+        assert_eq!(
+            pump.total(),
+            TransferCounts {
+                consumed: 4,
+                written: 4,
+            }
+        );
     }
 }

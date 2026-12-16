@@ -316,7 +316,7 @@ impl<W: Write, C: Codec, S: AsMut<[u8]>> Write for CodecWriter<W, C, S> {
 
 #[cfg(test)]
 mod tests {
-    use embedded_io::{ErrorKind as IoErrorKind, ErrorType, Read, Write};
+    use embedded_io::{ErrorKind as IoErrorKind, ErrorType, Read};
 
     use super::{BufReadCodecReader, CodecReader, CodecWriter};
     use crate::codecs::test_support::{Collected, EndsAtBar, FailsAfterInner, HoldsOutput, Stalls};
@@ -388,35 +388,10 @@ mod tests {
         assert_eq!(reader.into_inner(), b"tail");
     }
 
-    // Issue #20. Like the `std_io` test of the same name, but with
-    // `TimedOut`. The wrapped writer takes "a", then fails. The caller
-    // continues after `Ok(n)`, and sends the same bytes again after an
-    // error. The destination must get "abc", not "aabc".
-    #[test]
-    fn write_after_timed_out_neither_repeats_nor_loses_output() {
-        let mut writer = CodecWriter::new(Stalls::new(1, 1), identity(), [0u8; 8]).unwrap();
-
-        // Act
-        let mut buf = &b"abc"[..];
-        while !buf.is_empty() {
-            match writer.write(buf) {
-                Ok(n) => {
-                    assert!(n > 0, "a write of a non-empty buf returned Ok(0)");
-                    buf = &buf[n..];
-                }
-                Err(error) => assert_eq!(error.kind, StreamErrorKind::Io(IoErrorKind::TimedOut)),
-            }
-        }
-        let (inner, _) = writer.finish().unwrap();
-
-        assert_eq!(inner.received(), b"abc");
-    }
-
-    // Issue #20. Like the `std_io` test of the same name, but with
-    // `TimedOut`. The wrapped writer takes the first 3 bytes of the
-    // trailer, then fails. The caller calls `finish` again on the
-    // writer that the error gives back. The destination must get the
-    // whole trailer.
+    // Issue #20. The wrapped writer takes the first 3 bytes of the
+    // trailer, then returns `TimedOut`. The caller calls `finish` again
+    // on the writer that the error gives back. The destination must get
+    // the whole trailer.
     #[test]
     fn finish_again_after_timed_out_writes_the_whole_trailer() {
         let codec = HoldsOutput {
@@ -427,9 +402,12 @@ mod tests {
 
         // Act
         let (error, writer) = writer.finish().unwrap_err().into_parts();
+        let mut received_after_error = Collected::new();
+        received_after_error.extend_from_slice(writer.get_ref().received());
         let (inner, _) = writer.finish().unwrap();
 
         assert_eq!(error.kind, StreamErrorKind::Io(IoErrorKind::TimedOut));
+        assert_eq!(received_after_error.as_slice(), b"abc");
         assert_eq!(inner.received(), b"abcd");
     }
 }
