@@ -120,7 +120,7 @@ fn retry_on_interrupted<T, E>(
 #[cfg(test)]
 mod tests {
     use super::{EintrFillBuf, EintrRead, EintrWrite};
-    use crate::codecs::test_support::{Collected, Stalls};
+    use crate::test_support::{Collected, Stalls};
     use crate::CommitError;
 
     fn is_interrupted(e: &&str) -> bool {

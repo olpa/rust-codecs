@@ -591,12 +591,12 @@ impl<C: BoundaryAwareCodec> Pump<C> {
 mod tests {
 
     use super::{Pump, PumpDrain, PumpStop, PumpTransfer};
-    use crate::codecs::test_support::{
+    use crate::identity::identity;
+    use crate::sources_and_sinks::slice::{SliceSink, SliceSource};
+    use crate::test_support::{
         assert_latched, assert_overclaim_rejected, DropEverything, EndsAtBar, FailsAfterInner,
         FailsWithOverclaim, HoldsOutput, Scripted, SplitSource,
     };
-    use crate::identity::identity;
-    use crate::sources_and_sinks::slice::{SliceSink, SliceSource};
     use crate::{
         BoundaryAwareProgress, CommitError, DrainProgress, DriveErrorKind, Error, ErrorKind, Sink,
         TransferCounts,

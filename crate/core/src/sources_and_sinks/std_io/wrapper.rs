@@ -339,8 +339,8 @@ mod tests {
     use std::io::{self, Read};
 
     use super::{BufReadCodecReader, CodecReader, CodecWriter};
-    use crate::codecs::test_support::{EndsAtBar, FailsAfterInner, HoldsOutput, Stalls};
     use crate::identity::identity;
+    use crate::test_support::{EndsAtBar, FailsAfterInner, HoldsOutput, Stalls};
 
     #[test]
     fn question_mark_turns_a_finish_error_into_an_io_error() {

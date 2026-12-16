@@ -213,9 +213,9 @@ mod tests {
     use std::io::Cursor;
 
     use super::{is_interrupted, StdSink, StdSource};
-    use crate::codecs::test_support::Stalls;
     use crate::identity::identity;
     use crate::stream_to_stream;
+    use crate::test_support::Stalls;
     use crate::Sink;
 
     #[test]

@@ -118,10 +118,10 @@ pub fn pump_finish<O: Sink, C: Codec>(
 #[cfg(test)]
 mod tests {
     use super::{pump_finish, pump_flush, pump_write};
-    use crate::codecs::test_support::{Collected, HoldsOutput, Stalls};
     use crate::sources_and_sinks::shared_io::ScratchSink;
     use crate::sources_and_sinks::slice::SliceSink;
     use crate::stream::Pump;
+    use crate::test_support::{Collected, HoldsOutput, Stalls};
     use crate::{CommitError, DriveErrorKind, Error, ErrorKind, Sink, TransferCounts};
     use core::convert::Infallible;
 
@@ -189,8 +189,8 @@ mod tests {
     // next call.
     #[test]
     fn a_codec_error_after_progress_is_reported_by_the_next_call() {
-        use crate::codecs::test_support::FailsAfterInner;
         use crate::identity::identity;
+        use crate::test_support::FailsAfterInner;
 
         let mut pump = Pump::new(FailsAfterInner {
             inner: identity(),
@@ -214,8 +214,8 @@ mod tests {
     // repeat of the call gives the same totals.
     #[test]
     fn a_codec_error_counts_the_whole_stream() {
-        use crate::codecs::test_support::FailsAfterInner;
         use crate::identity::identity;
+        use crate::test_support::FailsAfterInner;
 
         let mut pump = Pump::new(FailsAfterInner {
             inner: identity(),

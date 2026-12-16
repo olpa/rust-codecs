@@ -96,7 +96,7 @@ impl<W: EintrWrite, S: AsMut<[u8]>> Sink for ScratchSink<W, S> {
 #[cfg(test)]
 mod tests {
     use super::ScratchSink;
-    use crate::codecs::test_support::Stalls;
+    use crate::test_support::Stalls;
     use crate::{CommitError, Sink};
 
     // The writer takes "ab" of "abcde", then fails. The state is as

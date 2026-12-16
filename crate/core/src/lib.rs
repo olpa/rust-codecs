@@ -244,6 +244,9 @@ mod codecs;
 pub use codecs::*;
 
 #[cfg(test)]
+mod test_support;
+
+#[cfg(test)]
 mod feature_coverage {
     // A plain `cargo test` silently skips whatever optional features
     // aren't enabled — no error, just fewer tests run. Surface that

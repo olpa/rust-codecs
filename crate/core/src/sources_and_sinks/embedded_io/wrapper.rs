@@ -319,8 +319,8 @@ mod tests {
     use embedded_io::{ErrorKind as IoErrorKind, ErrorType, Read};
 
     use super::{BufReadCodecReader, CodecReader, CodecWriter};
-    use crate::codecs::test_support::{Collected, EndsAtBar, FailsAfterInner, HoldsOutput, Stalls};
     use crate::identity::{identity, Identity};
+    use crate::test_support::{Collected, EndsAtBar, FailsAfterInner, HoldsOutput, Stalls};
     use crate::{ErrorKind, StreamError, StreamErrorKind};
 
     #[test]

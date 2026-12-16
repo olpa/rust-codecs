@@ -732,13 +732,13 @@ mod tests {
     use super::{Chain, DrainMode};
     use crate::base64_dec::base64_dec;
     use crate::base64_enc::base64_enc;
-    use crate::codecs::test_support::{
-        DropEverything, FailsWithOverclaim, HoldsOutput, OneByteAtATimeSink, SplitSource,
-    };
     use crate::identity::{identity, Identity};
     use crate::rot13::rot13;
     use crate::sources_and_sinks::slice::{SliceSink, SliceSource};
     use crate::sources_and_sinks::vec::{encode_string, EncodeError};
+    use crate::test_support::{
+        DropEverything, FailsWithOverclaim, HoldsOutput, OneByteAtATimeSink, SplitSource,
+    };
     use crate::{
         stream_to_stream, Codec, DrainCodec, DrainProgress, DriveError, DriveErrorKind,
         EmptyBufferError, Error, ErrorKind, Progress, Pump, StreamError, StreamErrorKind,

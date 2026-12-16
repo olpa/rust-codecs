@@ -560,9 +560,9 @@ mod tests {
     use ::compcol::{gzip, zlib, Encoder, Flush};
 
     use super::*;
-    use crate::codecs::test_support::{OneByteAtATimeSink, SplitSource};
     use crate::sources_and_sinks::vec::VecSink;
     use crate::stream_to_stream;
+    use crate::test_support::{OneByteAtATimeSink, SplitSource};
     use core::num::NonZeroUsize;
 
     fn sample() -> Vec<u8> {
