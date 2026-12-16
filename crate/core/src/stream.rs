@@ -360,7 +360,8 @@ impl<C: BoundaryAwareCodec> Pump<C> {
     ///
     /// After a codec error, the pump latches it. Later calls return
     /// the same error, with `consumed` and `written` set to zero. They
-    /// do not call the codec.
+    /// do not call the codec, and they do not send the pending bytes:
+    /// the stream has failed.
     ///
     /// After `finish_to`, fails with an error of the kind
     /// [`crate::ErrorKind::ContractViolation`].
@@ -511,7 +512,8 @@ impl<C: BoundaryAwareCodec> Pump<C> {
     ///
     /// After a codec error, the pump latches it. Later calls return
     /// the same error, with `consumed` and `written` set to zero. They
-    /// do not call the codec.
+    /// do not call the codec, and they do not send the pending bytes:
+    /// the stream has failed.
     fn drain_loop<O: Sink>(
         &mut self,
         output: &mut O,
