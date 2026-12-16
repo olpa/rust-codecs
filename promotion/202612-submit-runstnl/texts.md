@@ -1,10 +1,10 @@
 Title: Generalizing streaming byte transformations: discoveries along the way
 
-`rust-codecs` is a common interface for streaming byte transformations. It started from the need to handle different encoding schemes, such as escaping and base64, in a uniform way. While working on it, I stumbled upon a general solution for byte transformations, and validated it by adapting several existing codecs, including compression algorithms and character encodings.
+`rust-codecs` is a common interface for streaming byte transformations. It started from the need to handle different encoding schemes, such as escaping and base64, in a uniform way. While working on it, I stumbled upon a solution general enough for any byte transformation, and validated it by adapting several existing codecs, including compression algorithms and character encodings.
 
-The resulting core is zero-copy, allocation-free, `no_std`-friendly, and decoupled from I/O. On top of it, drivers do the plumbing: they chain codecs together and move bytes from any source to any sink. Shared building blocks are available for writing new codecs and I/O backends.
+Keeping the core zero-copy, allocation-free, and decoupled from I/O turned out to be harder than expected, and shaped the design in ways I didn't foresee. Rather than an API walkthrough, the talk is a tour of those decisions, plus a glimpse of what else becomes possible.
 
-Rather than an API walkthrough, the talk is a tour of the design decisions I never expected to make, and why I made them, plus a glimpse of what else becomes possible.
+What's inside: a `no_std`-friendly core, with drivers on top that chain codecs together and move bytes from any source to any sink. Shared building blocks are available for writing new codecs and I/O backends.
 
 ----
 
