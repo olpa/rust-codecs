@@ -20,9 +20,12 @@ use crate::{Codec, DriveError, DriveErrorKind, Sink};
 /// The `Write` contract says: if `write` returns an error, it took no
 /// bytes of `buf`. Therefore, if an error happens after the function
 /// took bytes of `buf`, then `pump_write` returns the number of bytes
-/// taken, and reports the error on the next call. (FIXME: Only codec
-/// errors work this way now. The comment in the code lists the other
-/// errors.)
+/// taken, and reports the error on the next call.
+///
+/// A sink error can be temporary, for example `WouldBlock` or
+/// `TimedOut`. To continue after such an error, pass the same `output`
+/// to the next call. The sink still offers the bytes that the failed
+/// commit did not send, and the next call sends them first.
 ///
 /// After [`pump_finish`], the function takes no bytes. It returns
 /// `DriveErrorKind::Codec` with the kind `ErrorKind::ContractViolation`.
@@ -32,25 +35,33 @@ pub fn pump_write<O: Sink, C: Codec>(
     buf: &[u8],
 ) -> Result<usize, DriveError<Infallible, O::Error>> {
     let mut input = SliceSource::new(buf);
-    // FIXME: `write` can still return `Err` after it took bytes from
-    // `buf`. Only codec errors are latched. These errors are not fixed yet:
-    // - A sink error (`spare` or `commit`) after an earlier step
-    //   committed output.
-    // - A failed commit. The codec has consumed the input of that step.
-    //   A retry duplicates output.
-    // - `NoProgress` after an earlier step moved bytes.
-    // Track Write::write failure handling: https://github.com/olpa/rust-codecs/issues/20
     match pump.transfer_from(&mut input, output) {
         Ok(PumpStop::SinkExhausted) if input.consumed() == 0 => {
             // A `Write` caller reads `Ok(0)` for a non-empty `buf` as
             // end of stream. Return the full-sink error instead.
             return Err(pump.drive_error(DriveErrorKind::SinkExhausted));
         }
-        Ok(_) => {}
-        Err(error) if input.consumed() > 0 && matches!(error.kind, DriveErrorKind::Codec(_)) => {
-            // `Pump::transfer_step` latched the error. The next call returns it.
-        }
-        Err(error) => return Err(error),
+        Ok(PumpStop::SourceExhausted | PumpStop::SinkExhausted | PumpStop::InputEnded) => {}
+        Err(error) if input.consumed() == 0 => return Err(error),
+        Err(error) => match error.kind {
+            DriveErrorKind::Codec(_) => {
+                // `Pump::transfer_step` latched the error. The next call returns it.
+            }
+            DriveErrorKind::Sink(_) => {
+                // The error is not latched. The next call sends the pending
+                // bytes first, so it meets the error again if the sink
+                // still fails.
+            }
+            DriveErrorKind::NoProgress => {
+                // The stall is not latched. The next call gets the same
+                // input, so it stalls again before it takes bytes.
+            }
+            DriveErrorKind::Source(never) => match never {},
+            DriveErrorKind::SinkExhausted => {
+                // `transfer_from` reports a full sink as
+                // `Ok(PumpStop::SinkExhausted)`, not as this error.
+            }
+        },
     }
     Ok(input.consumed())
 }
@@ -59,6 +70,8 @@ pub fn pump_write<O: Sink, C: Codec>(
 /// held output to write. The codec stream does not end.
 ///
 /// This is the transport-independent core of a `Write::flush` impl.
+///
+/// To continue after a temporary sink error, see [`pump_write`].
 ///
 /// # Errors
 ///
@@ -84,6 +97,8 @@ pub fn pump_flush<O: Sink, C: Codec>(
 /// This is the transport-independent core of a `finish` method.
 /// That method consumes the wrapper and gives back its endpoint.
 ///
+/// To continue after a temporary sink error, see [`pump_write`].
+///
 /// # Errors
 ///
 /// - If `output` is full before the codec is done, the function
@@ -103,10 +118,12 @@ pub fn pump_finish<O: Sink, C: Codec>(
 #[cfg(test)]
 mod tests {
     use super::{pump_finish, pump_flush, pump_write};
-    use crate::codecs::test_support::HoldsOutput;
+    use crate::sources_and_sinks::shared_io::ScratchSink;
     use crate::sources_and_sinks::slice::SliceSink;
     use crate::stream::Pump;
-    use crate::{DriveErrorKind, Error, ErrorKind, TransferCounts};
+    use crate::test_support::{Collected, HoldsOutput, Stalls};
+    use crate::{CommitError, DriveErrorKind, Error, ErrorKind, Sink, TransferCounts};
+    use core::convert::Infallible;
 
     #[test]
     fn reports_sink_exhausted_instead_of_silently_truncating_the_trailer() {
@@ -172,8 +189,8 @@ mod tests {
     // next call.
     #[test]
     fn a_codec_error_after_progress_is_reported_by_the_next_call() {
-        use crate::codecs::test_support::FailsAfterInner;
         use crate::identity::identity;
+        use crate::test_support::FailsAfterInner;
 
         let mut pump = Pump::new(FailsAfterInner {
             inner: identity(),
@@ -197,8 +214,8 @@ mod tests {
     // repeat of the call gives the same totals.
     #[test]
     fn a_codec_error_counts_the_whole_stream() {
-        use crate::codecs::test_support::FailsAfterInner;
         use crate::identity::identity;
+        use crate::test_support::FailsAfterInner;
 
         let mut pump = Pump::new(FailsAfterInner {
             inner: identity(),
@@ -283,5 +300,162 @@ mod tests {
         pump_finish(&mut pump, &mut sink).unwrap();
         assert_eq!(pump.total(), total);
         assert_eq!(sink.written(), 1);
+    }
+
+    /// Breaks the `Sink::spare` contract on purpose: after 2 bytes,
+    /// `spare` returns an empty slice instead of `None`. The drivers
+    /// report the empty slice as a stall (`NoProgress`).
+    struct StallsAfterTwoBytes {
+        bytes: [u8; 2],
+        written: usize,
+    }
+
+    impl Sink for StallsAfterTwoBytes {
+        type Error = Infallible;
+
+        fn spare(&mut self) -> Result<Option<&mut [u8]>, Self::Error> {
+            Ok(Some(&mut self.bytes[self.written..]))
+        }
+
+        fn commit(&mut self, amount: usize) -> Result<(), CommitError<Self::Error>> {
+            self.written += amount;
+            Ok(())
+        }
+    }
+
+    // Issue #20. The first step takes "ab", the second step stalls. A
+    // `Write::write` that returns an error must have taken no bytes. So
+    // `pump_write` must report `Ok(2)`. The next call stalls before it
+    // takes bytes, so it returns the error.
+    #[test]
+    fn a_stall_after_progress_is_reported_by_the_next_call() {
+        use crate::identity::identity;
+
+        let mut pump = Pump::new(identity());
+        let mut sink = StallsAfterTwoBytes {
+            bytes: [0; 2],
+            written: 0,
+        };
+
+        // Act
+        let first = pump_write(&mut pump, &mut sink, b"abcd");
+        let second = pump_write(&mut pump, &mut sink, b"cd");
+
+        assert_eq!(first.unwrap(), 2);
+        let error = second.unwrap_err();
+        assert!(matches!(error.kind, DriveErrorKind::NoProgress));
+        assert_eq!(
+            error.moved,
+            TransferCounts {
+                consumed: 2,
+                written: 2,
+            }
+        );
+        assert_eq!(&sink.bytes, b"ab");
+    }
+
+    // Issue #20. The writer takes "a", then stalls. The caller follows
+    // the `Write` contract: after `Ok(n)` it continues after `n` bytes,
+    // and after an error it sends the same bytes again. The destination
+    // must get "abc", not "aabc".
+    #[test]
+    fn write_after_a_stall_neither_repeats_nor_loses_output() {
+        use crate::identity::identity;
+
+        let mut pump = Pump::new(identity());
+        let mut output = ScratchSink::new(Stalls::new(1, 1), [0u8; 8]).unwrap();
+
+        // Act
+        let mut buf = &b"abc"[..];
+        while !buf.is_empty() {
+            match pump_write(&mut pump, &mut output, buf) {
+                Ok(n) => {
+                    assert!(n > 0, "a write of a non-empty buf returned Ok(0)");
+                    buf = &buf[n..];
+                }
+                Err(error) => assert!(matches!(error.kind, DriveErrorKind::Sink("would-block"))),
+            }
+        }
+        pump_finish(&mut pump, &mut output).unwrap();
+
+        assert_eq!(output.get_ref().received(), b"abc");
+    }
+
+    // Issue #20. The writer takes the first 3 bytes of the trailer, then
+    // stalls. The caller calls `pump_finish` again. The destination must
+    // get the whole trailer.
+    #[test]
+    fn finish_again_after_a_stall_writes_the_whole_trailer() {
+        let mut pump = Pump::new(HoldsOutput {
+            trailer: b"abcd",
+            ..Default::default()
+        });
+        let mut output = ScratchSink::new(Stalls::new(3, 1), [0u8; 8]).unwrap();
+
+        // Act
+        let first = pump_finish(&mut pump, &mut output);
+        let mut received_after_error = Collected::new();
+        received_after_error.extend_from_slice(output.get_ref().received());
+        pump_finish(&mut pump, &mut output).unwrap();
+
+        assert!(matches!(
+            first.unwrap_err().kind,
+            DriveErrorKind::Sink("would-block")
+        ));
+        assert_eq!(received_after_error.as_slice(), b"abc");
+        assert_eq!(output.get_ref().received(), b"abcd");
+    }
+
+    // Issue #20. The codec holds its output until `flush`. The writer
+    // takes "X" of "XXX", then stalls. A second `pump_flush` must send
+    // the rest.
+    #[test]
+    fn flush_again_after_a_stall_writes_the_held_output() {
+        let mut pump = Pump::new(HoldsOutput {
+            per_input: 1,
+            ..Default::default()
+        });
+        let mut output = ScratchSink::new(Stalls::new(1, 1), [0u8; 8]).unwrap();
+        assert_eq!(pump_write(&mut pump, &mut output, b"abc").unwrap(), 3);
+
+        // Act
+        let first = pump_flush(&mut pump, &mut output);
+        pump_flush(&mut pump, &mut output).unwrap();
+
+        assert!(matches!(
+            first.unwrap_err().kind,
+            DriveErrorKind::Sink("would-block")
+        ));
+        assert_eq!(output.get_ref().received(), b"XXX");
+    }
+
+    // Issue #20. The writer takes 1 byte, then stalls, two times. The
+    // second stall happens while the pump sends the bytes that the first
+    // stall left. The output and the counts must be complete after the
+    // third call.
+    #[test]
+    fn a_second_stall_while_sending_the_pending_bytes_loses_nothing() {
+        use crate::identity::identity;
+
+        let mut pump = Pump::new(identity());
+        let mut output = ScratchSink::new(Stalls::new(1, 2), [0u8; 8]).unwrap();
+        assert_eq!(pump_write(&mut pump, &mut output, b"abcd").unwrap(), 4);
+
+        // Act
+        let first = pump_finish(&mut pump, &mut output);
+        pump_finish(&mut pump, &mut output).unwrap();
+
+        assert!(matches!(
+            first.unwrap_err().kind,
+            DriveErrorKind::Sink("would-block")
+        ));
+        assert_eq!(output.get_ref().received(), b"abcd");
+        assert_eq!(
+            pump.total(),
+            TransferCounts {
+                consumed: 4,
+                written: 4,
+            }
+        );
     }
 }

@@ -119,7 +119,7 @@ impl FinishPhase {
 mod tests {
 
     use super::{boundary_aware_step, FinishPhase};
-    use crate::codecs::test_support::{FailsAfterInner, HoldsOutput, Scripted};
+    use crate::test_support::{FailsAfterInner, HoldsOutput, Scripted};
     use crate::{BoundaryAwareProgress, DrainProgress, Error, ErrorKind};
 
     #[test]

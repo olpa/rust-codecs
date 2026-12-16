@@ -1,6 +1,6 @@
 use core::convert::Infallible;
 
-use crate::{Sink, Source};
+use crate::{CommitError, Sink, Source};
 
 /// A borrowed `&[u8]` used directly as an input stream.
 #[derive(Debug)]
@@ -57,7 +57,7 @@ impl Sink for SliceSink<'_> {
         // when `pos == len`, but a full sink must report `None`.
         Ok((self.pos < self.bytes.len()).then_some(&mut self.bytes[self.pos..]))
     }
-    fn commit(&mut self, amount: usize) -> Result<(), Self::Error> {
+    fn commit(&mut self, amount: usize) -> Result<(), CommitError<Self::Error>> {
         debug_assert!(
             amount <= self.bytes.len() - self.pos,
             "commit({amount}) exceeds the space offered by spare()"

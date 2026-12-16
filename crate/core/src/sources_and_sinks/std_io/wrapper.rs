@@ -289,7 +289,9 @@ impl<W: Write, C: Codec, S: AsMut<[u8]>> CodecWriter<W, C, S> {
     /// trailer, checksum, or padding bytes. This produces no compiler
     /// warning or runtime error.
     ///
-    /// If the wrapped writer reports an error, do not call `finish` again.
+    /// If the wrapped writer reports an error, the error gives back the
+    /// `CodecWriter`. You can call `finish` on it again. It first sends the
+    /// bytes that the failed write did not send.
     pub fn finish(
         mut self,
     ) -> Result<(W, TransferCounts), CodecWriterFinishError<io::Error, Self>> {
@@ -337,8 +339,8 @@ mod tests {
     use std::io::{self, Read};
 
     use super::{BufReadCodecReader, CodecReader, CodecWriter};
-    use crate::codecs::test_support::{EndsAtBar, FailsAfterInner};
     use crate::identity::identity;
+    use crate::test_support::{EndsAtBar, FailsAfterInner, HoldsOutput, Stalls};
 
     #[test]
     fn question_mark_turns_a_finish_error_into_an_io_error() {
@@ -387,5 +389,27 @@ mod tests {
 
         assert_eq!(output, b"abc");
         assert_eq!(reader.into_inner(), b"tail");
+    }
+
+    // Issue #20. The wrapped writer takes the first 3 bytes of the
+    // trailer, then returns `WouldBlock`. `finish` gives the writer
+    // back, and the caller calls `finish` again. The destination must
+    // get the whole trailer.
+    #[test]
+    fn finish_again_after_would_block_writes_the_whole_trailer() {
+        let codec = HoldsOutput {
+            trailer: b"abcd",
+            ..Default::default()
+        };
+        let writer = CodecWriter::new(Stalls::new(3, 1), codec, [0u8; 8]).unwrap();
+
+        // Act
+        let (error, writer) = writer.finish().unwrap_err().into_parts();
+        let received_after_error = writer.get_ref().received().to_vec();
+        let (inner, _) = writer.finish().unwrap();
+
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+        assert_eq!(received_after_error, b"abc");
+        assert_eq!(inner.received(), b"abcd");
     }
 }

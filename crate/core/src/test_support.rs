@@ -1,4 +1,4 @@
-//! Test-only codecs shared by more than one module of the crate.
+//! Test doubles shared by more than one module of the crate.
 
 use core::fmt::Debug;
 
@@ -356,7 +356,7 @@ impl crate::Sink for OneByteAtATimeSink {
         Ok(Some(&mut self.slot))
     }
 
-    fn commit(&mut self, amount: usize) -> Result<(), Self::Error> {
+    fn commit(&mut self, amount: usize) -> Result<(), crate::CommitError<Self::Error>> {
         if amount > 0 {
             self.bytes.push(self.slot[0]);
         }
@@ -386,5 +386,112 @@ impl Collected {
 
     pub(crate) fn as_slice(&self) -> &[u8] {
         &self.bytes[..self.len]
+    }
+}
+
+/// A writer that takes `budget` bytes, then fails with one stall
+/// error. It does this `stalls` times. Then it takes all bytes. It
+/// records the bytes that it takes.
+///
+/// It implements the writer traits of `std`, `embedded_io` and
+/// [`EintrWrite`](crate::sources_and_sinks::shared_io::EintrWrite).
+/// The stall error is `WouldBlock` for `std`, `TimedOut` for
+/// `embedded_io`, and `"would-block"` for `EintrWrite`. `embedded_io`
+/// has no `WouldBlock`, and a caller recovers from `TimedOut` in the
+/// same way.
+pub(crate) struct Stalls {
+    received: Collected,
+    budget: usize,
+    left: usize,
+    stalls: usize,
+}
+
+impl Stalls {
+    pub(crate) fn new(budget: usize, stalls: usize) -> Self {
+        Self {
+            received: Collected::new(),
+            budget,
+            left: budget,
+            stalls,
+        }
+    }
+
+    /// A writer that never stalls.
+    pub(crate) fn never() -> Self {
+        Self::new(0, 0)
+    }
+
+    pub(crate) fn received(&self) -> &[u8] {
+        self.received.as_slice()
+    }
+
+    /// Take some bytes of `buf`, and return their count. Return `None`
+    /// for a stall.
+    fn take(&mut self, buf: &[u8]) -> Option<usize> {
+        if self.stalls == 0 {
+            self.received.extend_from_slice(buf);
+            return Some(buf.len());
+        }
+        if self.left == 0 {
+            self.stalls -= 1;
+            self.left = self.budget;
+            return None;
+        }
+        let n = buf.len().min(self.left);
+        self.left -= n;
+        self.received.extend_from_slice(&buf[..n]);
+        Some(n)
+    }
+}
+
+impl Debug for Stalls {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Stalls")
+            .field("received", &self.received())
+            .finish_non_exhaustive()
+    }
+}
+
+impl crate::sources_and_sinks::shared_io::EintrWrite for Stalls {
+    type Error = &'static str;
+
+    fn write(&mut self, buf: &[u8]) -> Result<usize, Self::Error> {
+        self.take(buf).ok_or("would-block")
+    }
+
+    fn is_interrupted(_err: &Self::Error) -> bool {
+        false
+    }
+
+    fn zero_write_error() -> Self::Error {
+        "zero-write"
+    }
+}
+
+#[cfg(feature = "std")]
+impl std::io::Write for Stalls {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.take(buf)
+            .ok_or_else(|| std::io::ErrorKind::WouldBlock.into())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[cfg(feature = "embedded-io")]
+impl embedded_io::ErrorType for Stalls {
+    type Error = embedded_io::ErrorKind;
+}
+
+#[cfg(feature = "embedded-io")]
+impl embedded_io::Write for Stalls {
+    fn write(&mut self, buf: &[u8]) -> Result<usize, Self::Error> {
+        self.take(buf).ok_or(embedded_io::ErrorKind::TimedOut)
+    }
+
+    fn flush(&mut self) -> Result<(), Self::Error> {
+        Ok(())
     }
 }

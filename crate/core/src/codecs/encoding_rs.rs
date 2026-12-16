@@ -1334,9 +1334,9 @@ mod tests {
     use ::encoding_rs::{BIG5, EUC_JP, EUC_KR, GB18030, ISO_2022_JP, SHIFT_JIS, UTF_8};
 
     use super::*;
-    use crate::codecs::test_support::{OneByteAtATimeSink, SplitSource};
     use crate::sources_and_sinks::vec::VecSink;
     use crate::stream_to_stream;
+    use crate::test_support::{OneByteAtATimeSink, SplitSource};
 
     const TEXT: &str = "Hello, 日本語のテキスト, 中文, 한국어, ascii again. ";
 

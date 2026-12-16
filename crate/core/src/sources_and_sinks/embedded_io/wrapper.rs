@@ -316,11 +316,11 @@ impl<W: Write, C: Codec, S: AsMut<[u8]>> Write for CodecWriter<W, C, S> {
 
 #[cfg(test)]
 mod tests {
-    use embedded_io::{ErrorType, Read};
+    use embedded_io::{ErrorKind as IoErrorKind, ErrorType, Read};
 
     use super::{BufReadCodecReader, CodecReader, CodecWriter};
-    use crate::codecs::test_support::{Collected, EndsAtBar, FailsAfterInner};
     use crate::identity::{identity, Identity};
+    use crate::test_support::{Collected, EndsAtBar, FailsAfterInner, HoldsOutput, Stalls};
     use crate::{ErrorKind, StreamError, StreamErrorKind};
 
     #[test]
@@ -386,5 +386,28 @@ mod tests {
 
         assert_eq!(output.as_slice(), b"abc");
         assert_eq!(reader.into_inner(), b"tail");
+    }
+
+    // Issue #20. The wrapped writer takes the first 3 bytes of the
+    // trailer, then returns `TimedOut`. The caller calls `finish` again
+    // on the writer that the error gives back. The destination must get
+    // the whole trailer.
+    #[test]
+    fn finish_again_after_timed_out_writes_the_whole_trailer() {
+        let codec = HoldsOutput {
+            trailer: b"abcd",
+            ..Default::default()
+        };
+        let writer = CodecWriter::new(Stalls::new(3, 1), codec, [0u8; 8]).unwrap();
+
+        // Act
+        let (error, writer) = writer.finish().unwrap_err().into_parts();
+        let mut received_after_error = Collected::new();
+        received_after_error.extend_from_slice(writer.get_ref().received());
+        let (inner, _) = writer.finish().unwrap();
+
+        assert_eq!(error.kind, StreamErrorKind::Io(IoErrorKind::TimedOut));
+        assert_eq!(received_after_error.as_slice(), b"abc");
+        assert_eq!(inner.received(), b"abcd");
     }
 }

@@ -17,8 +17,8 @@ use rust_codecs_core::sources_and_sinks::shared_io::{
     boundary_aware_pump_read, pump_finish, pump_write,
 };
 use rust_codecs_core::{
-    stream_to_stream, BoundaryAwareCodec, BoundaryAwareProgress, Codec, DrainCodec, DrainProgress,
-    DriveError, Error, Progress, Pump, Sink, Source,
+    stream_to_stream, BoundaryAwareCodec, BoundaryAwareProgress, Codec, CommitError, DrainCodec,
+    DrainProgress, DriveError, Error, Progress, Pump, Sink, Source,
 };
 
 const DUMMY: &[u8] = b"dummy";
@@ -46,7 +46,7 @@ impl Sink for DummySink {
         Ok(None)
     }
 
-    fn commit(&mut self, _amount: usize) -> Result<(), Infallible> {
+    fn commit(&mut self, _amount: usize) -> Result<(), CommitError<Infallible>> {
         Ok(())
     }
 }
@@ -222,9 +222,9 @@ impl Sink for DummyWriter {
         Ok(Some(spare))
     }
 
-    fn commit(&mut self, amount: usize) -> Result<(), Infallible> {
+    fn commit(&mut self, amount: usize) -> Result<(), CommitError<Infallible>> {
         self.len += amount;
-        self.offered = 0;
+        self.offered -= amount;
         Ok(())
     }
 }

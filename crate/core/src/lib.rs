@@ -220,8 +220,9 @@ extern crate alloc;
 
 mod protocol;
 pub use protocol::{
-    BoundaryAwareCodec, BoundaryAwareProgress, Codec, DrainCodec, DrainProgress, EmptyBufferError,
-    Error, ErrorKind, Progress, Sink, Source, StreamError, StreamErrorKind, TransferCounts,
+    BoundaryAwareCodec, BoundaryAwareProgress, Codec, CommitError, DrainCodec, DrainProgress,
+    EmptyBufferError, Error, ErrorKind, Progress, Sink, Source, StreamError, StreamErrorKind,
+    TransferCounts,
 };
 
 mod step;
@@ -241,6 +242,9 @@ pub use sources_and_sinks::vec::{encode_str, encode_string, EncodeError};
 mod codecs;
 #[allow(unused_imports)]
 pub use codecs::*;
+
+#[cfg(test)]
+mod test_support;
 
 #[cfg(test)]
 mod feature_coverage {

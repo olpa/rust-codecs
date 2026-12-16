@@ -6,35 +6,6 @@ you have new facts: a new reproduction, a new impact, or a new fix.
 
 ## Open problems
 
-### A failed `Write::write` has already consumed input (issue #20)
-
-`transfer_step` consumes input before it commits output. If the commit
-fails, `write` returns `Err`, but the codec has already processed the
-bytes. A normal retry then duplicates output (`abc` becomes `aabc`).
-`ScratchSink::commit` also forgets how much of a partial `write_all`
-succeeded.
-
-The fix direction is to keep the uncommitted output in the sink, return
-`Ok(consumed)`, and report the error on the next call. `Pump` already
-has a latch for codec errors that the fix can use.
-
-`pump_write` already does this for codec errors. In these cases
-`write` can still return `Err` after it took bytes from `buf`:
-
-- A sink error (`spare` or `commit`) after an earlier step committed
-  output.
-- A failed commit. The codec has consumed the input of that step.
-- `NoProgress` after an earlier step moved bytes.
-
-The issue stays open until all three are fixed. Then remove the
-`FIXME` in `pump_write`.
-
-The same problem affects `CodecWriter::finish`. Its error gives back
-the `CodecWriter`, but a second `finish` after a sink error loses the
-trailer bytes of the failed commit. The doc of
-`std_io::CodecWriter::finish` warns about this. Remove the warning
-after the fix.
-
 ### The minimum Rust version is 1.95, the goal is 1.81 (issue #23)
 
 `compcol` 0.7.8 declares `rust-version = "1.95"`. Its code needs 1.88
@@ -76,12 +47,14 @@ These describe input bytes that the codec has not consumed. The cache
 is safe only when the caller passes the same unconsumed bytes again.
 The `Codec` contract requires this.
 
-Two cases break the rule. They are the open problem #20, and a `write`
-that returns `Ok(n)` with `n < buf.len()` when the sink is full. In
-these cases the codec can emit an unescaped quote, or it can panic.
+One case breaks the rule. A `write` can return `Ok(n)` with
+`n < buf.len()`, for example when the sink is full. The `Write`
+contract does not oblige the caller to pass `buf[n..]` next. If the
+caller passes other bytes, the codec can emit an unescaped quote, or it
+can panic.
 
 We keep the code as it is. The codec will move to its own crate and get
-a rewrite there. Check both cases again when you rewrite it.
+a rewrite there. Check this case again when you rewrite it.
 
 `JsonEnc` also passes invalid UTF-8 through unchanged. The output can
 be invalid JSON. The module docs say so.
@@ -304,6 +277,3 @@ documentation on the constructors. Do not report it.
 
 - `Pump` and `Chain` cannot check that a codec reports its counts
   honestly. They check only that the counts fit the buffers.
-- The `Sink` contract does not say what a failed `commit` did. The
-  counts that `stream_to_stream` returns with an error assume that it
-  committed nothing. See issue #20.

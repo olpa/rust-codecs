@@ -1,9 +1,9 @@
 use std::io::{BufRead, Read, Write};
 
 use crate::sources_and_sinks::shared_io::{
-    EintrFillBuf, EintrRead, LendingSource, RetryingWrite, ScratchSink, ScratchSource,
+    EintrFillBuf, EintrRead, EintrWrite, LendingSource, ScratchSink, ScratchSource,
 };
-use crate::{Sink, Source};
+use crate::{CommitError, Sink, Source};
 
 fn is_interrupted(e: &std::io::Error) -> bool {
     e.kind() == std::io::ErrorKind::Interrupted
@@ -139,15 +139,23 @@ impl<R: BufRead> Source for BufReadSource<R> {
     }
 }
 
-/// Wraps a `std::io::Write`, delegating to its own `write_all`.
+/// Wraps a `std::io::Write`, recognizing `Interrupted`.
 #[derive(Debug)]
 struct StdWriter<W>(W);
 
-impl<W: Write> RetryingWrite for StdWriter<W> {
+impl<W: Write> EintrWrite for StdWriter<W> {
     type Error = std::io::Error;
 
-    fn retrying_write_all(&mut self, buf: &[u8]) -> Result<(), Self::Error> {
-        self.0.write_all(buf)
+    fn write(&mut self, buf: &[u8]) -> Result<usize, Self::Error> {
+        self.0.write(buf)
+    }
+
+    fn is_interrupted(err: &Self::Error) -> bool {
+        is_interrupted(err)
+    }
+
+    fn zero_write_error() -> Self::Error {
+        std::io::ErrorKind::WriteZero.into()
     }
 }
 
@@ -195,7 +203,7 @@ impl<W: Write, S: AsMut<[u8]>> Sink for StdSink<W, S> {
         self.0.spare()
     }
 
-    fn commit(&mut self, amount: usize) -> Result<(), Self::Error> {
+    fn commit(&mut self, amount: usize) -> Result<(), CommitError<Self::Error>> {
         self.0.commit(amount)
     }
 }
@@ -207,6 +215,8 @@ mod tests {
     use super::{is_interrupted, StdSink, StdSource};
     use crate::identity::identity;
     use crate::stream_to_stream;
+    use crate::test_support::Stalls;
+    use crate::Sink;
 
     #[test]
     fn is_interrupted_recognizes_the_std_io_kind() {
@@ -215,6 +225,21 @@ mod tests {
             "eintr"
         )));
         assert!(!is_interrupted(&std::io::Error::other("boom")));
+    }
+
+    // Issue #20. The writer takes "a" of "abc", then fails. The error of
+    // `commit` must report the 1 byte that reached the writer.
+    #[test]
+    fn std_sink_commit_reports_the_bytes_written_before_an_error() {
+        let mut output = StdSink::new(Stalls::new(1, 1), [0u8; 8]).unwrap();
+        output.spare().unwrap().unwrap()[..3].copy_from_slice(b"abc");
+
+        // Act
+        let error = output.commit(3).unwrap_err();
+
+        assert_eq!(error.committed, 1);
+        assert_eq!(error.error.kind(), std::io::ErrorKind::WouldBlock);
+        assert_eq!(output.get_ref().received(), b"a");
     }
 
     #[test]

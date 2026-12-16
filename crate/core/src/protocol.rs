@@ -50,15 +50,25 @@ pub trait Sink {
     /// can then write over the bytes that it did not commit.
     fn spare(&mut self) -> Result<Option<&mut [u8]>, Self::Error>;
 
-    /// Commit the first `amount` bytes of the space that `spare` returned.
+    /// Commit the next `amount` bytes of the offer that `spare` returned.
+    /// The rest of the offer stays offered until the next `spare`.
     ///
     /// This method returns an error on failure. Unlike `Source::consume`,
     /// it can do I/O.
     ///
-    /// If `amount` is larger than the space that `spare` returned, the
-    /// sinks in this crate fail a `debug_assert!`. In release builds,
-    /// they clamp the amount to the length of that space.
-    fn commit(&mut self, amount: usize) -> Result<(), Self::Error>;
+    /// If the commit fails after it sent `k` bytes, the state is as
+    /// after `commit(k)`. The error gives `k` in
+    /// [`CommitError::committed`].
+    ///
+    /// `k` must be less than `amount`. If the sink sent all the bytes
+    /// and then meets an error, it must return `Ok` and report the error
+    /// from the next `spare` or `commit`. The drivers in this crate fail
+    /// a `debug_assert!` if `k` is not less than `amount`.
+    ///
+    /// If `amount` is larger than the rest of the offer, the sinks in
+    /// this crate fail a `debug_assert!`. In release builds, they clamp
+    /// the amount to the rest of the offer.
+    fn commit(&mut self, amount: usize) -> Result<(), CommitError<Self::Error>>;
 }
 
 // ----
@@ -488,6 +498,23 @@ impl<E> StreamError<E> {
     }
 }
 
+/// An error from [`Sink::commit`], and the bytes that the sink sent
+/// before the error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CommitError<E> {
+    /// The count of bytes that the sink sent before the error. It must
+    /// be less than the `amount` of [`Sink::commit`].
+    pub committed: usize,
+    /// The error of the sink.
+    pub error: E,
+}
+
+impl<E> CommitError<E> {
+    pub fn new(committed: usize, error: E) -> Self {
+        Self { committed, error }
+    }
+}
+
 impl core::fmt::Display for EmptyBufferError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.write_str("buffer is empty")
@@ -541,6 +568,16 @@ impl<E: core::fmt::Display> core::fmt::Display for StreamError<E> {
     }
 }
 
+impl<E: core::fmt::Display> core::fmt::Display for CommitError<E> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(
+            f,
+            "{} (after {} committed bytes)",
+            self.error, self.committed
+        )
+    }
+}
+
 /// `source` returns the codec [`Error`] only. An `Io` error would need
 /// a `'static` bound on `E`.
 impl<E: core::fmt::Debug + core::fmt::Display> core::error::Error for StreamError<E> {
@@ -549,5 +586,11 @@ impl<E: core::fmt::Debug + core::fmt::Display> core::error::Error for StreamErro
             StreamErrorKind::Codec(error) => Some(error),
             _ => None,
         }
+    }
+}
+
+impl<E: core::error::Error + 'static> core::error::Error for CommitError<E> {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        Some(&self.error)
     }
 }

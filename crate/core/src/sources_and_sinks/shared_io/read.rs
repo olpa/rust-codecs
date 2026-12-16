@@ -74,8 +74,8 @@ mod tests {
     use core::convert::Infallible;
 
     use super::boundary_aware_pump_read;
-    use crate::codecs::test_support::Collected;
     use crate::identity::identity;
+    use crate::test_support::Collected;
     use crate::{Pump, Source};
 
     /// A `Source` over a byte slice, yielding it in fixed-size pulls
@@ -128,7 +128,7 @@ mod tests {
 
     #[test]
     fn loops_past_a_step_that_consumes_input_but_writes_nothing_yet() {
-        use crate::codecs::test_support::HoldsOutput;
+        use crate::test_support::HoldsOutput;
 
         let mut source = ChunkedSource {
             bytes: b"ok",
@@ -159,7 +159,7 @@ mod tests {
 
     #[test]
     fn drains_pending_codec_state_before_reporting_done() {
-        use crate::codecs::test_support::HoldsOutput;
+        use crate::test_support::HoldsOutput;
 
         let mut source = ChunkedSource {
             bytes: b"odd",
@@ -189,8 +189,8 @@ mod tests {
 
     #[test]
     fn resumes_a_partial_finish_on_the_next_read() {
-        use crate::codecs::test_support::HoldsOutput;
         use crate::sources_and_sinks::slice::SliceSource;
+        use crate::test_support::HoldsOutput;
 
         let mut source = SliceSource::new(b"");
         let mut pump = Pump::new(HoldsOutput {
@@ -217,7 +217,7 @@ mod tests {
 
     #[test]
     fn resumes_a_partial_finish_without_polling_the_source_again() {
-        use crate::codecs::test_support::HoldsOutput;
+        use crate::test_support::HoldsOutput;
 
         let mut source = ChunkedSource {
             bytes: b"x",
@@ -251,7 +251,7 @@ mod tests {
 
     #[test]
     fn drains_the_tail_after_an_in_band_end() {
-        use crate::codecs::test_support::{EndsAtBar, HoldsOutput};
+        use crate::test_support::{EndsAtBar, HoldsOutput};
 
         let mut source = ChunkedSource {
             bytes: b"ab|cd",
@@ -299,8 +299,8 @@ mod tests {
 
     #[test]
     fn returns_the_bytes_before_a_process_error_then_the_error() {
-        use crate::codecs::test_support::{assert_latched, FailsAfterInner, HoldsOutput};
         use crate::sources_and_sinks::slice::SliceSource;
+        use crate::test_support::{assert_latched, FailsAfterInner, HoldsOutput};
 
         let mut source = SliceSource::new(b"abc");
         let mut pump = Pump::new(FailsAfterInner {
@@ -329,8 +329,8 @@ mod tests {
 
     #[test]
     fn returns_the_bytes_before_a_finish_error_then_the_error() {
-        use crate::codecs::test_support::{FailsAfterInner, HoldsOutput};
         use crate::sources_and_sinks::slice::SliceSource;
+        use crate::test_support::{FailsAfterInner, HoldsOutput};
         use crate::{DriveErrorKind, Error, ErrorKind};
 
         let mut source = SliceSource::new(b"");
@@ -404,7 +404,7 @@ mod tests {
     // same totals.
     #[test]
     fn a_deferred_codec_error_counts_the_whole_stream() {
-        use crate::codecs::test_support::FailsAfterInner;
+        use crate::test_support::FailsAfterInner;
         use crate::{DriveErrorKind, TransferCounts};
 
         let mut source = ChunkedSource {
@@ -450,7 +450,7 @@ mod tests {
     // repeat of the call gives the same totals.
     #[test]
     fn a_direct_codec_error_counts_the_whole_stream() {
-        use crate::codecs::test_support::FailsAfterInner;
+        use crate::test_support::FailsAfterInner;
         use crate::{DriveErrorKind, TransferCounts};
 
         let mut source = ChunkedSource {
