@@ -1,6 +1,6 @@
 Title: Generalizing streaming byte transformations: discoveries along the way
 
-`rust-codecs` defines common interfaces for streaming byte transformations and, on top of them, drivers that do the plumbing: they chain codecs together and move bytes from any source to any sink.
+`rust-codecs` defines common interfaces for streaming byte transformations, and drivers that chain codecs together and move bytes from any source to any sink.
 
 The project started from the need to handle different encoding schemes, such as escaping and base64, in a uniform way. While working on it, I stumbled upon a general solution and validated it by adapting several existing codecs, including compression algorithms and character encodings.
 
