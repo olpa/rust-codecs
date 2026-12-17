@@ -153,8 +153,9 @@ pub trait BoundaryAwareCodec: DrainCodec {
     /// Once `process_bounded` reaches
     /// [`Boundary`](BoundaryAwareProgress::Boundary), a driver must stop
     /// calling `process_bounded` for the current logical
-    /// stream. Then the driver must call [`finish`](DrainCodec::finish)
-    /// until it reports [`Done`](DrainProgress::Done).
+    /// stream. The driver may call [`flush`](DrainCodec::flush). Then
+    /// the driver must call [`finish`](DrainCodec::finish) until it
+    /// reports [`Done`](DrainProgress::Done).
     ///
     /// This trait does not define what direct codec calls do after
     /// `finish` reports [`Done`](DrainProgress::Done). A concrete codec
@@ -447,6 +448,9 @@ impl Error {
     pub(crate) const SUBCODE_BYTE_COUNT_CLAIM: usize = 0xFFF2;
     /// The codec was called after `finish`, but it does not allow this.
     pub(crate) const SUBCODE_AFTER_FINISH: usize = 0xFFF3;
+    /// The codec reported a boundary. Then it was called with input
+    /// again, but it does not allow this.
+    pub(crate) const SUBCODE_AFTER_BOUNDARY: usize = 0xFFF4;
 
     /// The [`Progress::validated`] counterpart for a failing call.
     pub fn validated(self, input_len: usize, output_len: usize) -> Result<Self, Self> {
