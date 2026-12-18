@@ -1,6 +1,7 @@
 //! [`Chain`]: compose two codecs into one codec.
 
 use crate::boundary_as_codec::BoundaryAwareCodecAsCodec;
+use crate::protocol::forward_boundary_aware;
 use crate::step::{boundary_aware_step, codec_step, finish_step, flush_step};
 use crate::{
     BoundaryAwareCodec, BoundaryAwareProgress, Codec, DrainCodec, DrainProgress, EmptyBufferError,
@@ -840,6 +841,10 @@ impl<A: BoundaryAwareCodec, B: Codec, S: AsMut<[u8]>> BoundaryAwareCodec for Cha
         }
     }
 }
+
+// Lets a `&mut Chain` and a `Box<Chain>` stand in anywhere a
+// `BoundaryAwareCodec` is expected, so the caller keeps the chain.
+forward_boundary_aware!([A: BoundaryAwareCodec, B: Codec, S: AsMut<[u8]>] Chain<A, B, S>);
 
 #[cfg(all(test, feature = "alloc", feature = "base64"))]
 mod tests {
@@ -2190,6 +2195,42 @@ mod tests {
             }
         );
         assert_eq!(input.consumed(), 3);
+        assert_eq!(output.into_inner(), b"ab");
+    }
+
+    // ----
+    // Lending and boxing
+    // ----
+
+    #[test]
+    fn stream_to_stream_takes_a_lent_chain() {
+        let first = EndsAtBar {
+            inner: rot13(),
+            ..Default::default()
+        };
+        let mut chain = Chain::new(first, rot13(), vec![0u8; 16]).unwrap();
+        let mut input = SliceSource::new(b"ab|cd");
+        let mut output = VecSink::new(Vec::new());
+
+        stream_to_stream(&mut input, &mut chain, &mut output).unwrap();
+
+        // The caller still has the chain and can look into it.
+        assert_eq!(chain.get_ref().0.finish_calls, 1);
+        assert_eq!(output.into_inner(), b"ab");
+    }
+
+    #[test]
+    fn stream_to_stream_takes_a_boxed_chain() {
+        let first = EndsAtBar {
+            inner: rot13(),
+            ..Default::default()
+        };
+        let chain = Box::new(Chain::new(first, rot13(), vec![0u8; 16]).unwrap());
+        let mut input = SliceSource::new(b"ab|cd");
+        let mut output = VecSink::new(Vec::new());
+
+        stream_to_stream(&mut input, chain, &mut output).unwrap();
+
         assert_eq!(output.into_inner(), b"ab");
     }
 }

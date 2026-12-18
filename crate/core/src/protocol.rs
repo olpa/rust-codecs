@@ -364,45 +364,52 @@ impl<C: Codec + ?Sized> Codec for Box<C> {
     }
 }
 
-// Lets a `&mut dyn BoundaryAwareCodec` and a `Box<dyn BoundaryAwareCodec>`
-// stand in anywhere a `BoundaryAwareCodec` is expected.
+// Lets a `&mut T` and a `Box<T>` stand in anywhere a
+// `BoundaryAwareCodec` is expected, for a boundary-aware type `T` that
+// is not a `Codec`.
 //
 // A generic `impl BoundaryAwareCodec for &mut C` would conflict with the
-// blanket impl for `Codec`. A trait object is not a `Codec`, so these
-// impls do not conflict.
+// blanket impl for `Codec`. So each type that is not a `Codec` needs its
+// own impls, and this macro writes them. A trait object is not a
+// `Codec`, so the impls for it do not conflict. The same is true for a
+// concrete type such as `Chain`. Such a type calls the macro next to its
+// definition.
 //
-// `dyn Trait + Send` is a different type from `dyn Trait`. So the macro
-// is called once for each set of auto traits that a caller needs to
-// move a codec between threads.
-macro_rules! forward_boundary_aware_for_dyn {
-    ($($auto_traits:tt)*) => {
-        impl BoundaryAwareCodec for &mut (dyn BoundaryAwareCodec $($auto_traits)* + '_) {
+// Give the generic parameters of the impl in brackets, then the type:
+// `forward_boundary_aware!([A: Bound] MyCodec<A>);`
+macro_rules! forward_boundary_aware {
+    ([$($generics:tt)*] $ty:ty) => {
+        impl<$($generics)*> $crate::BoundaryAwareCodec for &mut $ty {
             fn process_bounded(
                 &mut self,
                 input: &[u8],
                 output: &mut [u8],
-            ) -> Result<BoundaryAwareProgress, Error> {
+            ) -> Result<$crate::BoundaryAwareProgress, $crate::Error> {
                 (**self).process_bounded(input, output)
             }
         }
 
         #[cfg(feature = "alloc")]
         #[cfg_attr(docsrs, doc(cfg(feature = "alloc")))]
-        impl BoundaryAwareCodec for Box<dyn BoundaryAwareCodec $($auto_traits)* + '_> {
+        impl<$($generics)*> $crate::BoundaryAwareCodec for ::alloc::boxed::Box<$ty> {
             fn process_bounded(
                 &mut self,
                 input: &[u8],
                 output: &mut [u8],
-            ) -> Result<BoundaryAwareProgress, Error> {
+            ) -> Result<$crate::BoundaryAwareProgress, $crate::Error> {
                 (**self).process_bounded(input, output)
             }
         }
     };
 }
+pub(crate) use forward_boundary_aware;
 
-forward_boundary_aware_for_dyn!();
-forward_boundary_aware_for_dyn!(+ Send);
-forward_boundary_aware_for_dyn!(+ Send + Sync);
+// `dyn Trait + Send` is a different type from `dyn Trait`. So the macro
+// is called once for each set of auto traits that a caller needs to
+// move a codec between threads.
+forward_boundary_aware!([] dyn BoundaryAwareCodec + '_);
+forward_boundary_aware!([] dyn BoundaryAwareCodec + Send + '_);
+forward_boundary_aware!([] dyn BoundaryAwareCodec + Send + Sync + '_);
 
 // ----
 // Errors and validation
