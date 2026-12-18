@@ -3,7 +3,8 @@
 //! `Source`, `Sink`, `Codec`, and `BoundaryAwareCodec`. It can also
 //! drive them through `Pump`, `shared_io`, and `stream_to_stream`,
 //! using only the public API. It can lend a codec as `&mut` and keep
-//! it after the drive.
+//! it after the drive. It can choose a source or a sink at run time
+//! and give it to the drivers as a trait object.
 //!
 //! This is not a correctness test. It builds real objects and makes
 //! one call on each. Each call sits behind `black_box`, so the
@@ -14,8 +15,9 @@ use core::convert::Infallible;
 use core::hint::black_box;
 
 use rust_codecs_core::sources_and_sinks::shared_io::{
-    boundary_aware_pump_read, pump_finish, pump_write,
+    boundary_aware_pump_read, pump_finish, pump_flush, pump_write,
 };
+use rust_codecs_core::sources_and_sinks::slice::{SliceSink, SliceSource};
 use rust_codecs_core::{
     stream_to_stream, BoundaryAwareCodec, BoundaryAwareProgress, Codec, CommitError, DrainCodec,
     DrainProgress, DriveError, Error, Progress, Pump, Sink, Source,
@@ -405,4 +407,82 @@ fn a_boxed_boundary_aware_codec_can_move_to_a_thread() {
     })
     .join()
     .unwrap();
+}
+
+#[test]
+fn a_sink_can_be_chosen_at_run_time() {
+    for to_dummy in [true, false] {
+        let mut dummy_writer = DummyWriter::new();
+        let mut buffer = [0u8; DUMMY.len()];
+        let mut slice_sink = SliceSink::new(&mut buffer);
+        let sink: &mut dyn Sink<Error = Infallible> = if to_dummy {
+            &mut dummy_writer
+        } else {
+            &mut slice_sink
+        };
+        black_box(stream_to_stream(&mut DummyReader::new(), DummyCodec, sink).unwrap());
+    }
+}
+
+#[test]
+fn a_source_can_be_chosen_at_run_time() {
+    for from_dummy in [true, false] {
+        let mut dummy_reader = DummyReader::new();
+        let mut slice_source = SliceSource::new(DUMMY);
+        let source: &mut dyn Source<Error = Infallible> = if from_dummy {
+            &mut dummy_reader
+        } else {
+            &mut slice_source
+        };
+        black_box(stream_to_stream(source, DummyCodec, &mut DummyWriter::new()).unwrap());
+    }
+}
+
+#[test]
+fn the_shared_io_drivers_accept_dyn_sources_and_sinks() {
+    let mut out = [0u8; DUMMY.len()];
+
+    let mut dummy_writer = DummyWriter::new();
+    let sink: &mut dyn Sink<Error = Infallible> = &mut dummy_writer;
+    let mut pump = Pump::new(DummyCodec);
+    black_box(pump_write(&mut pump, sink, DUMMY).unwrap());
+    pump_flush(&mut pump, sink).unwrap();
+    pump_finish(&mut pump, sink).unwrap();
+
+    let mut dummy_reader = DummyReader::new();
+    let source: &mut dyn Source<Error = Infallible> = &mut dummy_reader;
+    let mut pump = Pump::new(DummyCodec);
+    black_box(boundary_aware_pump_read(&mut pump, source, &mut out).unwrap());
+}
+
+#[test]
+fn a_source_and_a_sink_can_be_lent_as_mut_dyn() {
+    let mut out = [0u8; DUMMY.len()];
+
+    let mut dummy_reader = DummyReader::new();
+    let lent: &mut dyn Source<Error = Infallible> = &mut dummy_reader;
+    let mut reader = DummyReaderWrapper::new(lent, DummyCodec);
+    black_box(reader.read(&mut out).unwrap());
+
+    let mut dummy_writer = DummyWriter::new();
+    let lent: &mut dyn Sink<Error = Infallible> = &mut dummy_writer;
+    let mut writer = DummyWriterWrapper::new(lent, DummyCodec);
+    black_box(writer.write(DUMMY).unwrap());
+    black_box(writer.finish().unwrap());
+    black_box(dummy_writer.spare().unwrap());
+}
+
+#[cfg(feature = "alloc")]
+#[test]
+fn a_source_and_a_sink_can_be_boxed() {
+    let mut out = [0u8; DUMMY.len()];
+
+    let boxed: Box<dyn Source<Error = Infallible>> = Box::new(DummyReader::new());
+    let mut reader = DummyReaderWrapper::new(boxed, DummyCodec);
+    black_box(reader.read(&mut out).unwrap());
+
+    let boxed: Box<dyn Sink<Error = Infallible>> = Box::new(DummyWriter::new());
+    let mut writer = DummyWriterWrapper::new(boxed, DummyCodec);
+    black_box(writer.write(DUMMY).unwrap());
+    black_box(writer.finish().unwrap());
 }

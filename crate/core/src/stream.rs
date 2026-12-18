@@ -112,8 +112,8 @@ pub fn stream_to_stream<I, O, C>(
     output: &mut O,
 ) -> Result<TransferCounts, DriveError<I::Error, O::Error>>
 where
-    I: Source,
-    O: Sink,
+    I: Source + ?Sized,
+    O: Sink + ?Sized,
     C: BoundaryAwareCodec,
 {
     let mut pump = Pump::new(codec);
@@ -227,7 +227,7 @@ impl<C: BoundaryAwareCodec> Pump<C> {
     ///
     /// A call that moves zero bytes on both sides without ending the
     /// stream is a stall, reported as `DriveErrorKind::NoProgress`.
-    pub(crate) fn transfer_from<I: Source, O: Sink>(
+    pub(crate) fn transfer_from<I: Source + ?Sized, O: Sink + ?Sized>(
         &mut self,
         input: &mut I,
         output: &mut O,
@@ -264,7 +264,7 @@ impl<C: BoundaryAwareCodec> Pump<C> {
     ///
     /// After `finish_to`, fails with an error of the kind
     /// [`crate::ErrorKind::ContractViolation`].
-    pub(crate) fn transfer_step<I: Source, O: Sink>(
+    pub(crate) fn transfer_step<I: Source + ?Sized, O: Sink + ?Sized>(
         &mut self,
         input: &mut I,
         output: &mut O,
@@ -417,7 +417,7 @@ impl<C: DrainCodec> Pump<C> {
     /// Commit `amount` bytes to `output`, and count the bytes that it
     /// sent. If the commit fails, count the bytes that it sent before
     /// the error, and keep the rest as pending.
-    fn commit_to<EI, O: Sink>(
+    fn commit_to<EI, O: Sink + ?Sized>(
         &mut self,
         output: &mut O,
         amount: usize,
@@ -444,7 +444,7 @@ impl<C: DrainCodec> Pump<C> {
 
     /// Send the bytes that a failed commit did not send. The sink still
     /// offers them, so this must happen before the next `spare`.
-    fn send_pending<EI, O: Sink>(
+    fn send_pending<EI, O: Sink + ?Sized>(
         &mut self,
         output: &mut O,
     ) -> Result<(), DriveError<EI, O::Error>> {
@@ -483,7 +483,7 @@ impl<C: DrainCodec> Pump<C> {
     ///
     /// After `finish_to`, fails with an error of the kind
     /// [`crate::ErrorKind::ContractViolation`].
-    pub(crate) fn flush_to<O: Sink>(
+    pub(crate) fn flush_to<O: Sink + ?Sized>(
         &mut self,
         output: &mut O,
     ) -> Result<PumpDrain, DriveError<core::convert::Infallible, O::Error>> {
@@ -494,7 +494,7 @@ impl<C: DrainCodec> Pump<C> {
 
     /// Drain all the bytes that the codec must still write, and end
     /// the codec stream.
-    pub(crate) fn finish_to<O: Sink>(
+    pub(crate) fn finish_to<O: Sink + ?Sized>(
         &mut self,
         output: &mut O,
     ) -> Result<PumpDrain, DriveError<core::convert::Infallible, O::Error>> {
@@ -523,7 +523,7 @@ impl<C: DrainCodec> Pump<C> {
     /// the same error, with `consumed` and `written` set to zero. They
     /// do not call the codec, and they do not send the pending bytes:
     /// the stream has failed.
-    fn drain_loop<O: Sink>(
+    fn drain_loop<O: Sink + ?Sized>(
         &mut self,
         output: &mut O,
         mut step: impl FnMut(&mut Self, &mut [u8]) -> Result<DrainProgress, Error>,

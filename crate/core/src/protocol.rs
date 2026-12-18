@@ -364,6 +364,62 @@ impl<C: Codec + ?Sized> Codec for Box<C> {
     }
 }
 
+// Lets a `&mut S` stand in anywhere a `Source` or a `Sink` is
+// expected, so the caller keeps the source or the sink.
+impl<S: Source + ?Sized> Source for &mut S {
+    type Error = S::Error;
+
+    fn chunk(&mut self) -> Result<Option<&[u8]>, Self::Error> {
+        (**self).chunk()
+    }
+
+    fn consume(&mut self, amount: usize) {
+        (**self).consume(amount);
+    }
+}
+
+impl<S: Sink + ?Sized> Sink for &mut S {
+    type Error = S::Error;
+
+    fn spare(&mut self) -> Result<Option<&mut [u8]>, Self::Error> {
+        (**self).spare()
+    }
+
+    fn commit(&mut self, amount: usize) -> Result<(), CommitError<Self::Error>> {
+        (**self).commit(amount)
+    }
+}
+
+// Lets a `Box<dyn Source>` or a `Box<dyn Sink>` stand in anywhere a
+// `Source` or a `Sink` is expected.
+#[cfg(feature = "alloc")]
+#[cfg_attr(docsrs, doc(cfg(feature = "alloc")))]
+impl<S: Source + ?Sized> Source for Box<S> {
+    type Error = S::Error;
+
+    fn chunk(&mut self) -> Result<Option<&[u8]>, Self::Error> {
+        (**self).chunk()
+    }
+
+    fn consume(&mut self, amount: usize) {
+        (**self).consume(amount);
+    }
+}
+
+#[cfg(feature = "alloc")]
+#[cfg_attr(docsrs, doc(cfg(feature = "alloc")))]
+impl<S: Sink + ?Sized> Sink for Box<S> {
+    type Error = S::Error;
+
+    fn spare(&mut self) -> Result<Option<&mut [u8]>, Self::Error> {
+        (**self).spare()
+    }
+
+    fn commit(&mut self, amount: usize) -> Result<(), CommitError<Self::Error>> {
+        (**self).commit(amount)
+    }
+}
+
 /// Implement [`BoundaryAwareCodec`] for `&mut T` and `Box<T>`.
 ///
 /// Use this macro for a type `T` with its own `BoundaryAwareCodec`
