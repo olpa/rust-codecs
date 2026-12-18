@@ -10,7 +10,7 @@ use core::convert::Infallible;
 
 use crate::sources_and_sinks::slice::SliceSource;
 use crate::stream::{Pump, PumpDrain, PumpStop};
-use crate::{Codec, DriveError, DriveErrorKind, Sink};
+use crate::{Codec, DrainCodec, DriveError, DriveErrorKind, Sink};
 
 /// Drive `pump` from `buf`, writing transformed bytes into `output`.
 /// Returns the number of bytes consumed from `buf`.
@@ -81,7 +81,7 @@ pub fn pump_write<O: Sink, C: Codec>(
 ///   `DriveErrorKind::Codec` with the kind `ErrorKind::ContractViolation`.
 /// - The function returns all errors from `pump` and from `output`
 ///   without change.
-pub fn pump_flush<O: Sink, C: Codec>(
+pub fn pump_flush<O: Sink, C: DrainCodec>(
     pump: &mut Pump<C>,
     output: &mut O,
 ) -> Result<(), DriveError<Infallible, O::Error>> {
@@ -105,7 +105,7 @@ pub fn pump_flush<O: Sink, C: Codec>(
 ///   returns `DriveErrorKind::SinkExhausted`.
 /// - The function returns all errors from `pump` and from `output`
 ///   without change.
-pub fn pump_finish<O: Sink, C: Codec>(
+pub fn pump_finish<O: Sink, C: DrainCodec>(
     pump: &mut Pump<C>,
     output: &mut O,
 ) -> Result<(), DriveError<Infallible, O::Error>> {
