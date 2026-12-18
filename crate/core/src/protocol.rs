@@ -153,8 +153,9 @@ pub trait BoundaryAwareCodec: DrainCodec {
     /// Once `process_bounded` reaches
     /// [`Boundary`](BoundaryAwareProgress::Boundary), a driver must stop
     /// calling `process_bounded` for the current logical
-    /// stream. Then the driver must call [`finish`](DrainCodec::finish)
-    /// until it reports [`Done`](DrainProgress::Done).
+    /// stream. The driver may call [`flush`](DrainCodec::flush). Then
+    /// the driver must call [`finish`](DrainCodec::finish) until it
+    /// reports [`Done`](DrainProgress::Done).
     ///
     /// This trait does not define what direct codec calls do after
     /// `finish` reports [`Done`](DrainProgress::Done). A concrete codec
@@ -363,45 +364,121 @@ impl<C: Codec + ?Sized> Codec for Box<C> {
     }
 }
 
-// Lets a `&mut dyn BoundaryAwareCodec` and a `Box<dyn BoundaryAwareCodec>`
-// stand in anywhere a `BoundaryAwareCodec` is expected.
-//
-// A generic `impl BoundaryAwareCodec for &mut C` would conflict with the
-// blanket impl for `Codec`. A trait object is not a `Codec`, so these
-// impls do not conflict.
-//
-// `dyn Trait + Send` is a different type from `dyn Trait`. So the macro
-// is called once for each set of auto traits that a caller needs to
-// move a codec between threads.
-macro_rules! forward_boundary_aware_for_dyn {
-    ($($auto_traits:tt)*) => {
-        impl BoundaryAwareCodec for &mut (dyn BoundaryAwareCodec $($auto_traits)* + '_) {
+/// Implement [`BoundaryAwareCodec`] for `&mut T` and `Box<T>`.
+///
+/// Use this macro for a type `T` with its own `BoundaryAwareCodec`
+/// impl. Then a caller can give a `&mut T` to a driver and keep the
+/// `T`. The caller can also give a `Box<T>` to a driver.
+///
+/// The macro adds the impl for `Box<T>` only when the feature `alloc`
+/// of this crate is on.
+///
+/// For a generic type, put the generic parameters of the impl in
+/// square brackets before the type.
+///
+/// ```
+/// use rust_codecs_core::{forward_boundary_aware, BoundaryAwareCodec, Codec};
+/// # use rust_codecs_core::{BoundaryAwareProgress, DrainCodec, DrainProgress, Error};
+///
+/// struct MyCodec;
+/// # impl DrainCodec for MyCodec {
+/// #     fn flush(&mut self, _: &mut [u8]) -> Result<DrainProgress, Error> {
+/// #         Ok(DrainProgress::Done { written: 0 })
+/// #     }
+/// #     fn finish(&mut self, _: &mut [u8]) -> Result<DrainProgress, Error> {
+/// #         Ok(DrainProgress::Done { written: 0 })
+/// #     }
+/// # }
+/// # impl BoundaryAwareCodec for MyCodec {
+/// #     fn process_bounded(&mut self, input: &[u8], _: &mut [u8])
+/// #         -> Result<BoundaryAwareProgress, Error> {
+/// #         Ok(BoundaryAwareProgress::Boundary { consumed: input.len(), written: 0 })
+/// #     }
+/// # }
+/// forward_boundary_aware!(MyCodec);
+///
+/// struct MyAdapter<C>(C);
+/// # impl<C: Codec> DrainCodec for MyAdapter<C> {
+/// #     fn flush(&mut self, output: &mut [u8]) -> Result<DrainProgress, Error> {
+/// #         self.0.flush(output)
+/// #     }
+/// #     fn finish(&mut self, output: &mut [u8]) -> Result<DrainProgress, Error> {
+/// #         self.0.finish(output)
+/// #     }
+/// # }
+/// # impl<C: Codec> BoundaryAwareCodec for MyAdapter<C> {
+/// #     fn process_bounded(&mut self, input: &[u8], output: &mut [u8])
+/// #         -> Result<BoundaryAwareProgress, Error> {
+/// #         self.0.process(input, output).map(Into::into)
+/// #     }
+/// # }
+/// forward_boundary_aware!([C: Codec] MyAdapter<C>);
+///
+/// fn drive(_codec: impl BoundaryAwareCodec) {}
+///
+/// let mut codec = MyCodec;
+/// drive(&mut codec);
+/// drive(Box::new(codec));
+/// ```
+#[macro_export]
+macro_rules! forward_boundary_aware {
+    ([$($generics:tt)*] $ty:ty) => {
+        impl<$($generics)*> $crate::BoundaryAwareCodec for &mut $ty {
             fn process_bounded(
                 &mut self,
                 input: &[u8],
                 output: &mut [u8],
-            ) -> Result<BoundaryAwareProgress, Error> {
+            ) -> ::core::result::Result<$crate::BoundaryAwareProgress, $crate::Error> {
                 (**self).process_bounded(input, output)
             }
         }
 
-        #[cfg(feature = "alloc")]
-        #[cfg_attr(docsrs, doc(cfg(feature = "alloc")))]
-        impl BoundaryAwareCodec for Box<dyn BoundaryAwareCodec $($auto_traits)* + '_> {
+        $crate::__forward_boundary_aware_box!([$($generics)*] $ty);
+    };
+    ($ty:ty) => {
+        $crate::forward_boundary_aware!([] $ty);
+    };
+}
+
+// The `Box` part of `forward_boundary_aware!`.
+//
+// A `cfg` in the expansion of a macro checks the features of the crate
+// that calls the macro, not of this crate. So this crate selects one of
+// two definitions here, from its own feature `alloc`.
+#[cfg(feature = "alloc")]
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __forward_boundary_aware_box {
+    ([$($generics:tt)*] $ty:ty) => {
+        impl<$($generics)*> $crate::BoundaryAwareCodec for $crate::__private::Box<$ty> {
             fn process_bounded(
                 &mut self,
                 input: &[u8],
                 output: &mut [u8],
-            ) -> Result<BoundaryAwareProgress, Error> {
+            ) -> ::core::result::Result<$crate::BoundaryAwareProgress, $crate::Error> {
                 (**self).process_bounded(input, output)
             }
         }
     };
 }
 
-forward_boundary_aware_for_dyn!();
-forward_boundary_aware_for_dyn!(+ Send);
-forward_boundary_aware_for_dyn!(+ Send + Sync);
+#[cfg(not(feature = "alloc"))]
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __forward_boundary_aware_box {
+    ([$($generics:tt)*] $ty:ty) => {};
+}
+
+// A generic `impl BoundaryAwareCodec for &mut C` would conflict with
+// the blanket impl for `Codec`. So each type that is not a `Codec`
+// gets its impls from the macro. Trait objects are such types.
+//
+// `dyn Trait + Send` is a different type from `dyn Trait`. So the macro
+// is called once for each set of auto traits that a caller needs to
+// move a codec between threads.
+crate::forward_boundary_aware!(dyn BoundaryAwareCodec + '_);
+crate::forward_boundary_aware!(dyn BoundaryAwareCodec + Send + '_);
+crate::forward_boundary_aware!(dyn BoundaryAwareCodec + Send + Sync + '_);
 
 // ----
 // Errors and validation
@@ -447,6 +524,9 @@ impl Error {
     pub(crate) const SUBCODE_BYTE_COUNT_CLAIM: usize = 0xFFF2;
     /// The codec was called after `finish`, but it does not allow this.
     pub(crate) const SUBCODE_AFTER_FINISH: usize = 0xFFF3;
+    /// The codec reported a boundary. Then it was called with input
+    /// again, but it does not allow this.
+    pub(crate) const SUBCODE_AFTER_BOUNDARY: usize = 0xFFF4;
 
     /// The [`Progress::validated`] counterpart for a failing call.
     pub fn validated(self, input_len: usize, output_len: usize) -> Result<Self, Self> {

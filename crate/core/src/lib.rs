@@ -7,7 +7,7 @@
 //! does not allocate.
 //!
 //! - Introduces [`Source`] and [`Sink`] abstractions for I/O backends,
-//!   and [`Codec`] for byte rewriting.
+//!   and [`Codec`]/[`BoundaryAwareCodec`] for byte rewriting.
 //! - The entry points are [`stream_to_stream`] and
 //!   [`encode_str`]/[`encode_string`].
 //! - Bundles [`identity`] and [`rot13`] codecs, and, until they get
@@ -224,6 +224,13 @@ pub use protocol::{
     EmptyBufferError, Error, ErrorKind, Progress, Sink, Source, StreamError, StreamErrorKind,
     TransferCounts,
 };
+
+// Items for the expansion of the exported macros. Not public API.
+#[doc(hidden)]
+pub mod __private {
+    #[cfg(feature = "alloc")]
+    pub use alloc::boxed::Box;
+}
 
 mod step;
 

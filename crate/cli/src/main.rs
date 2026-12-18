@@ -481,7 +481,9 @@ fn compose(names: &[String]) -> Result<Box<dyn Codec>, String> {
     };
     for codec in codecs {
         composed = Box::new(
-            Chain::new(codec?, composed, vec![0u8; STAGING]).expect("STAGING is non-zero"),
+            Chain::new(codec?, composed, vec![0u8; STAGING])
+                .expect("STAGING is non-zero")
+                .into_plain_codec(),
         );
     }
     Ok(composed)

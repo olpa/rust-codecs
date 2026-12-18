@@ -484,6 +484,10 @@ impl<I, K: CompcolKind<I>> BoundaryAwareCodec for CompcolAsBoundaryAwareCodec<I,
     }
 }
 
+// Lets a `&mut` adapter and a boxed adapter stand in anywhere a
+// `BoundaryAwareCodec` is expected, so the caller keeps the adapter.
+crate::forward_boundary_aware!([I, K: CompcolKind<I>] CompcolAsBoundaryAwareCodec<I, K>);
+
 // ----
 // Encoder and decoder aliases
 // ----
@@ -555,7 +559,7 @@ impl<D> CompcolDecoderAsBoundaryAwareCodec<D> {
 
 #[cfg(all(test, feature = "alloc"))]
 mod tests {
-    use alloc::vec::Vec;
+    use alloc::{boxed::Box, vec::Vec};
 
     use ::compcol::{gzip, zlib, Encoder, Flush};
 
@@ -759,5 +763,43 @@ mod tests {
         let mut dec = CompcolDecoderAsBoundaryAwareCodec::new(zlib::Decoder::new());
         let (output, _) = run(&mut dec, &buf[..pos], 4096);
         assert_eq!(output, b"hello, sync");
+    }
+
+    #[test]
+    fn stream_to_stream_takes_a_lent_adapter() {
+        let dictionary = b"a preset dictionary for zlib";
+        let compressed = compress(
+            zlib::Encoder::new().with_dictionary(dictionary),
+            b"a preset dictionary helps",
+        );
+        let mut dec = CompcolDecoderAsBoundaryAwareCodec::new(zlib::Decoder::new());
+        let mut source = SplitSource {
+            bytes: &compressed,
+            pos: 0,
+            chunk_size: 4096,
+        };
+        let mut sink = VecSink::new(Vec::new());
+
+        let result = stream_to_stream(&mut source, &mut dec, &mut sink);
+
+        // The caller still has the adapter and can ask for the cause.
+        assert!(result.is_err());
+        assert_eq!(dec.compcol_error(), Some(::compcol::Error::NeedDictionary));
+    }
+
+    #[test]
+    fn stream_to_stream_takes_a_boxed_adapter() {
+        let compressed = compress(gzip::Encoder::new(), b"boxed");
+        let dec = Box::new(CompcolDecoderAsBoundaryAwareCodec::new(gzip::Decoder::new()));
+        let mut source = SplitSource {
+            bytes: &compressed,
+            pos: 0,
+            chunk_size: 4096,
+        };
+        let mut sink = VecSink::new(Vec::new());
+
+        stream_to_stream(&mut source, dec, &mut sink).unwrap();
+
+        assert_eq!(sink.into_inner(), b"boxed");
     }
 }

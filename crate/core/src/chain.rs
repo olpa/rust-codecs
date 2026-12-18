@@ -1,16 +1,25 @@
-//! [`Chain`]: compose two [`Codec`]s into one [`Codec`].
-//!
-//! [`BoundaryAwareCodec`](crate::BoundaryAwareCodec) is not
-//! supported. A terminating composition would need its own design.
+//! [`Chain`]: compose two codecs into one codec.
 
-use crate::step::{codec_step, finish_step, flush_step, FinishPhase};
-use crate::{Codec, DrainCodec, DrainProgress, EmptyBufferError, Error, ErrorKind, Progress};
+use crate::boundary_as_codec::BoundaryAwareCodecAsCodec;
+use crate::step::{boundary_aware_step, codec_step, finish_step, flush_step};
+use crate::{
+    BoundaryAwareCodec, BoundaryAwareProgress, Codec, DrainCodec, DrainProgress, EmptyBufferError,
+    Error, ErrorKind, TransferCounts,
+};
 
-/// Compose two codecs into a single [`Codec`].
+/// Compose two codecs into a single codec.
 ///
 /// Bytes flow `first` -> staging buffer -> `second`.
 ///
-/// `Chain` is itself a `Codec`, so chains of chains work.
+/// `Chain` is itself a `BoundaryAwareCodec`, so chains of chains work.
+///
+/// When `first` reports a boundary, the chain reports it at once,
+/// with the input that `first` consumed. The staging buffer can still
+/// hold bytes. `finish` sends them through `second`.
+///
+/// When `first` and `second` are plain `Codec`s, the chain never
+/// reports a boundary. Then [`Chain::into_plain_codec`] makes it a
+/// plain [`Codec`].
 ///
 /// # `Chain` vs. wrapping `first` and `second` separately
 ///
@@ -46,15 +55,15 @@ pub struct Chain<A, B, S> {
     /// by `first`, not drained by `second`.
     stage_start: usize,
     stage_end: usize,
-    /// How far the chain is in `finish`.
-    finish_phase: FinishPhase,
-    /// Set when `first.flush` (`first.finish`) reports `Done`. Then the
-    /// next `flush` (`finish`) calls skip `first`.
-    /// `first_flushed` is cleared when the chain's `flush` reports `Done`
-    /// or fails, and by `process`.
-    /// `first_finished` is used only while `finish_phase` is `Finishing`.
+    /// How far the chain is in its stream.
+    phase: ChainPhase,
+    /// Set when `first.flush` reports `Done`. Then the next `flush`
+    /// calls skip `first`. Cleared when the chain's `flush` reports
+    /// `Done` or fails, and by `process_bounded`.
+    ///
+    /// This flag is not a part of `phase`. A flush cycle can run in
+    /// more than one phase: in `Open` and in `AtBoundary`.
     first_flushed: bool,
-    first_finished: bool,
     /// The error of the chain, pending or latched. To see when and
     /// how the chain reports it, refer to `deliver_error_if_due`.
     failure: Option<Failure>,
@@ -84,6 +93,63 @@ enum Failure {
     },
 }
 
+/// How far the chain is in its stream. It moves only forward:
+/// `Open` -> `AtBoundary` (optional) -> `FinishingFirst` ->
+/// `FinishingSecond` -> `Finished`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ChainPhase {
+    /// The chain takes input.
+    Open,
+    /// `first` reported a boundary. Only `flush` and `finish` can
+    /// follow.
+    AtBoundary,
+    /// `finish` was called. `first.finish` did not report `Done` yet.
+    FinishingFirst,
+    /// `first.finish` reported `Done`. The chain's `finish` did not
+    /// report `Done` yet.
+    FinishingSecond,
+    /// The chain's `finish` reported `Done`.
+    Finished,
+}
+
+impl ChainPhase {
+    /// Fail if the chain must not take input. Call it before
+    /// `process_bounded`.
+    ///
+    /// The counts of the error are zero: the call moves no bytes.
+    fn check_input(self) -> Result<(), Error> {
+        match self {
+            Self::Open => Ok(()),
+            Self::AtBoundary => Err(contract_violation(Error::SUBCODE_AFTER_BOUNDARY)),
+            Self::FinishingFirst | Self::FinishingSecond | Self::Finished => {
+                Err(contract_violation(Error::SUBCODE_AFTER_FINISH))
+            }
+        }
+    }
+
+    /// Fail if the chain must not flush. Call it before `flush`.
+    ///
+    /// The counts of the error are zero: the call moves no bytes.
+    fn check_flush(self) -> Result<(), Error> {
+        match self {
+            Self::Open | Self::AtBoundary => Ok(()),
+            Self::FinishingFirst | Self::FinishingSecond | Self::Finished => {
+                Err(contract_violation(Error::SUBCODE_AFTER_FINISH))
+            }
+        }
+    }
+}
+
+/// An error of the kind `ContractViolation` with zero counts.
+fn contract_violation(codec_subcode: usize) -> Error {
+    Error {
+        kind: ErrorKind::ContractViolation,
+        codec_subcode,
+        consumed: 0,
+        written: 0,
+    }
+}
+
 /// It shows the number of staged bytes, but not the bytes.
 impl<A: core::fmt::Debug, B: core::fmt::Debug, S> core::fmt::Debug for Chain<A, B, S> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -91,9 +157,8 @@ impl<A: core::fmt::Debug, B: core::fmt::Debug, S> core::fmt::Debug for Chain<A, 
             .field("first", &self.first)
             .field("second", &self.second)
             .field("staged", &(self.stage_end - self.stage_start))
-            .field("finish_phase", &self.finish_phase)
+            .field("phase", &self.phase)
             .field("first_flushed", &self.first_flushed)
-            .field("first_finished", &self.first_finished)
             .field("failure", &self.failure)
             .finish_non_exhaustive()
     }
@@ -109,7 +174,7 @@ enum ErrorDelivery {
     Report(Error),
 }
 
-impl<A: Codec, B: Codec, S: AsMut<[u8]>> Chain<A, B, S> {
+impl<A: BoundaryAwareCodec, B: Codec, S: AsMut<[u8]>> Chain<A, B, S> {
     /// Build a `Chain`.
     ///
     /// # Errors
@@ -125,9 +190,8 @@ impl<A: Codec, B: Codec, S: AsMut<[u8]>> Chain<A, B, S> {
             staging,
             stage_start: 0,
             stage_end: 0,
-            finish_phase: FinishPhase::Open,
+            phase: ChainPhase::Open,
             first_flushed: false,
-            first_finished: false,
             failure: None,
         })
     }
@@ -143,10 +207,11 @@ impl<A: Codec, B: Codec, S: AsMut<[u8]>> Chain<A, B, S> {
     /// example, set a counter to zero, or change a setting between
     /// two records.
     ///
-    /// Do not call the `Codec` methods of the codecs. Do not replace a
-    /// codec. The chain keeps its own state: the staged bytes, and a
-    /// record that `first` finished or failed. If you do these things,
-    /// this state is not correct for the codecs.
+    /// Do not call `process`, `process_bounded`, `flush` or `finish` of
+    /// the codecs. Do not replace a codec. The chain keeps its own
+    /// state: the staged bytes, and a record that `first` finished,
+    /// ended or failed. If you do these things, this state is not
+    /// correct for the codecs.
     pub fn get_mut(&mut self) -> (&mut A, &mut B) {
         (&mut self.first, &mut self.second)
     }
@@ -461,7 +526,7 @@ impl<A: Codec, B: Codec, S: AsMut<[u8]>> Chain<A, B, S> {
         }
         let mut first_done = match mode {
             DrainMode::Flush => self.first_flushed,
-            DrainMode::Finish => self.first_finished,
+            DrainMode::Finish => self.phase == ChainPhase::FinishingSecond,
         };
 
         loop {
@@ -541,11 +606,21 @@ impl<A: Codec, B: Codec, S: AsMut<[u8]>> Chain<A, B, S> {
                     first_done = true;
                     match mode {
                         DrainMode::Flush => self.first_flushed = true,
-                        DrainMode::Finish => self.first_finished = true,
+                        DrainMode::Finish => self.phase = ChainPhase::FinishingSecond,
                     }
                 }
             }
         }
+    }
+}
+
+impl<A: Codec, B: Codec, S: AsMut<[u8]>> Chain<A, B, S> {
+    /// Wrap the chain as a plain [`Codec`], for use where a plain `Codec`
+    /// is necessary, such as `CodecWriter`, `encode_str` or the `second`
+    /// codec of another chain. `first` is a plain `Codec`, so the chain
+    /// never reports a boundary.
+    pub fn into_plain_codec(self) -> BoundaryAwareCodecAsCodec<Self> {
+        BoundaryAwareCodecAsCodec::new(self)
     }
 }
 
@@ -565,13 +640,14 @@ impl DrainMode {
     }
 }
 
-impl<A: Codec, B: Codec, S: AsMut<[u8]>> DrainCodec for Chain<A, B, S> {
+impl<A: BoundaryAwareCodec, B: Codec, S: AsMut<[u8]>> DrainCodec for Chain<A, B, S> {
     /// Flush `first` through `staging` to `second`, then flush
     /// `second`.
     ///
-    /// The chain handles errors as in [`Chain::process`](Codec::process).
+    /// The chain handles errors as in
+    /// [`Chain::process_bounded`](BoundaryAwareCodec::process_bounded).
     fn flush(&mut self, output: &mut [u8]) -> Result<DrainProgress, Error> {
-        self.finish_phase.check_open()?;
+        self.phase.check_flush()?;
         let progress = self.drain_through(output, DrainMode::Flush);
         // When the flush cycle ends, the next `flush` starts a new cycle
         // and flushes `first` again.
@@ -589,23 +665,24 @@ impl<A: Codec, B: Codec, S: AsMut<[u8]>> DrainCodec for Chain<A, B, S> {
     /// `second`.
     ///
     /// The chain handles errors in the same way as
-    /// [`Chain::process`](Codec::process). But if `finish` reported `Done`,
-    /// a new call of `finish` is not an error. It writes no bytes and
-    /// reports `Done` again.
+    /// [`Chain::process_bounded`](BoundaryAwareCodec::process_bounded).
+    /// But if `finish` reported `Done`, a new call of `finish` is not an
+    /// error. It writes no bytes and reports `Done` again.
     fn finish(&mut self, output: &mut [u8]) -> Result<DrainProgress, Error> {
-        if self.finish_phase.is_finished() {
-            return Ok(DrainProgress::Done { written: 0 });
+        match self.phase {
+            ChainPhase::Open | ChainPhase::AtBoundary => self.phase = ChainPhase::FinishingFirst,
+            ChainPhase::FinishingFirst | ChainPhase::FinishingSecond => {}
+            ChainPhase::Finished => return Ok(DrainProgress::Done { written: 0 }),
         }
-        self.finish_phase.start_finish(); // .is_open() is checked inside
         let progress = self.drain_through(output, DrainMode::Finish)?;
         if let DrainProgress::Done { .. } = progress {
-            self.finish_phase.finish_done();
+            self.phase = ChainPhase::Finished;
         }
         Ok(progress)
     }
 }
 
-impl<A: Codec, B: Codec, S: AsMut<[u8]>> Codec for Chain<A, B, S> {
+impl<A: BoundaryAwareCodec, B: Codec, S: AsMut<[u8]>> BoundaryAwareCodec for Chain<A, B, S> {
     /// Push `input` through the chain into `output`.
     ///
     /// Repeat these steps:
@@ -615,6 +692,19 @@ impl<A: Codec, B: Codec, S: AsMut<[u8]>> Codec for Chain<A, B, S> {
     ///
     /// `second` sets the pace: `first` runs only after `second` has
     /// taken all the bytes in `staging`.
+    ///
+    /// # Boundary
+    ///
+    /// When `first` reports a boundary, the chain reports it in the
+    /// same call. `consumed` is the input that the chain consumed up to
+    /// and with the boundary. `staging` can still hold bytes, and
+    /// `first` and `second` can still hold output. The chain does not
+    /// drain them here: [`finish`](DrainCodec::finish) sends all of
+    /// them to `output`.
+    ///
+    /// After a boundary, `process_bounded` returns `Err` with the kind
+    /// [`crate::ErrorKind::ContractViolation`]. It does not call `first`
+    /// again. `flush` and `finish` work as usual.
     ///
     /// # Errors
     ///
@@ -626,19 +716,25 @@ impl<A: Codec, B: Codec, S: AsMut<[u8]>> Codec for Chain<A, B, S> {
     /// in this flush, the chain reports the error of `first`, because
     /// `first` failed first in time.
     ///
-    /// The contract of [`Codec`] does not say what a call does after
-    /// `finish` or after an error. This implementation defines both cases:
+    /// The contract of [`BoundaryAwareCodec`] does not say what a call
+    /// does after `finish` or after an error. This implementation
+    /// defines both cases:
     ///
-    /// After `finish`, `process` returns `Err` with the kind
+    /// After `finish`, `process_bounded` returns `Err` with the kind
     /// [`crate::ErrorKind::ContractViolation`].
     ///
     /// The chain latches the error that it returns. A later call of
-    /// `process`, `flush` or `finish` returns the same error kind and
-    /// subcode. For a latched error, `consumed` and `written` are zero.
+    /// `process_bounded`, `flush` or `finish` returns the same error
+    /// kind and subcode. For a latched error, `consumed` and `written`
+    /// are zero.
     ///
     /// See also [`Chain::failures`].
-    fn process(&mut self, input: &[u8], output: &mut [u8]) -> Result<Progress, Error> {
-        self.finish_phase.check_open()?;
+    fn process_bounded(
+        &mut self,
+        input: &[u8],
+        output: &mut [u8],
+    ) -> Result<BoundaryAwareProgress, Error> {
+        self.phase.check_input()?;
         // New input starts a new flush cycle.
         self.first_flushed = false;
         let mut in_pos = 0;
@@ -647,7 +743,9 @@ impl<A: Codec, B: Codec, S: AsMut<[u8]>> Codec for Chain<A, B, S> {
         // Return a latched error before any call to `second`.
         match self.deliver_error_if_due(output, out_pos, in_pos) {
             ErrorDelivery::NotDue => {}
-            ErrorDelivery::OutputFilled => return Ok(Progress::OutputFilled { consumed: in_pos }),
+            ErrorDelivery::OutputFilled => {
+                return Ok(BoundaryAwareProgress::OutputFilled { consumed: in_pos })
+            }
             ErrorDelivery::Report(error) => return Err(error),
         }
 
@@ -665,19 +763,19 @@ impl<A: Codec, B: Codec, S: AsMut<[u8]>> Codec for Chain<A, B, S> {
             match self.deliver_error_if_due(output, out_pos, in_pos) {
                 ErrorDelivery::NotDue => {}
                 ErrorDelivery::OutputFilled => {
-                    return Ok(Progress::OutputFilled { consumed: in_pos })
+                    return Ok(BoundaryAwareProgress::OutputFilled { consumed: in_pos })
                 }
                 ErrorDelivery::Report(error) => return Err(error),
             }
             // Case: input fully consumed, and nothing is left waiting
             // in staging for `second`.
             if in_pos == input.len() && self.is_staging_empty() {
-                return Ok(Progress::InputConsumed { written: out_pos });
+                return Ok(BoundaryAwareProgress::InputConsumed { written: out_pos });
             }
             // Case: output fully filled, and `second` still has bytes
             // waiting in staging.
             if out_pos == output.len() && !self.is_staging_empty() {
-                return Ok(Progress::OutputFilled { consumed: in_pos });
+                return Ok(BoundaryAwareProgress::OutputFilled { consumed: in_pos });
             }
             // `staging` is empty here. There are two cases:
             // - `out_pos != output.len()`. Then the postcondition of
@@ -699,8 +797,8 @@ impl<A: Codec, B: Codec, S: AsMut<[u8]>> Codec for Chain<A, B, S> {
             let staging = self.staging.as_mut();
             let input_len = input.len() - in_pos;
             let output_len = staging.len();
-            let moved = match codec_step(&mut self.first, &input[in_pos..], staging) {
-                Ok(moved) => moved,
+            let progress = match boundary_aware_step(&mut self.first, &input[in_pos..], staging) {
+                Ok(progress) => progress,
                 Err(error) => {
                     let error = error
                         .validated(input_len, output_len)
@@ -717,11 +815,35 @@ impl<A: Codec, B: Codec, S: AsMut<[u8]>> Codec for Chain<A, B, S> {
                     continue;
                 }
             };
+            let moved = match progress {
+                BoundaryAwareProgress::InputConsumed { written } => TransferCounts {
+                    consumed: input_len,
+                    written,
+                },
+                BoundaryAwareProgress::OutputFilled { consumed } => TransferCounts {
+                    consumed,
+                    written: output_len,
+                },
+                BoundaryAwareProgress::Boundary { consumed, written } => {
+                    // Report the boundary at once. `finish` drains
+                    // `staging` later.
+                    self.stage_end = written;
+                    self.phase = ChainPhase::AtBoundary;
+                    return Ok(BoundaryAwareProgress::Boundary {
+                        consumed: in_pos + consumed,
+                        written: out_pos,
+                    });
+                }
+            };
             in_pos += moved.consumed;
             self.stage_end = moved.written;
         }
     }
 }
+
+// Lets a `&mut Chain` and a `Box<Chain>` stand in anywhere a
+// `BoundaryAwareCodec` is expected, so the caller keeps the chain.
+crate::forward_boundary_aware!([A: BoundaryAwareCodec, B: Codec, S: AsMut<[u8]>] Chain<A, B, S>);
 
 #[cfg(all(test, feature = "alloc", feature = "base64"))]
 mod tests {
@@ -735,13 +857,14 @@ mod tests {
     use crate::identity::{identity, Identity};
     use crate::rot13::rot13;
     use crate::sources_and_sinks::slice::{SliceSink, SliceSource};
-    use crate::sources_and_sinks::vec::{encode_string, EncodeError};
+    use crate::sources_and_sinks::vec::{encode_string, EncodeError, VecSink};
     use crate::test_support::{
-        DropEverything, FailsWithOverclaim, HoldsOutput, OneByteAtATimeSink, SplitSource,
+        DropEverything, EndsAtBar, FailsWithOverclaim, HoldsOutput, OneByteAtATimeSink, SplitSource,
     };
     use crate::{
-        stream_to_stream, Codec, DrainCodec, DrainProgress, DriveError, DriveErrorKind,
-        EmptyBufferError, Error, ErrorKind, Progress, Pump, StreamError, StreamErrorKind,
+        stream_to_stream, BoundaryAwareCodec, BoundaryAwareProgress, Codec, DrainCodec,
+        DrainProgress, DriveError, DriveErrorKind, EmptyBufferError, Error, ErrorKind, Progress,
+        Pump, StreamError, StreamErrorKind, TransferCounts,
     };
 
     /// A subcode that is not zero, so a test can see when a latch drops
@@ -760,7 +883,10 @@ mod tests {
     fn smoke_test_using_rot13() {
         // rot13 then rot13 is identity.
         let chain = Chain::new(rot13(), rot13(), vec![0u8; 64]).unwrap();
-        assert_eq!(encode_string(chain, INPUT).unwrap(), INPUT);
+        assert_eq!(
+            encode_string(chain.into_plain_codec(), INPUT).unwrap(),
+            INPUT
+        );
     }
 
     #[test]
@@ -768,15 +894,21 @@ mod tests {
         // Even base64's 4-byte groups fit through a 1-byte staging
         // buffer, thanks to the internal buffer of the codec
         let chain = Chain::new(base64_enc(), base64_dec(), vec![0u8; 1]).unwrap();
-        assert_eq!(encode_string(chain, INPUT).unwrap(), INPUT);
+        assert_eq!(
+            encode_string(chain.into_plain_codec(), INPUT).unwrap(),
+            INPUT
+        );
     }
 
     #[test]
     fn nested_chain_three_codecs() {
         // rot13 ∘ rot13 ∘ identity == identity, stacked three deep.
         let inner = Chain::new(rot13(), identity(), vec![0u8; 32]).unwrap();
-        let outer = Chain::new(rot13(), inner, vec![0u8; 32]).unwrap();
-        assert_eq!(encode_string(outer, INPUT).unwrap(), INPUT);
+        let outer = Chain::new(rot13(), inner.into_plain_codec(), vec![0u8; 32]).unwrap();
+        assert_eq!(
+            encode_string(outer.into_plain_codec(), INPUT).unwrap(),
+            INPUT
+        );
     }
 
     #[test]
@@ -787,7 +919,7 @@ mod tests {
         let second: Box<dyn Codec> = Box::new(rot13());
         let chain: Chain<Box<dyn Codec>, Box<dyn Codec>, Vec<u8>> =
             Chain::new(first, second, vec![0u8; 64]).unwrap();
-        encode_string(chain, INPUT).unwrap();
+        encode_string(chain.into_plain_codec(), INPUT).unwrap();
     }
 
     #[test]
@@ -795,7 +927,10 @@ mod tests {
         // base64_enc's finish() emits padding `=`; chained into rot13,
         // that padding must come out rot13'd too, not appended raw.
         let chain = Chain::new(base64_enc(), rot13(), vec![0u8; 64]).unwrap();
-        assert_eq!(encode_string(chain, INPUT).unwrap(), ROT13_OF_BASE64_INPUT);
+        assert_eq!(
+            encode_string(chain.into_plain_codec(), INPUT).unwrap(),
+            ROT13_OF_BASE64_INPUT
+        );
     }
 
     // ----
@@ -807,17 +942,20 @@ mod tests {
         // A 1-byte staging buffer forces `first` and `second` to
         // hand off one byte at a time internally.
         let chain = Chain::new(rot13(), rot13(), vec![0u8; 1]).unwrap();
-        assert_eq!(encode_string(chain, INPUT).unwrap(), INPUT);
+        assert_eq!(
+            encode_string(chain.into_plain_codec(), INPUT).unwrap(),
+            INPUT
+        );
     }
 
     #[test]
     fn tiny_output_buffer_forces_partial_progress() {
         let mut chain = Chain::new(rot13(), rot13(), vec![0u8; 8]).unwrap();
         let mut out = [0u8; 1];
-        let outcome = chain.process(INPUT.as_bytes(), &mut out).unwrap();
+        let outcome = chain.process_bounded(INPUT.as_bytes(), &mut out).unwrap();
         // 8-byte staging caps `first` at 8 bytes consumed, even though
         // `output` only fits 1 of those through `second`.
-        assert_eq!(outcome, Progress::OutputFilled { consumed: 8 });
+        assert_eq!(outcome, BoundaryAwareProgress::OutputFilled { consumed: 8 });
         assert_eq!(out[0], INPUT.as_bytes()[0]);
     }
 
@@ -828,10 +966,10 @@ mod tests {
         // later.
         let mut chain = Chain::new(rot13(), rot13(), vec![0u8; 64]).unwrap();
         let mut out = [0u8; 64];
-        let outcome = chain.process(INPUT.as_bytes(), &mut out).unwrap();
+        let outcome = chain.process_bounded(INPUT.as_bytes(), &mut out).unwrap();
         assert_eq!(
             outcome,
-            Progress::InputConsumed {
+            BoundaryAwareProgress::InputConsumed {
                 written: INPUT.len()
             }
         );
@@ -892,8 +1030,8 @@ mod tests {
         let expected = encode_string(rot13(), INPUT).unwrap();
         let mut chain = Chain::new(Hoarder::default(), rot13(), vec![0u8; 4]).unwrap();
         let mut out = [0u8; 64];
-        let outcome = chain.process(INPUT.as_bytes(), &mut out).unwrap();
-        assert_eq!(outcome, Progress::InputConsumed { written: 0 });
+        let outcome = chain.process_bounded(INPUT.as_bytes(), &mut out).unwrap();
+        assert_eq!(outcome, BoundaryAwareProgress::InputConsumed { written: 0 });
         let drain = chain.finish(&mut out).unwrap();
         assert_eq!(
             drain,
@@ -911,8 +1049,8 @@ mod tests {
         let expected = encode_string(rot13(), INPUT).unwrap();
         let mut chain = Chain::new(rot13(), Hoarder::default(), vec![0u8; 64]).unwrap();
         let mut out = [0u8; 64];
-        let outcome = chain.process(INPUT.as_bytes(), &mut out).unwrap();
-        assert_eq!(outcome, Progress::InputConsumed { written: 0 });
+        let outcome = chain.process_bounded(INPUT.as_bytes(), &mut out).unwrap();
+        assert_eq!(outcome, BoundaryAwareProgress::InputConsumed { written: 0 });
         let drain = chain.finish(&mut out).unwrap();
         assert_eq!(
             drain,
@@ -956,8 +1094,10 @@ mod tests {
         .unwrap();
         let mut output = [0u8; 8];
 
-        let outcome = chain.process(INPUT.as_bytes(), &mut output).unwrap();
-        assert_eq!(outcome, Progress::InputConsumed { written: 0 });
+        let outcome = chain
+            .process_bounded(INPUT.as_bytes(), &mut output)
+            .unwrap();
+        assert_eq!(outcome, BoundaryAwareProgress::InputConsumed { written: 0 });
 
         let mut small_output = [0u8; 1];
         let mut outer_finish_calls = 0;
@@ -993,7 +1133,7 @@ mod tests {
             consumed: 0,
             written: 0,
         };
-        assert_eq!(chain.process(b"b", &mut output), Err(after_finish));
+        assert_eq!(chain.process_bounded(b"b", &mut output), Err(after_finish));
         assert_eq!(chain.flush(&mut output), Err(after_finish));
     }
 
@@ -1095,8 +1235,8 @@ mod tests {
 
         // `first` holds one 'X' for each input byte.
         let mut output = [0u8; 8];
-        let outcome = chain.process(b"ab", &mut output).unwrap();
-        assert_eq!(outcome, Progress::InputConsumed { written: 0 });
+        let outcome = chain.process_bounded(b"ab", &mut output).unwrap();
+        assert_eq!(outcome, BoundaryAwareProgress::InputConsumed { written: 0 });
         assert_eq!(flush_one_byte_at_a_time(&mut chain), b"XX");
 
         let (first, _second, _staging) = chain.into_parts();
@@ -1134,7 +1274,7 @@ mod tests {
         // indices out of bounds. Validation turns it into a
         // byte count claim error instead.
         let chain = Chain::new(rot13(), Overclaimer, vec![0u8; 8]).unwrap();
-        match encode_string(chain, INPUT).unwrap_err() {
+        match encode_string(chain.into_plain_codec(), INPUT).unwrap_err() {
             EncodeError::Stream(StreamError {
                 kind: StreamErrorKind::Codec(error),
                 ..
@@ -1199,7 +1339,7 @@ mod tests {
         let mut output = [0u8; 8];
 
         let mut chain = Chain::new(FailsWithOverclaim, identity(), vec![0u8; 4]).unwrap();
-        let error = chain.process(b"abc", &mut output).unwrap_err();
+        let error = chain.process_bounded(b"abc", &mut output).unwrap_err();
         assert_eq!(error, violation);
 
         let mut chain = Chain::new(FailsWithOverclaim, identity(), vec![0u8; 4]).unwrap();
@@ -1214,7 +1354,7 @@ mod tests {
         // `first` moves the 3 input bytes to staging. So the chain
         // reports them as consumed, but `second` writes nothing.
         let mut chain = Chain::new(identity(), FailsWithOverclaim, vec![0u8; 4]).unwrap();
-        let error = chain.process(b"abc", &mut output).unwrap_err();
+        let error = chain.process_bounded(b"abc", &mut output).unwrap_err();
         assert_eq!(
             error,
             Error {
@@ -1585,7 +1725,7 @@ mod tests {
         .unwrap();
         let mut output = [0; 8];
 
-        let error = chain.process(b"abc", &mut output).unwrap_err();
+        let error = chain.process_bounded(b"abc", &mut output).unwrap_err();
         assert_eq!(
             error,
             Error {
@@ -1600,7 +1740,7 @@ mod tests {
         // The chain latched the error. It does not offer `bc` to
         // `second` again.
         assert_eq!(
-            chain.process(b"", &mut output),
+            chain.process_bounded(b"", &mut output),
             Err(Error {
                 kind: crate::ErrorKind::CorruptStream,
                 codec_subcode: 0,
@@ -1634,20 +1774,20 @@ mod tests {
 
         let first = FailsAtByte::corrupt_at(b'!');
         let mut chain = Chain::new(first, identity(), vec![0; 8]).unwrap();
-        let _ = chain.process(b"ab!", &mut output);
+        let _ = chain.process_bounded(b"ab!", &mut output);
         assert_eq!(chain.failures(), (Some(from_first), None));
 
         let second = FailsAtByte::distinct_subcode_at(b'!');
         let mut chain = Chain::new(identity(), second, vec![0; 8]).unwrap();
-        let _ = chain.process(b"ab!", &mut output);
+        let _ = chain.process_bounded(b"ab!", &mut output);
         assert_eq!(chain.failures(), (None, Some(from_second)));
 
         let first = FailsAtByte::corrupt_at(b'!');
         let second = FailsAtByte::distinct_subcode_at(b'b');
         let mut chain = Chain::new(first, second, vec![0; 8]).unwrap();
-        let _ = chain.process(b"abc!", &mut output);
+        let _ = chain.process_bounded(b"abc!", &mut output);
         assert_eq!(chain.failures(), (Some(from_first), Some(from_second)));
-        let _ = chain.process(b"abc!", &mut output);
+        let _ = chain.process_bounded(b"abc!", &mut output);
         assert_eq!(chain.failures(), (Some(from_first), Some(from_second)));
     }
 
@@ -1684,8 +1824,8 @@ mod tests {
         // output. So nothing is pending, and `flush` needs no room.
         let mut chain = Chain::new(identity(), DropEverything, vec![0u8; 16]).unwrap();
         assert_eq!(
-            chain.process(b"abc", &mut []),
-            Ok(Progress::InputConsumed { written: 0 })
+            chain.process_bounded(b"abc", &mut []),
+            Ok(BoundaryAwareProgress::InputConsumed { written: 0 })
         );
         assert_eq!(chain.flush(&mut []), Ok(DrainProgress::Done { written: 0 }));
     }
@@ -1711,8 +1851,8 @@ mod tests {
         // `output`. A chain with `DropEverything` as `first` must too.
         let mut chain = Chain::new(DropEverything, identity(), vec![0u8; 16]).unwrap();
         assert_eq!(
-            chain.process(b"abc", &mut []),
-            Ok(Progress::InputConsumed { written: 0 })
+            chain.process_bounded(b"abc", &mut []),
+            Ok(BoundaryAwareProgress::InputConsumed { written: 0 })
         );
     }
 
@@ -1724,8 +1864,8 @@ mod tests {
         // chain must consume the input.
         let mut chain = Chain::new(identity(), DropEverything, vec![0u8; 16]).unwrap();
         assert_eq!(
-            chain.process(b"abc", &mut []),
-            Ok(Progress::InputConsumed { written: 0 })
+            chain.process_bounded(b"abc", &mut []),
+            Ok(BoundaryAwareProgress::InputConsumed { written: 0 })
         );
     }
 
@@ -1843,12 +1983,15 @@ mod tests {
         let mut chain = Chain::new(identity(), FailsOnFirstCall::default(), vec![0u8; 16]).unwrap();
         let mut output = [0u8; 8];
 
-        let error = chain.process(b"abc", &mut output).unwrap_err();
+        let error = chain.process_bounded(b"abc", &mut output).unwrap_err();
         assert_eq!(error.kind, ErrorKind::CorruptStream);
 
         // `second` did not take the 3 bytes in `staging`. A chain
         // without the latch offers them to `second` again.
-        assert_eq!(chain.process(b"", &mut output), Err(repeated_error()));
+        assert_eq!(
+            chain.process_bounded(b"", &mut output),
+            Err(repeated_error())
+        );
         let (_first, second, _staging) = chain.into_parts();
         assert_eq!(second.calls, 1, "second must not run after its error");
     }
@@ -1877,5 +2020,216 @@ mod tests {
         assert_eq!(chain.finish(&mut output), Err(repeated_error()));
         let (_first, second, _staging) = chain.into_parts();
         assert_eq!(second.calls, 1, "second must not run after its error");
+    }
+
+    // ----
+    // Boundary of `first`
+    // ----
+
+    /// `first` stops at "|" and passes the bytes before it unchanged.
+    fn ends_at_bar() -> EndsAtBar<Identity> {
+        EndsAtBar::default()
+    }
+
+    /// The error for a call of `process_bounded` after a boundary.
+    fn after_boundary() -> Error {
+        Error {
+            kind: ErrorKind::ContractViolation,
+            codec_subcode: Error::SUBCODE_AFTER_BOUNDARY,
+            consumed: 0,
+            written: 0,
+        }
+    }
+
+    #[test]
+    fn boundary_of_first_is_reported_at_once() {
+        let mut chain = Chain::new(ends_at_bar(), Hoarder::default(), vec![0u8; 16]).unwrap();
+        let mut output = [0u8; 16];
+
+        // "ab" stays in `staging`. The chain does not drain it.
+        assert_eq!(
+            chain.process_bounded(b"ab|cd", &mut output),
+            Ok(BoundaryAwareProgress::Boundary {
+                consumed: 3,
+                written: 0
+            })
+        );
+
+        // `finish` sends "ab" through `second` and finishes both codecs.
+        assert_eq!(
+            chain.finish(&mut output),
+            Ok(DrainProgress::Done { written: 2 })
+        );
+        assert_eq!(&output[..2], b"ab");
+        assert_eq!(chain.get_ref().0.finish_calls, 1);
+    }
+
+    #[test]
+    fn boundary_counts_include_earlier_passes() {
+        // With a one-byte `staging`, the chain makes one pass for each
+        // byte. "a" and "b" reach `output` before `first` finds "|".
+        let mut chain = Chain::new(ends_at_bar(), identity(), vec![0u8; 1]).unwrap();
+        let mut output = [0u8; 16];
+
+        assert_eq!(
+            chain.process_bounded(b"abc|d", &mut output),
+            Ok(BoundaryAwareProgress::Boundary {
+                consumed: 4,
+                written: 2
+            })
+        );
+        assert_eq!(&output[..2], b"ab");
+
+        assert_eq!(
+            chain.finish(&mut output),
+            Ok(DrainProgress::Done { written: 1 })
+        );
+        assert_eq!(&output[..1], b"c");
+    }
+
+    #[test]
+    fn boundary_is_reported_when_output_is_full() {
+        let mut chain = Chain::new(ends_at_bar(), identity(), vec![0u8; 16]).unwrap();
+
+        // With a full `output`, `first` still runs and finds "|".
+        assert_eq!(
+            chain.process_bounded(b"ab|", &mut []),
+            Ok(BoundaryAwareProgress::Boundary {
+                consumed: 3,
+                written: 0
+            })
+        );
+
+        let mut output = [0u8; 16];
+        assert_eq!(
+            chain.finish(&mut output),
+            Ok(DrainProgress::Done { written: 2 })
+        );
+        assert_eq!(&output[..2], b"ab");
+    }
+
+    #[test]
+    fn finish_after_boundary_writes_the_held_output_of_first() {
+        let first = EndsAtBar {
+            inner: HoldsOutput {
+                per_input: 1,
+                trailer: b"TAIL",
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut chain = Chain::new(first, identity(), vec![0u8; 16]).unwrap();
+        let mut output = [0u8; 16];
+
+        assert_eq!(
+            chain.process_bounded(b"ab|", &mut output),
+            Ok(BoundaryAwareProgress::Boundary {
+                consumed: 3,
+                written: 0
+            })
+        );
+        assert_eq!(
+            chain.finish(&mut output),
+            Ok(DrainProgress::Done { written: 6 })
+        );
+        assert_eq!(&output[..6], b"XXTAIL");
+    }
+
+    #[test]
+    fn process_after_boundary_is_a_contract_violation() {
+        let mut chain = Chain::new(ends_at_bar(), identity(), vec![0u8; 16]).unwrap();
+        let mut output = [0u8; 16];
+        chain.process_bounded(b"ab|", &mut output).unwrap();
+
+        assert_eq!(
+            chain.process_bounded(b"cd", &mut output),
+            Err(after_boundary())
+        );
+
+        // "cd" did not reach `first`. `finish` still works.
+        assert_eq!(
+            chain.finish(&mut output),
+            Ok(DrainProgress::Done { written: 2 })
+        );
+        assert_eq!(&output[..2], b"ab");
+    }
+
+    #[test]
+    fn flush_after_boundary_works() {
+        let mut chain = Chain::new(ends_at_bar(), identity(), vec![0u8; 16]).unwrap();
+        let mut output = [0u8; 16];
+        chain.process_bounded(b"ab|", &mut output).unwrap();
+
+        assert_eq!(
+            chain.flush(&mut output),
+            Ok(DrainProgress::Done { written: 2 })
+        );
+        assert_eq!(&output[..2], b"ab");
+
+        assert_eq!(
+            chain.finish(&mut output),
+            Ok(DrainProgress::Done { written: 0 })
+        );
+        assert_eq!(chain.get_ref().0.finish_calls, 1);
+    }
+
+    #[test]
+    fn stream_to_stream_stops_at_a_boundary_of_first() {
+        let first = EndsAtBar {
+            inner: rot13(),
+            ..Default::default()
+        };
+        let chain = Chain::new(first, rot13(), vec![0u8; 16]).unwrap();
+        let mut input = SliceSource::new(b"ab|cd");
+        let mut output = VecSink::new(Vec::new());
+
+        let counts = stream_to_stream(&mut input, chain, &mut output).unwrap();
+
+        // "cd" stays in the source.
+        assert_eq!(
+            counts,
+            TransferCounts {
+                consumed: 3,
+                written: 2
+            }
+        );
+        assert_eq!(input.consumed(), 3);
+        assert_eq!(output.into_inner(), b"ab");
+    }
+
+    // ----
+    // Lending and boxing
+    // ----
+
+    #[test]
+    fn stream_to_stream_takes_a_lent_chain() {
+        let first = EndsAtBar {
+            inner: rot13(),
+            ..Default::default()
+        };
+        let mut chain = Chain::new(first, rot13(), vec![0u8; 16]).unwrap();
+        let mut input = SliceSource::new(b"ab|cd");
+        let mut output = VecSink::new(Vec::new());
+
+        stream_to_stream(&mut input, &mut chain, &mut output).unwrap();
+
+        // The caller still has the chain and can look into it.
+        assert_eq!(chain.get_ref().0.finish_calls, 1);
+        assert_eq!(output.into_inner(), b"ab");
+    }
+
+    #[test]
+    fn stream_to_stream_takes_a_boxed_chain() {
+        let first = EndsAtBar {
+            inner: rot13(),
+            ..Default::default()
+        };
+        let chain = Box::new(Chain::new(first, rot13(), vec![0u8; 16]).unwrap());
+        let mut input = SliceSource::new(b"ab|cd");
+        let mut output = VecSink::new(Vec::new());
+
+        stream_to_stream(&mut input, chain, &mut output).unwrap();
+
+        assert_eq!(output.into_inner(), b"ab");
     }
 }

@@ -4,8 +4,8 @@
 
 use crate::step::{boundary_aware_step, finish_step, flush_step, FinishPhase};
 use crate::{
-    BoundaryAwareCodec, BoundaryAwareProgress, DrainProgress, Error, ErrorKind, Sink, Source,
-    TransferCounts,
+    BoundaryAwareCodec, BoundaryAwareProgress, DrainCodec, DrainProgress, Error, ErrorKind, Sink,
+    Source, TransferCounts,
 };
 
 /// Why the drive stopped before the end of the stream. See
@@ -216,112 +216,6 @@ impl<C: BoundaryAwareCodec> Pump<C> {
         self.codec
     }
 
-    /// Whether `finish` has reported `Done`.
-    pub(crate) fn is_done(&self) -> bool {
-        self.finish_phase.is_finished()
-    }
-
-    /// Whether `finish_to` was called.
-    pub(crate) fn is_finishing(&self) -> bool {
-        !self.finish_phase.is_open()
-    }
-
-    /// The latched codec error, if any. See [`Self::failed`].
-    ///
-    /// The counts are zero: they describe the call that returns the
-    /// error, and that call moves no bytes.
-    pub(crate) fn failure(&self) -> Option<Error> {
-        self.failed.map(|(kind, codec_subcode)| Error {
-            kind,
-            codec_subcode,
-            consumed: 0,
-            written: 0,
-        })
-    }
-
-    /// The bytes that the pump moved since its creation. See [`Self::total`].
-    pub fn total(&self) -> TransferCounts {
-        self.total
-    }
-
-    /// An error of the pump, with the bytes that the pump moved in its
-    /// life.
-    pub(crate) fn drive_error<EI, EO>(&self, kind: DriveErrorKind<EI, EO>) -> DriveError<EI, EO> {
-        DriveError::new(kind, self.total)
-    }
-
-    fn count_consumed(&mut self, amount: usize) {
-        self.total.consumed = self.total.consumed.wrapping_add(amount);
-    }
-
-    fn count_written(&mut self, amount: usize) {
-        self.total.written = self.total.written.wrapping_add(amount);
-    }
-
-    /// Commit `amount` bytes to `output`, and count the bytes that it
-    /// sent. If the commit fails, count the bytes that it sent before
-    /// the error, and keep the rest as pending.
-    fn commit_to<EI, O: Sink>(
-        &mut self,
-        output: &mut O,
-        amount: usize,
-    ) -> Result<(), DriveError<EI, O::Error>> {
-        match output.commit(amount) {
-            Ok(()) => {
-                self.count_written(amount);
-                self.pending = 0;
-                Ok(())
-            }
-            Err(failed) => {
-                debug_assert!(
-                    failed.committed < amount,
-                    "a failed commit({amount}) reports {} bytes sent; it must be less",
-                    failed.committed
-                );
-                let sent = failed.committed.min(amount);
-                self.count_written(sent);
-                self.pending = amount - sent;
-                Err(self.drive_error(DriveErrorKind::Sink(failed.error)))
-            }
-        }
-    }
-
-    /// Send the bytes that a failed commit did not send. The sink still
-    /// offers them, so this must happen before the next `spare`.
-    fn send_pending<EI, O: Sink>(
-        &mut self,
-        output: &mut O,
-    ) -> Result<(), DriveError<EI, O::Error>> {
-        if self.pending > 0 {
-            self.commit_to(output, self.pending)?;
-        }
-        Ok(())
-    }
-
-    /// Return the latched codec error, if any, before a call to the
-    /// codec.
-    fn check_not_failed<EI, EO>(&self) -> Result<(), DriveError<EI, EO>> {
-        match self.failure() {
-            Some(error) => Err(self.drive_error(DriveErrorKind::Codec(error))),
-            None => Ok(()),
-        }
-    }
-
-    /// Fail if `finish_to` was called. The error is not latched.
-    fn check_open<EI, EO>(&self) -> Result<(), DriveError<EI, EO>> {
-        self.finish_phase
-            .check_open()
-            .map_err(|error| self.drive_error(DriveErrorKind::Codec(error)))
-    }
-
-    /// Latch a codec error. Later calls return it and do not call the
-    /// codec. Each place that receives a codec error must call this
-    /// before it does anything that can fail. Source and sink errors
-    /// are not latched: they can be temporary.
-    fn latch_failure(&mut self, error: &Error) {
-        self.failed = Some((error.kind, error.codec_subcode));
-    }
-
     /// Drive the codec by repeatedly pulling chunks from `input` and
     /// pushing processed bytes into `output`, until the codec reaches
     /// its stream end or either endpoint runs out of room or data.
@@ -472,6 +366,116 @@ impl<C: BoundaryAwareCodec> Pump<C> {
         } else {
             PumpTransfer::Progressed
         })
+    }
+}
+
+// The drain methods need only `DrainCodec`, so that
+// `pump_flush` and `pump_finish` do not require more.
+impl<C: DrainCodec> Pump<C> {
+    /// Whether `finish` has reported `Done`.
+    pub(crate) fn is_done(&self) -> bool {
+        self.finish_phase.is_finished()
+    }
+
+    /// Whether `finish_to` was called.
+    pub(crate) fn is_finishing(&self) -> bool {
+        !self.finish_phase.is_open()
+    }
+
+    /// The latched codec error, if any. See [`Self::failed`].
+    ///
+    /// The counts are zero: they describe the call that returns the
+    /// error, and that call moves no bytes.
+    pub(crate) fn failure(&self) -> Option<Error> {
+        self.failed.map(|(kind, codec_subcode)| Error {
+            kind,
+            codec_subcode,
+            consumed: 0,
+            written: 0,
+        })
+    }
+
+    /// The bytes that the pump moved since its creation. See [`Self::total`].
+    pub fn total(&self) -> TransferCounts {
+        self.total
+    }
+
+    /// An error of the pump, with the bytes that the pump moved in its
+    /// life.
+    pub(crate) fn drive_error<EI, EO>(&self, kind: DriveErrorKind<EI, EO>) -> DriveError<EI, EO> {
+        DriveError::new(kind, self.total)
+    }
+
+    fn count_consumed(&mut self, amount: usize) {
+        self.total.consumed = self.total.consumed.wrapping_add(amount);
+    }
+
+    fn count_written(&mut self, amount: usize) {
+        self.total.written = self.total.written.wrapping_add(amount);
+    }
+
+    /// Commit `amount` bytes to `output`, and count the bytes that it
+    /// sent. If the commit fails, count the bytes that it sent before
+    /// the error, and keep the rest as pending.
+    fn commit_to<EI, O: Sink>(
+        &mut self,
+        output: &mut O,
+        amount: usize,
+    ) -> Result<(), DriveError<EI, O::Error>> {
+        match output.commit(amount) {
+            Ok(()) => {
+                self.count_written(amount);
+                self.pending = 0;
+                Ok(())
+            }
+            Err(failed) => {
+                debug_assert!(
+                    failed.committed < amount,
+                    "a failed commit({amount}) reports {} bytes sent; it must be less",
+                    failed.committed
+                );
+                let sent = failed.committed.min(amount);
+                self.count_written(sent);
+                self.pending = amount - sent;
+                Err(self.drive_error(DriveErrorKind::Sink(failed.error)))
+            }
+        }
+    }
+
+    /// Send the bytes that a failed commit did not send. The sink still
+    /// offers them, so this must happen before the next `spare`.
+    fn send_pending<EI, O: Sink>(
+        &mut self,
+        output: &mut O,
+    ) -> Result<(), DriveError<EI, O::Error>> {
+        if self.pending > 0 {
+            self.commit_to(output, self.pending)?;
+        }
+        Ok(())
+    }
+
+    /// Return the latched codec error, if any, before a call to the
+    /// codec.
+    fn check_not_failed<EI, EO>(&self) -> Result<(), DriveError<EI, EO>> {
+        match self.failure() {
+            Some(error) => Err(self.drive_error(DriveErrorKind::Codec(error))),
+            None => Ok(()),
+        }
+    }
+
+    /// Fail if `finish_to` was called. The error is not latched.
+    fn check_open<EI, EO>(&self) -> Result<(), DriveError<EI, EO>> {
+        self.finish_phase
+            .check_open()
+            .map_err(|error| self.drive_error(DriveErrorKind::Codec(error)))
+    }
+
+    /// Latch a codec error. Later calls return it and do not call the
+    /// codec. Each place that receives a codec error must call this
+    /// before it does anything that can fail. Source and sink errors
+    /// are not latched: they can be temporary.
+    fn latch_failure(&mut self, error: &Error) {
+        self.failed = Some((error.kind, error.codec_subcode));
     }
 
     /// Flush the codec into `output`. The codec decides how much of its

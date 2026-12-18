@@ -160,24 +160,19 @@ The crate cannot provide a `BoundaryAwareCodec` impl for `&mut C`. It
 would conflict with the blanket impl that makes every `Codec` a
 `BoundaryAwareCodec`.
 
-For a concrete `BoundaryAwareCodec` type, add this forwarding impl to
-your crate:
+For a concrete `BoundaryAwareCodec` type, call the macro
+`forward_boundary_aware!` in your crate:
 
 ```rust
-impl BoundaryAwareCodec for &mut MyBoundaryAwareCodec {
-    fn process_bounded(
-        &mut self,
-        input: &[u8],
-        output: &mut [u8],
-    ) -> Result<BoundaryAwareProgress, Error> {
-        (**self).process_bounded(input, output)
-    }
-}
+rust_codecs_core::forward_boundary_aware!(MyBoundaryAwareCodec);
 ```
+
+The macro adds the impls for `&mut MyBoundaryAwareCodec` and, with
+the feature `alloc`, for `Box<MyBoundaryAwareCodec>`.
 
 If you forget the impl, the compiler error can mislead you. It says
 that `Codec` is not implemented for `MyBoundaryAwareCodec`. Do not
-implement `Codec`. Add the forwarding impl instead.
+implement `Codec`. Call the macro instead.
 
 ## Reporting errors
 
