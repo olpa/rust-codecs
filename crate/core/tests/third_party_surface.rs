@@ -104,20 +104,12 @@ impl BoundaryAwareCodec for DummyBoundaryCodec {
     }
 }
 
-/// Lets a caller lend `DummyBoundaryCodec` as `&mut`. The crate gives
-/// `&mut C` a `Codec` impl, but it cannot give `&mut C` a
-/// `BoundaryAwareCodec` impl, because of the blanket impl. So the
-/// author of a `BoundaryAwareCodec`-only type writes this forwarding
-/// impl. The `DrainCodec` part comes from the crate.
-impl BoundaryAwareCodec for &mut DummyBoundaryCodec {
-    fn process_bounded(
-        &mut self,
-        input: &[u8],
-        output: &mut [u8],
-    ) -> Result<BoundaryAwareProgress, Error> {
-        (**self).process_bounded(input, output)
-    }
-}
+// Lets a caller lend `DummyBoundaryCodec` as `&mut` or box it. The
+// crate cannot give `&mut C` a `BoundaryAwareCodec` impl for all types,
+// because of the blanket impl. So the author of a
+// `BoundaryAwareCodec`-only type calls this macro. The `DrainCodec`
+// part comes from the crate.
+rust_codecs_core::forward_boundary_aware!(DummyBoundaryCodec);
 
 /// A `Read`-shaped wrapper. It proxies to `Pump` through
 /// `shared_io::boundary_aware_pump_read`, the same way

@@ -11,7 +11,6 @@ use ::compcol::{
     Status as CompcolStatus,
 };
 
-use crate::protocol::forward_boundary_aware;
 use crate::step::FinishPhase;
 use crate::{
     BoundaryAwareCodec, BoundaryAwareProgress, DrainCodec, DrainProgress, Error, ErrorKind,
@@ -487,7 +486,7 @@ impl<I, K: CompcolKind<I>> BoundaryAwareCodec for CompcolAsBoundaryAwareCodec<I,
 
 // Lets a `&mut` adapter and a boxed adapter stand in anywhere a
 // `BoundaryAwareCodec` is expected, so the caller keeps the adapter.
-forward_boundary_aware!([I, K: CompcolKind<I>] CompcolAsBoundaryAwareCodec<I, K>);
+crate::forward_boundary_aware!([I, K: CompcolKind<I>] CompcolAsBoundaryAwareCodec<I, K>);
 
 // ----
 // Encoder and decoder aliases

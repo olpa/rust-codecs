@@ -225,6 +225,13 @@ pub use protocol::{
     TransferCounts,
 };
 
+// Items for the expansion of the exported macros. Not public API.
+#[doc(hidden)]
+pub mod __private {
+    #[cfg(feature = "alloc")]
+    pub use alloc::boxed::Box;
+}
+
 mod step;
 
 mod stream;

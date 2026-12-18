@@ -1,7 +1,6 @@
 //! [`Chain`]: compose two codecs into one codec.
 
 use crate::boundary_as_codec::BoundaryAwareCodecAsCodec;
-use crate::protocol::forward_boundary_aware;
 use crate::step::{boundary_aware_step, codec_step, finish_step, flush_step};
 use crate::{
     BoundaryAwareCodec, BoundaryAwareProgress, Codec, DrainCodec, DrainProgress, EmptyBufferError,
@@ -844,7 +843,7 @@ impl<A: BoundaryAwareCodec, B: Codec, S: AsMut<[u8]>> BoundaryAwareCodec for Cha
 
 // Lets a `&mut Chain` and a `Box<Chain>` stand in anywhere a
 // `BoundaryAwareCodec` is expected, so the caller keeps the chain.
-forward_boundary_aware!([A: BoundaryAwareCodec, B: Codec, S: AsMut<[u8]>] Chain<A, B, S>);
+crate::forward_boundary_aware!([A: BoundaryAwareCodec, B: Codec, S: AsMut<[u8]>] Chain<A, B, S>);
 
 #[cfg(all(test, feature = "alloc", feature = "base64"))]
 mod tests {
