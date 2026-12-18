@@ -5,7 +5,8 @@ output byte streams. The core is `no_std`-compatible. It runs
 incrementally and does not allocate.
 
 - It introduces the `Source` and `Sink` abstractions for I/O
-  backends, and the `Codec` trait for byte rewriting.
+  backends, and the `Codec`/`BoundaryAwareCodec` traits for byte
+  rewriting.
 - Its entry points are `stream_to_stream` and
   `encode_str`/`encode_string`.
 - It bundles the `identity` and `rot13` codecs. It also bundles
