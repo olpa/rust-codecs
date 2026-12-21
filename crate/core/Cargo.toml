@@ -16,7 +16,7 @@ encoding_rs = { version = "0.8.44", default-features = false, optional = true }
 
 [features]
 default = ["std"]
-alloc = ["compcol?/alloc"]
+alloc = ["compcol?/alloc", "embedded-io?/alloc"]
 std = ["alloc"]
 rot13 = []
 base64 = ["dep:base64"]

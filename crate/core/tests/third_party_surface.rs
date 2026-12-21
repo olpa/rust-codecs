@@ -486,3 +486,26 @@ fn a_source_and_a_sink_can_be_boxed() {
     black_box(writer.write(DUMMY).unwrap());
     black_box(writer.finish().unwrap());
 }
+
+#[cfg(all(feature = "alloc", feature = "embedded-io"))]
+#[test]
+fn the_embedded_io_backend_accepts_boxed_readers_and_writers() {
+    use rust_codecs_core::sources_and_sinks::embedded_io::{
+        BufReadSource, EmbeddedSink, EmbeddedSource,
+    };
+
+    let mut out = [0u8; DUMMY.len()];
+
+    let boxed: Box<dyn embedded_io::Read<Error = Infallible>> = Box::new(DUMMY);
+    let mut source = EmbeddedSource::new(boxed, [0u8; DUMMY.len()]).unwrap();
+    black_box(source.chunk().unwrap());
+
+    let boxed: Box<dyn embedded_io::BufRead<Error = Infallible>> = Box::new(DUMMY);
+    let mut source = BufReadSource::new(boxed);
+    black_box(source.chunk().unwrap());
+
+    let boxed: Box<dyn embedded_io::Write<Error = embedded_io::SliceWriteError> + '_> =
+        Box::new(&mut out[..]);
+    let mut sink = EmbeddedSink::new(boxed, [0u8; DUMMY.len()]).unwrap();
+    black_box(sink.spare().unwrap());
+}
