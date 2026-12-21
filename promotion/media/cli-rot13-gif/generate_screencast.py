@@ -113,7 +113,7 @@ def run_screencast():
 
         # --- Left pane: show prompt and command being "typed" ---
         left_prompt = "$ "
-        left_cmd = f"cli --writers rot13 --no-buffering > example.pipe"
+        left_cmd = f"cli --writers rot13 --buffering char > example.pipe"
 
         left_row = 1
         left_col = 1
@@ -177,7 +177,7 @@ def run_screencast():
 
         print("Starting rot13 CLI process (writing to pipe)...")
         cli_process = subprocess.Popen(
-            [CLI_PATH, "--writers", "rot13", "--no-buffering"],
+            [CLI_PATH, "--writers", "rot13", "--buffering", "char"],
             stdin=subprocess.PIPE,
             stdout=open(str(pipe_path), 'wb', buffering=0),
             stderr=subprocess.PIPE,
