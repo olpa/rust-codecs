@@ -1,6 +1,5 @@
 //! Concrete [`Codec`](crate::Codec) implementations, one per feature.
 
-pub mod boundary_as_codec;
 pub mod identity;
 
 #[cfg(any(feature = "rot13", test))]

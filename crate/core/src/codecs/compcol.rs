@@ -506,7 +506,7 @@ crate::forward_boundary_aware!([I, K: CompcolKind<I>] CompcolAsBoundaryAwareCode
 /// ```
 ///
 /// To get a plain [`Codec`](crate::Codec), wrap `codec` in
-/// [`BoundaryAwareCodecAsCodec`](crate::boundary_as_codec::BoundaryAwareCodecAsCodec).
+/// [`BoundaryAwareCodecAsCodec`](crate::BoundaryAwareCodecAsCodec).
 pub type CompcolEncoderAsBoundaryAwareCodec<E> = CompcolAsBoundaryAwareCodec<E, Encoding>;
 
 impl<E> CompcolEncoderAsBoundaryAwareCodec<E> {
@@ -540,7 +540,7 @@ impl<E> CompcolEncoderAsBoundaryAwareCodec<E> {
 /// ```
 ///
 /// To get a plain [`Codec`](crate::Codec), wrap `codec` in
-/// [`BoundaryAwareCodecAsCodec`](crate::boundary_as_codec::BoundaryAwareCodecAsCodec).
+/// [`BoundaryAwareCodecAsCodec`](crate::BoundaryAwareCodecAsCodec).
 /// Warning: many compcol formats, such as zlib and brotli, mark the
 /// end of the stream in the data. The decoder reports a boundary at
 /// this mark, even when no data follows it. To use such a decoder as a

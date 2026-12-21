@@ -1,7 +1,7 @@
 //! [`Chain`]: compose two codecs into one codec.
 
-use crate::boundary_as_codec::BoundaryAwareCodecAsCodec;
 use crate::step::{boundary_aware_step, codec_step, finish_step, flush_step};
+use crate::BoundaryAwareCodecAsCodec;
 use crate::{
     BoundaryAwareCodec, BoundaryAwareProgress, Codec, DrainCodec, DrainProgress, EmptyBufferError,
     Error, ErrorKind, TransferCounts,

@@ -240,6 +240,9 @@ pub use stream::{stream_to_stream, DriveError, DriveErrorKind, Pump};
 mod chain;
 pub use chain::Chain;
 
+mod boundary_as_codec;
+pub use boundary_as_codec::BoundaryAwareCodecAsCodec;
+
 pub mod sources_and_sinks;
 #[cfg(feature = "alloc")]
 #[cfg_attr(docsrs, doc(cfg(feature = "alloc")))]

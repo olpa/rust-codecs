@@ -13,7 +13,6 @@
 
 use std::io::{self, BufRead, Read, Write};
 
-use rust_codecs_core::boundary_as_codec::BoundaryAwareCodecAsCodec;
 use rust_codecs_core::compcol::{
     CompcolDecoderAsBoundaryAwareCodec, CompcolEncoderAsBoundaryAwareCodec, FlushMode,
 };
@@ -22,8 +21,8 @@ use rust_codecs_core::sources_and_sinks::std_io::{
     BufReadCodecReader, BufReadSource, CodecWriter, StdSink,
 };
 use rust_codecs_core::{
-    stream_to_stream, BoundaryAwareCodec, BoundaryAwareProgress, Chain, Codec, DrainCodec,
-    DrainProgress, Error, ErrorKind, Progress,
+    stream_to_stream, BoundaryAwareCodec, BoundaryAwareCodecAsCodec, BoundaryAwareProgress, Chain,
+    Codec, DrainCodec, DrainProgress, Error, ErrorKind, Progress,
 };
 
 /// Staging buffer size for each link in a `--readers`/`--writers` chain.
