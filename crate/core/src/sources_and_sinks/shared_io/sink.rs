@@ -46,6 +46,10 @@ impl<W: EintrWrite, S: AsMut<[u8]>> ScratchSink<W, S> {
         &self.inner
     }
 
+    /// A mutable reference to the writer, to configure it.
+    ///
+    /// Do not write to the writer. The sink can contain bytes that must
+    /// go first.
     pub fn get_mut(&mut self) -> &mut W {
         &mut self.inner
     }

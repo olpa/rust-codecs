@@ -207,6 +207,11 @@ impl<C: BoundaryAwareCodec> Pump<C> {
         &self.codec
     }
 
+    /// A mutable reference to the codec, to configure it.
+    ///
+    /// Do not call `process`, `process_bounded`, `flush` or `finish`. Do
+    /// not replace the codec. The pump keeps its own record of the codec
+    /// state.
     pub fn get_mut(&mut self) -> &mut C {
         &mut self.codec
     }

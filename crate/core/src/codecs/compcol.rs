@@ -271,12 +271,13 @@ impl<I, K> CompcolAsBoundaryAwareCodec<I, K> {
         &self.inner
     }
 
-    /// The inner compcol codec, mutable.
+    /// A mutable reference to the inner compcol codec, to configure it,
+    /// for example to set a dictionary.
     ///
-    /// Use this method only to configure the codec, for example to set
-    /// a dictionary, a limit, or a parameter.
-    ///
-    /// Do not call the methods that process data.
+    /// Do not call `encode`, `decode`, `flush`, `finish` or `reset`. Do
+    /// not replace the codec. The adapter keeps its own record of the
+    /// codec state. To start a new stream, call
+    /// [`reset`](Self::reset) of the adapter.
     pub fn get_mut(&mut self) -> &mut I {
         &mut self.inner
     }

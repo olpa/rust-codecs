@@ -37,7 +37,10 @@ impl<C> BoundaryAwareCodecAsCodec<C> {
         &self.inner
     }
 
-    /// The inner codec, mutable.
+    /// A mutable reference to the codec, to configure it.
+    ///
+    /// Do not call `process_bounded`, `flush` or `finish`. Do not replace
+    /// the codec. The adapter keeps its own record of the codec state.
     pub fn get_mut(&mut self) -> &mut C {
         &mut self.inner
     }
