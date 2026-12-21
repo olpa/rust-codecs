@@ -326,7 +326,7 @@ Test harness for chaining codecs: folds --readers into one Chain and
 the writers, to stdout.
 
 Usage:
-  cargo run -p cli -- [--engine copy|stream] [--no-buffering] [--readers CODEC...] [--writers CODEC...]
+  cargo run -p cli -- [--engine copy|stream] [--buffering full|chunk|char] [--readers CODEC...] [--writers CODEC...]
   cargo run -p cli -- --list
 
 Codecs: {names}
@@ -361,12 +361,19 @@ an interactive pipe (e.g. a terminal). A codec that holds bytes back,
 for example base64 with an incomplete group, can still delay its
 output until more input arrives.
 
---no-buffering makes the tool interactive per character: on a terminal it
-turns off line buffering (echo stays on), so each key press goes through the
-codecs and appears on stdout at once, and it flushes stdout after every
-write. The terminal is restored on exit and on Ctrl-C. Ctrl-D still ends
-the input (it is translated to EOF), so codecs that hold bytes back
-(base64) emit their tail then.
+--buffering selects when output reaches stdout:
+  full   collects the output and writes it in large blocks. Use it for
+         pipes and files.
+  chunk  (default) flushes stdout after each write of the chain. Output
+         that the codecs produced appears at once, also when it has no
+         newline (base64, json-enc). The terminal still sends input
+         line by line.
+  char   does the same as chunk and also turns off line buffering on a
+         terminal (echo stays on). Each key press goes through the codecs
+         at once. The terminal is restored on exit and on Ctrl-C. Ctrl-D
+         still ends the input (it is translated to EOF).
+In all modes, a codec that holds bytes back (base64 with an incomplete
+group) writes them only when more input arrives or at the end of input.
 
 Reader codecs apply in the order listed (first listed runs on the raw
 bytes first). Writer codecs also apply in the order listed (first
@@ -411,20 +418,31 @@ enum Engine {
     Stream,
 }
 
+/// When output reaches stdout, and how the terminal sends input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Buffering {
+    /// Stdout in a `BufWriter`: large writes, a flush at the end.
+    Full,
+    /// Flush stdout after each write of the chain.
+    Chunk,
+    /// `Chunk`, and the terminal sends each key press at once.
+    Char,
+}
+
 /// Parsed command line.
 #[derive(Debug)]
 struct Args {
     engine: Engine,
     readers: Vec<String>,
     writers: Vec<String>,
-    /// `--no-buffering`: eager, per-character passthrough.
-    no_buffering: bool,
+    /// `--buffering`: when output reaches stdout.
+    buffering: Buffering,
 }
 
 fn parse_args(args: impl Iterator<Item = String>) -> Result<Args, String> {
     let mut mode = Mode::None;
     let mut engine = Engine::Copy;
-    let mut no_buffering = false;
+    let mut buffering = Buffering::Chunk;
     let mut readers = Vec::new();
     let mut writers = Vec::new();
     let mut args = args.peekable();
@@ -444,7 +462,21 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Args, String> {
                     }
                 };
             }
-            "--no-buffering" => no_buffering = true,
+            "--buffering" => {
+                let value = args.next().ok_or_else(|| {
+                    "--buffering requires a value (full, chunk or char)".to_string()
+                })?;
+                buffering = match value.as_str() {
+                    "full" => Buffering::Full,
+                    "chunk" => Buffering::Chunk,
+                    "char" => Buffering::Char,
+                    other => {
+                        return Err(format!(
+                            "unknown buffering {other:?} (expected full, chunk or char)"
+                        ))
+                    }
+                };
+            }
             "--readers" => mode = Mode::Readers,
             "--writers" => mode = Mode::Writers,
             _ => match mode {
@@ -462,7 +494,7 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Args, String> {
         engine,
         readers,
         writers,
-        no_buffering,
+        buffering,
     })
 }
 
@@ -560,22 +592,30 @@ fn run(args: impl Iterator<Item = String>) -> Result<(), String> {
         engine,
         readers,
         writers,
-        no_buffering,
+        buffering,
     } = parse_args(args)?;
     let input = io::stdin().lock();
-    if no_buffering {
-        // Keep the guard alive until the end of `run`: it restores the tty.
-        let tty = eager_tty::EagerTty::enable();
-        let output = FlushEachWrite(io::stdout());
-        if tty.is_some() {
-            // In non-canonical mode Ctrl-D is a plain 0x04 byte, so
-            // translate it to EOF here.
-            drive(engine, &readers, &writers, EofOnCtrlD::new(input), output)
-        } else {
+    match buffering {
+        Buffering::Full => {
+            let output = io::BufWriter::new(io::stdout());
             drive(engine, &readers, &writers, input, output)
         }
-    } else {
-        drive(engine, &readers, &writers, input, io::stdout())
+        Buffering::Chunk => {
+            let output = FlushEachWrite(io::stdout());
+            drive(engine, &readers, &writers, input, output)
+        }
+        Buffering::Char => {
+            // Keep the guard alive until the end of `run`: it restores the tty.
+            let tty = eager_tty::EagerTty::enable();
+            let output = FlushEachWrite(io::stdout());
+            if tty.is_some() {
+                // In non-canonical mode Ctrl-D is a plain 0x04 byte, so
+                // translate it to EOF here.
+                drive(engine, &readers, &writers, EofOnCtrlD::new(input), output)
+            } else {
+                drive(engine, &readers, &writers, input, output)
+            }
+        }
     }
 }
 
@@ -800,7 +840,9 @@ mod tests {
     use rust_codecs_core::sources_and_sinks::vec::{VecSink, VecSource};
     use rust_codecs_core::stream_to_stream;
 
-    use super::{all_codec_names, compose, make_codec, parse_args, run_io, run_io_stream, Engine};
+    use super::{
+        all_codec_names, compose, make_codec, parse_args, run_io, run_io_stream, Buffering, Engine,
+    };
 
     fn collect(codec: impl rust_codecs_core::Codec, bytes: &[u8]) -> Vec<u8> {
         let mut input = VecSource::new(bytes.to_vec());
@@ -870,17 +912,32 @@ mod tests {
         assert_eq!(a.engine, Engine::Stream);
         assert_eq!(a.readers, names(&["rot13"]));
         assert!(a.writers.is_empty());
-        assert!(!a.no_buffering);
+        assert_eq!(a.buffering, Buffering::Chunk);
 
         let a = parse_args(names(&["--readers", "rot13"]).into_iter()).unwrap();
         assert_eq!(a.engine, Engine::Copy);
     }
 
     #[test]
-    fn parse_args_reads_no_buffering_flag() {
-        let a = parse_args(names(&["--no-buffering", "--writers", "rot13"]).into_iter()).unwrap();
-        assert!(a.no_buffering);
-        assert_eq!(a.writers, names(&["rot13"]));
+    fn parse_args_reads_buffering_flag() {
+        for (value, expected) in [
+            ("full", Buffering::Full),
+            ("chunk", Buffering::Chunk),
+            ("char", Buffering::Char),
+        ] {
+            let a = parse_args(names(&["--buffering", value, "--writers", "rot13"]).into_iter())
+                .unwrap();
+            assert_eq!(a.buffering, expected);
+            assert_eq!(a.writers, names(&["rot13"]));
+        }
+    }
+
+    #[test]
+    fn parse_args_rejects_unknown_buffering() {
+        let err = parse_args(names(&["--buffering", "bogus"]).into_iter()).unwrap_err();
+        assert!(err.contains("bogus"));
+        let err = parse_args(names(&["--buffering"]).into_iter()).unwrap_err();
+        assert!(err.contains("requires a value"));
     }
 
     #[test]
