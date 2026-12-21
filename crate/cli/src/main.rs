@@ -13,7 +13,6 @@
 
 use std::io::{self, BufRead, Read, Write};
 
-use rust_codecs_core::boundary_as_codec::BoundaryAwareCodecAsCodec;
 use rust_codecs_core::compcol::{
     CompcolDecoderAsBoundaryAwareCodec, CompcolEncoderAsBoundaryAwareCodec, FlushMode,
 };
@@ -22,8 +21,8 @@ use rust_codecs_core::sources_and_sinks::std_io::{
     BufReadCodecReader, BufReadSource, CodecWriter, StdSink,
 };
 use rust_codecs_core::{
-    stream_to_stream, BoundaryAwareCodec, BoundaryAwareProgress, Chain, Codec, DrainCodec,
-    DrainProgress, Error, ErrorKind, Progress,
+    stream_to_stream, BoundaryAwareCodec, BoundaryAwareCodecAsCodec, BoundaryAwareProgress, Chain,
+    Codec, DrainCodec, DrainProgress, Error, ErrorKind, Progress,
 };
 
 /// Staging buffer size for each link in a `--readers`/`--writers` chain.
@@ -277,10 +276,7 @@ fn make_encoding_codec(name: &str) -> Option<Box<dyn Codec>> {
         if encoding.output_encoding() != encoding {
             return None;
         }
-        return Some(Box::new(FromUtf8AsCodec::new(
-            encoding.new_encoder(),
-            mode,
-        )));
+        return Some(Box::new(FromUtf8AsCodec::new(encoding.new_encoder(), mode)));
     }
     if let Some(label) = name.strip_suffix(ENCODING_DEC) {
         let encoding = encoding_rs::Encoding::for_label(label.as_bytes())?;
@@ -1124,7 +1120,10 @@ mod tests {
             )
         };
         assert!(run("encoding:utf-8-dec:fatal").is_err());
-        assert_eq!(run("encoding:utf-8-dec").unwrap(), "ok\u{FFFD}ok".as_bytes());
+        assert_eq!(
+            run("encoding:utf-8-dec").unwrap(),
+            "ok\u{FFFD}ok".as_bytes()
+        );
         assert_eq!(
             run("encoding:utf-8-dec:replace").unwrap(),
             "ok\u{FFFD}ok".as_bytes()

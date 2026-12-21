@@ -10,7 +10,7 @@ use crate::{
 /// Use this adapter when you need a [`Codec`] and you know that the
 /// input has no boundary. Otherwise, `process` returns an error of the
 /// kind [`ErrorKind::ContractViolation`] with the subcode
-/// [`SUBCODE_UNEXPECTED_BOUNDARY`].
+/// [`Error::SUBCODE_UNEXPECTED_BOUNDARY`].
 ///
 /// After the boundary, each later call of `process` returns the same
 /// error, with `consumed` and `written` zero. It does not call the
@@ -37,7 +37,10 @@ impl<C> BoundaryAwareCodecAsCodec<C> {
         &self.inner
     }
 
-    /// The inner codec, mutable.
+    /// A mutable reference to the codec, to configure it.
+    ///
+    /// Do not call `process_bounded`, `flush` or `finish`. Do not replace
+    /// the codec. The adapter keeps its own record of the codec state.
     pub fn get_mut(&mut self) -> &mut C {
         &mut self.inner
     }
@@ -82,15 +85,11 @@ impl<C: BoundaryAwareCodec> Codec for BoundaryAwareCodecAsCodec<C> {
 fn unexpected_boundary(consumed: usize, written: usize) -> Error {
     Error {
         kind: ErrorKind::ContractViolation,
-        codec_subcode: SUBCODE_UNEXPECTED_BOUNDARY,
+        codec_subcode: Error::SUBCODE_UNEXPECTED_BOUNDARY,
         consumed,
         written,
     }
 }
-
-/// The subcode for a boundary from the inner codec of
-/// [`BoundaryAwareCodecAsCodec`].
-pub const SUBCODE_UNEXPECTED_BOUNDARY: usize = 0x200;
 
 #[cfg(test)]
 mod tests {
@@ -132,7 +131,7 @@ mod tests {
         let mut out = [0u8; 8];
         let err = codec.process(b"x", &mut out).unwrap_err();
         assert_eq!(err.kind, ErrorKind::ContractViolation);
-        assert_eq!(err.codec_subcode, SUBCODE_UNEXPECTED_BOUNDARY);
+        assert_eq!(err.codec_subcode, Error::SUBCODE_UNEXPECTED_BOUNDARY);
         assert_eq!(err.consumed, 1);
         assert_eq!(err.written, 2);
     }

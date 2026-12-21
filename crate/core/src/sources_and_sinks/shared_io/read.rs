@@ -22,7 +22,7 @@ use crate::{BoundaryAwareCodec, DriveError, DriveErrorKind, Source};
 /// return `Err` after it read bytes, and POSIX `read(2)` works the
 /// same way. `Pump` latches the error, so every later call returns
 /// it.
-pub fn boundary_aware_pump_read<I: Source, C: BoundaryAwareCodec>(
+pub fn boundary_aware_pump_read<I: Source + ?Sized, C: BoundaryAwareCodec>(
     pump: &mut Pump<C>,
     input: &mut I,
     buf: &mut [u8],
@@ -46,7 +46,7 @@ pub fn boundary_aware_pump_read<I: Source, C: BoundaryAwareCodec>(
 
 /// The body of [`boundary_aware_pump_read`], without the deferred
 /// codec error.
-fn read_into<I: Source, C: BoundaryAwareCodec>(
+fn read_into<I: Source + ?Sized, C: BoundaryAwareCodec>(
     pump: &mut Pump<C>,
     input: &mut I,
     output: &mut SliceSink<'_>,

@@ -364,6 +364,62 @@ impl<C: Codec + ?Sized> Codec for Box<C> {
     }
 }
 
+// Lets a `&mut S` stand in anywhere a `Source` or a `Sink` is
+// expected, so the caller keeps the source or the sink.
+impl<S: Source + ?Sized> Source for &mut S {
+    type Error = S::Error;
+
+    fn chunk(&mut self) -> Result<Option<&[u8]>, Self::Error> {
+        (**self).chunk()
+    }
+
+    fn consume(&mut self, amount: usize) {
+        (**self).consume(amount);
+    }
+}
+
+impl<S: Sink + ?Sized> Sink for &mut S {
+    type Error = S::Error;
+
+    fn spare(&mut self) -> Result<Option<&mut [u8]>, Self::Error> {
+        (**self).spare()
+    }
+
+    fn commit(&mut self, amount: usize) -> Result<(), CommitError<Self::Error>> {
+        (**self).commit(amount)
+    }
+}
+
+// Lets a `Box<dyn Source>` or a `Box<dyn Sink>` stand in anywhere a
+// `Source` or a `Sink` is expected.
+#[cfg(feature = "alloc")]
+#[cfg_attr(docsrs, doc(cfg(feature = "alloc")))]
+impl<S: Source + ?Sized> Source for Box<S> {
+    type Error = S::Error;
+
+    fn chunk(&mut self) -> Result<Option<&[u8]>, Self::Error> {
+        (**self).chunk()
+    }
+
+    fn consume(&mut self, amount: usize) {
+        (**self).consume(amount);
+    }
+}
+
+#[cfg(feature = "alloc")]
+#[cfg_attr(docsrs, doc(cfg(feature = "alloc")))]
+impl<S: Sink + ?Sized> Sink for Box<S> {
+    type Error = S::Error;
+
+    fn spare(&mut self) -> Result<Option<&mut [u8]>, Self::Error> {
+        (**self).spare()
+    }
+
+    fn commit(&mut self, amount: usize) -> Result<(), CommitError<Self::Error>> {
+        (**self).commit(amount)
+    }
+}
+
 /// Implement [`BoundaryAwareCodec`] for `&mut T` and `Box<T>`.
 ///
 /// Use this macro for a type `T` with its own `BoundaryAwareCodec`
@@ -518,15 +574,16 @@ pub struct Error {
 }
 
 impl Error {
-    /// The codec reported byte counts exceeding the buffers it was
-    /// given. The error's `consumed`/`written` can't be trusted, so
-    /// validation (such as [`Progress::validated`]) zeroes them.
-    pub(crate) const SUBCODE_BYTE_COUNT_CLAIM: usize = 0xFFF2;
+    /// The codec reported more bytes than the buffers can hold.
+    pub const SUBCODE_BYTE_COUNT_CLAIM: usize = 0xFFF2;
     /// The codec was called after `finish`, but it does not allow this.
-    pub(crate) const SUBCODE_AFTER_FINISH: usize = 0xFFF3;
+    pub const SUBCODE_AFTER_FINISH: usize = 0xFFF3;
     /// The codec reported a boundary. Then it was called with input
     /// again, but it does not allow this.
-    pub(crate) const SUBCODE_AFTER_BOUNDARY: usize = 0xFFF4;
+    pub const SUBCODE_AFTER_BOUNDARY: usize = 0xFFF4;
+    /// The inner codec of [`BoundaryAwareCodecAsCodec`](crate::BoundaryAwareCodecAsCodec)
+    /// reported a boundary.
+    pub const SUBCODE_UNEXPECTED_BOUNDARY: usize = 0xFFF5;
 
     /// The [`Progress::validated`] counterpart for a failing call.
     pub fn validated(self, input_len: usize, output_len: usize) -> Result<Self, Self> {

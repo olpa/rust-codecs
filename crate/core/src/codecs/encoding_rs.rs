@@ -1071,6 +1071,12 @@ impl ToUtf8AsCodec {
         &self.0.inner.decoder
     }
 
+    // `ToUtf8AsCodec` and `FromUtf8AsCodec` have no `get_mut` method. Do
+    // not add one. Each `&mut` method of `encoding_rs::Decoder` and
+    // `encoding_rs::Encoder` decodes or encodes. If outside code calls
+    // such a method, the state of the adapter becomes wrong: the staged
+    // bytes, the partial unit and the phase. No check finds this error.
+
     /// The inner decoder, by value. The adapter loses the output that it
     /// did not write yet.
     pub fn into_inner(self) -> Decoder {
@@ -1256,6 +1262,8 @@ impl FromUtf8AsCodec {
     pub fn get_ref(&self) -> &Encoder {
         &self.0.inner.encoder
     }
+
+    // Do not add `get_mut`. See the comment in `ToUtf8AsCodec`.
 
     /// The inner encoder, by value. The adapter loses the output that it
     /// did not write yet, and a partial character.

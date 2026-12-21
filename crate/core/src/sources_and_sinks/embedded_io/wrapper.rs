@@ -109,6 +109,10 @@ impl<R: Read, C: BoundaryAwareCodec, S: AsMut<[u8]>> CodecReader<R, C, S> {
         self.input.get_ref()
     }
 
+    /// A mutable reference to the reader, to configure it.
+    ///
+    /// Do not read from the reader. The scratch buffer can contain bytes
+    /// that are earlier in the input.
     pub fn get_mut(&mut self) -> &mut R {
         self.input.get_mut()
     }
@@ -117,6 +121,10 @@ impl<R: Read, C: BoundaryAwareCodec, S: AsMut<[u8]>> CodecReader<R, C, S> {
         self.pump.get_ref()
     }
 
+    /// A mutable reference to the codec, to configure it.
+    ///
+    /// Do not call `process_bounded`, `flush` or `finish`. Do not replace
+    /// the codec. The reader keeps its own record of the codec state.
     pub fn codec_mut(&mut self) -> &mut C {
         self.pump.get_mut()
     }
@@ -194,6 +202,10 @@ impl<R: BufRead, C: BoundaryAwareCodec> BufReadCodecReader<R, C> {
         self.pump.get_ref()
     }
 
+    /// A mutable reference to the codec, to configure it.
+    ///
+    /// Do not call `process_bounded`, `flush` or `finish`. Do not replace
+    /// the codec. The reader keeps its own record of the codec state.
     pub fn codec_mut(&mut self) -> &mut C {
         self.pump.get_mut()
     }
@@ -251,6 +263,10 @@ impl<W: Write, C: Codec, S: AsMut<[u8]>> CodecWriter<W, C, S> {
         self.output.get_ref()
     }
 
+    /// A mutable reference to the writer, to configure it.
+    ///
+    /// Do not write to the writer. The sink or the codec can contain
+    /// bytes that must go first.
     pub fn get_mut(&mut self) -> &mut W {
         self.output.get_mut()
     }
@@ -259,6 +275,10 @@ impl<W: Write, C: Codec, S: AsMut<[u8]>> CodecWriter<W, C, S> {
         self.pump.get_ref()
     }
 
+    /// A mutable reference to the codec, to configure it.
+    ///
+    /// Do not call `process`, `flush` or `finish`. Do not replace
+    /// the codec. The writer keeps its own record of the codec state.
     pub fn codec_mut(&mut self) -> &mut C {
         self.pump.get_mut()
     }

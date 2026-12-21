@@ -48,6 +48,17 @@ impl<'a> SliceSink<'a> {
     pub fn written(&self) -> usize {
         self.pos
     }
+
+    /// Return the written bytes.
+    pub fn get_ref(&self) -> &[u8] {
+        &self.bytes[..self.pos]
+    }
+
+    /// Return the written bytes, with the lifetime of the buffer.
+    pub fn into_inner(self) -> &'a mut [u8] {
+        let Self { bytes, pos } = self;
+        &mut bytes[..pos]
+    }
 }
 
 impl Sink for SliceSink<'_> {
@@ -88,5 +99,15 @@ mod tests {
         sink.commit(3).unwrap();
         // pos == len here: must be None, not Some(&mut []).
         assert!(sink.spare().unwrap().is_none());
+    }
+
+    #[test]
+    fn sink_gives_back_only_the_written_bytes() {
+        let mut buf = [0u8; 4];
+        let mut sink = SliceSink::new(&mut buf);
+        sink.spare().unwrap().unwrap()[..2].copy_from_slice(&[7, 8]);
+        sink.commit(2).unwrap();
+        assert_eq!(sink.get_ref(), &[7, 8]);
+        assert_eq!(sink.into_inner(), &mut [7, 8]);
     }
 }

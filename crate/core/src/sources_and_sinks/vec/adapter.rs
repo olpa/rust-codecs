@@ -23,6 +23,11 @@ impl VecSource {
         Self { inner, pos: 0 }
     }
 
+    /// The number of bytes that the caller consumed.
+    pub fn consumed(&self) -> usize {
+        self.pos
+    }
+
     pub fn get_ref(&self) -> &Vec<u8> {
         &self.inner
     }
@@ -177,6 +182,14 @@ mod tests {
         src.consume(3);
         // pos == len here: must be None, not Some(&[]).
         assert_eq!(src.chunk().unwrap(), None);
+    }
+
+    #[test]
+    fn source_counts_the_consumed_bytes() {
+        let mut src = VecSource::new(alloc::vec![1, 2, 3]);
+        assert_eq!(src.consumed(), 0);
+        src.consume(2);
+        assert_eq!(src.consumed(), 2);
     }
 
     #[test]

@@ -44,6 +44,10 @@ impl<R: Read, S: AsMut<[u8]>> EmbeddedSource<R, S> {
         &self.0.get_ref().0
     }
 
+    /// A mutable reference to the reader, to configure it.
+    ///
+    /// Do not read from the reader. The scratch buffer can contain bytes
+    /// that are earlier in the input.
     pub fn get_mut(&mut self) -> &mut R {
         &mut self.0.get_mut().0
     }
@@ -211,6 +215,10 @@ impl<W: Write, S: AsMut<[u8]>> EmbeddedSink<W, S> {
         &self.0.get_ref().0
     }
 
+    /// A mutable reference to the writer, to configure it.
+    ///
+    /// Do not write to the writer. The sink can contain bytes that must
+    /// go first.
     pub fn get_mut(&mut self) -> &mut W {
         &mut self.0.get_mut().0
     }

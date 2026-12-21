@@ -41,6 +41,10 @@ impl<R: EintrRead, S: AsMut<[u8]>> ScratchSource<R, S> {
         &self.inner
     }
 
+    /// A mutable reference to the reader, to configure it.
+    ///
+    /// Do not read from the reader. The scratch buffer can contain bytes
+    /// that are earlier in the input.
     pub fn get_mut(&mut self) -> &mut R {
         &mut self.inner
     }

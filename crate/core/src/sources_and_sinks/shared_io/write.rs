@@ -29,7 +29,7 @@ use crate::{Codec, DrainCodec, DriveError, DriveErrorKind, Sink};
 ///
 /// After [`pump_finish`], the function takes no bytes. It returns
 /// `DriveErrorKind::Codec` with the kind `ErrorKind::ContractViolation`.
-pub fn pump_write<O: Sink, C: Codec>(
+pub fn pump_write<O: Sink + ?Sized, C: Codec>(
     pump: &mut Pump<C>,
     output: &mut O,
     buf: &[u8],
@@ -81,7 +81,7 @@ pub fn pump_write<O: Sink, C: Codec>(
 ///   `DriveErrorKind::Codec` with the kind `ErrorKind::ContractViolation`.
 /// - The function returns all errors from `pump` and from `output`
 ///   without change.
-pub fn pump_flush<O: Sink, C: DrainCodec>(
+pub fn pump_flush<O: Sink + ?Sized, C: DrainCodec>(
     pump: &mut Pump<C>,
     output: &mut O,
 ) -> Result<(), DriveError<Infallible, O::Error>> {
@@ -105,7 +105,7 @@ pub fn pump_flush<O: Sink, C: DrainCodec>(
 ///   returns `DriveErrorKind::SinkExhausted`.
 /// - The function returns all errors from `pump` and from `output`
 ///   without change.
-pub fn pump_finish<O: Sink, C: DrainCodec>(
+pub fn pump_finish<O: Sink + ?Sized, C: DrainCodec>(
     pump: &mut Pump<C>,
     output: &mut O,
 ) -> Result<(), DriveError<Infallible, O::Error>> {

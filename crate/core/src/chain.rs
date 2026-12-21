@@ -1,7 +1,7 @@
 //! [`Chain`]: compose two codecs into one codec.
 
-use crate::boundary_as_codec::BoundaryAwareCodecAsCodec;
 use crate::step::{boundary_aware_step, codec_step, finish_step, flush_step};
+use crate::BoundaryAwareCodecAsCodec;
 use crate::{
     BoundaryAwareCodec, BoundaryAwareProgress, Codec, DrainCodec, DrainProgress, EmptyBufferError,
     Error, ErrorKind, TransferCounts,
@@ -201,17 +201,12 @@ impl<A: BoundaryAwareCodec, B: Codec, S: AsMut<[u8]>> Chain<A, B, S> {
         (&self.first, &self.second)
     }
 
-    /// Get mutable references to the two codecs, as `(first, second)`.
+    /// Mutable references to the two codecs, as `(first, second)`, to
+    /// configure them.
     ///
-    /// Use this method to read or change the state of a codec. For
-    /// example, set a counter to zero, or change a setting between
-    /// two records.
-    ///
-    /// Do not call `process`, `process_bounded`, `flush` or `finish` of
-    /// the codecs. Do not replace a codec. The chain keeps its own
-    /// state: the staged bytes, and a record that `first` finished,
-    /// ended or failed. If you do these things, this state is not
-    /// correct for the codecs.
+    /// Do not call `process`, `process_bounded`, `flush` or `finish`. Do
+    /// not replace a codec. The chain keeps its own record of the codec
+    /// state.
     pub fn get_mut(&mut self) -> (&mut A, &mut B) {
         (&mut self.first, &mut self.second)
     }
