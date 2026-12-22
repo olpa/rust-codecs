@@ -46,7 +46,7 @@ use ::encoding_rs::{CoderResult, Decoder, DecoderResult, Encoder, EncoderResult,
 #[cfg(test)]
 use crate::atomic_unit_carry::error;
 use crate::atomic_unit_carry::{
-    split_utf8, AtomicUnitCarry, AtomicUnitConverter, ConvertStep, ConvertStop, Staged, Tail,
+    split_utf8, AtomicUnitCarry, AtomicUnitConverter, ConvertStep, ConvertStop, Tail,
 };
 use crate::{Codec, DrainCodec, DrainProgress, Error, ErrorKind, Progress};
 
@@ -104,20 +104,15 @@ pub const SUBCODE_INCOMPLETE_UTF8: usize = 4;
 
 /// The size of the staging buffer.
 ///
-/// If an output unit does not fit into `output`, the adapter writes it
-/// into the staging buffer first. One step of the inner codec must fit
+/// If an output unit does not fit into `output`, the carry writes it
+/// into the staging buffer first. One step of the converter must fit
 /// into this buffer.
 ///
 /// The worst case is an encoder in [`ErrorMode::Replace`]: it needs
 /// room for a numeric character reference (10 bytes) and a character
 /// (4 bytes for GB18030), and ISO-2022-JP adds an escape sequence
-/// (3 bytes).
-///
-/// The size makes the staging buffer exactly 64 bytes, for aesthetics.
-const STAGING_LEN: usize = 64 - 2 * size_of::<usize>();
-
-// See `STAGING_LEN`.
-const _: () = assert!(size_of::<Staged<STAGING_LEN>>() == 64);
+/// (3 bytes). That is 17 bytes. The size has room to spare.
+const STAGING_LEN: usize = 48;
 
 /// The longest UTF-8 character, in bytes. The partial unit is an
 /// incomplete UTF-8 character, so it always fits.

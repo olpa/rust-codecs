@@ -198,13 +198,20 @@
 //! staging buffer. One byte fits into the output. The output is full,
 //! so "b" is not consumed. Call 3 gets "b" again. It first writes the
 //! staged FA, then converts "b".
-
-// The module is ready for all codecs with atomic units, but each
-// feature uses only a part of it.
-#![cfg_attr(
-    not(all(feature = "base64", feature = "json", feature = "encoding_rs")),
-    allow(dead_code)
-)]
+//!
+//! # Errors of the carry
+//!
+//! The carry checks what the converter reports. If a check fails, the
+//! carry reports [`ErrorKind::ContractViolation`] with one of these
+//! subcodes:
+//!
+//! - [`Error::SUBCODE_BYTE_COUNT_CLAIM`]: the converter reported more
+//!   bytes than it got.
+//! - A subcode from 0x101 to 0x1FF: see the `SUBCODE_*` constants of
+//!   this module.
+//!
+//! A converter must not report `ContractViolation` with a subcode from
+//! 0x101 to 0x1FF. The carry reserves this range.
 
 use crate::step::FinishPhase;
 use crate::{DrainProgress, Error, ErrorKind, Progress, TransferCounts};
@@ -215,17 +222,17 @@ use crate::{DrainProgress, Error, ErrorKind, Progress, TransferCounts};
 
 /// The converter wrote no more into the staging buffer than fits
 /// into the output, but it still reported that the output is full.
-pub(crate) const SUBCODE_NO_PROGRESS: usize = 0x101;
+pub const SUBCODE_NO_PROGRESS: usize = 0x101;
 /// The converter reported the end of input, but it did not read all
 /// of the input.
-pub(crate) const SUBCODE_INPUT_LEFT: usize = 0x102;
+pub const SUBCODE_INPUT_LEFT: usize = 0x102;
 /// The converter stopped at a position inside a UTF-8 character.
-pub(crate) const SUBCODE_NOT_CHAR_BOUNDARY: usize = 0x103;
+pub const SUBCODE_NOT_CHAR_BOUNDARY: usize = 0x103;
 /// At the end of the stream, the final output of the converter did
 /// not fit into the empty staging buffer.
-pub(crate) const SUBCODE_END_TOO_LONG: usize = 0x104;
+pub const SUBCODE_END_TOO_LONG: usize = 0x104;
 /// An incomplete unit does not fit into the partial unit buffer.
-pub(crate) const SUBCODE_PARTIAL_TOO_LONG: usize = 0x105;
+pub const SUBCODE_PARTIAL_TOO_LONG: usize = 0x105;
 
 pub(crate) fn error(
     kind: ErrorKind,
@@ -260,7 +267,7 @@ fn shift_error(e: Error, consumed: usize, written: usize) -> Error {
 ///
 /// `N` must hold the largest output of one converter step.
 #[derive(Debug, Clone)]
-pub(crate) struct Staged<const N: usize> {
+struct Staged<const N: usize> {
     buf: [u8; N],
     pos: usize,
     end: usize,
@@ -305,7 +312,7 @@ impl<const N: usize> Staged<N> {
 ///
 /// `N` must hold the longest input unit.
 #[derive(Debug, Clone)]
-pub(crate) struct PartialUnit<const N: usize> {
+struct PartialUnit<const N: usize> {
     buf: [u8; N],
     len: usize,
 }
@@ -340,7 +347,7 @@ impl<const N: usize> PartialUnit<N> {
 // ----
 
 /// Why one call of the converter stopped.
-pub(crate) enum ConvertStop {
+pub enum ConvertStop {
     /// The converter read all of its input.
     InputEmpty,
     /// The next output unit does not fit into the rest of the output.
@@ -353,13 +360,15 @@ pub(crate) enum ConvertStop {
 }
 
 /// The result of one call of the converter.
-pub(crate) struct ConvertStep {
-    pub(crate) stop: ConvertStop,
-    pub(crate) counts: TransferCounts,
+pub struct ConvertStep {
+    stop: ConvertStop,
+    counts: TransferCounts,
 }
 
 impl ConvertStep {
-    pub(crate) fn new(stop: ConvertStop, consumed: usize, written: usize) -> Self {
+    /// A step that stopped for `stop`, after `consumed` input bytes and
+    /// `written` output bytes.
+    pub fn new(stop: ConvertStop, consumed: usize, written: usize) -> Self {
         Self {
             stop,
             counts: TransferCounts { consumed, written },
@@ -367,23 +376,18 @@ impl ConvertStep {
     }
 
     /// A step that read all `consumed` bytes of its input.
-    pub(crate) fn input_empty(consumed: usize, written: usize) -> Self {
+    pub fn input_empty(consumed: usize, written: usize) -> Self {
         Self::new(ConvertStop::InputEmpty, consumed, written)
     }
 
     /// A step that stopped before the next output unit.
-    pub(crate) fn next_does_not_fit(consumed: usize, written: usize) -> Self {
+    pub fn next_does_not_fit(consumed: usize, written: usize) -> Self {
         Self::new(ConvertStop::NextDoesNotFit, consumed, written)
     }
 
     /// A step that found an error after `consumed` and `written`
     /// bytes.
-    pub(crate) fn failed(
-        kind: ErrorKind,
-        codec_subcode: usize,
-        consumed: usize,
-        written: usize,
-    ) -> Self {
+    pub fn failed(kind: ErrorKind, codec_subcode: usize, consumed: usize, written: usize) -> Self {
         Self::new(
             ConvertStop::Failed {
                 kind,
@@ -405,11 +409,25 @@ impl ConvertStep {
 }
 
 /// The input of a converter: bytes, or UTF-8 text.
-pub(crate) trait Input {
+///
+/// The trait is sealed: only `[u8]` and `str` implement it.
+pub trait Input: sealed::Sealed {
+    /// The length in bytes.
     fn len(&self) -> usize;
+
+    /// True if the input has no bytes.
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
 
     /// The input from `offset`. `None` if `offset` is not a valid start.
     fn tail(&self, offset: usize) -> Option<&Self>;
+}
+
+mod sealed {
+    pub trait Sealed {}
+    impl Sealed for [u8] {}
+    impl Sealed for str {}
 }
 
 impl Input for [u8] {
@@ -435,7 +453,7 @@ impl Input for str {
 
 /// The bytes after the input that the converter can read. See
 /// [`AtomicUnitConverter::split`].
-pub(crate) enum Tail<'a> {
+pub enum Tail<'a> {
     /// No bytes are left.
     Empty,
     /// The bytes are the start of an input unit. The input ends before
@@ -451,7 +469,7 @@ pub(crate) enum Tail<'a> {
 /// The converter does not need to accept any split. The carry calls it
 /// only with whole input units, and gives it an output with room for
 /// the next output unit, or the staging buffer.
-pub(crate) trait AtomicUnitConverter {
+pub trait AtomicUnitConverter {
     /// What the converter reads.
     type Input: Input + ?Sized + 'static;
 
@@ -488,8 +506,7 @@ pub(crate) trait AtomicUnitConverter {
 /// Split `bytes` into the longest valid UTF-8 prefix, and what comes
 /// after it. A converter with UTF-8 input can use it as
 /// [`AtomicUnitConverter::split`].
-#[cfg(any(feature = "json", feature = "encoding_rs"))]
-pub(crate) fn split_utf8(bytes: &[u8]) -> (&str, Tail<'_>) {
+pub fn split_utf8(bytes: &[u8]) -> (&str, Tail<'_>) {
     // The first chunk of `utf8_chunks` has the longest valid prefix
     // possible, then the invalid bytes after it.
     let Some(chunk) = bytes.utf8_chunks().next() else {
@@ -570,7 +587,7 @@ fn convert_into_output_and_staged<C: AtomicUnitConverter, const S: usize>(
         "convert_into_output_and_staged: `output` should not be empty"
     );
     debug_assert!(
-        input.len() > 0,
+        !input.is_empty(),
         "convert_into_output_and_staged: `input` should not be empty"
     );
     debug_assert!(
@@ -717,7 +734,7 @@ fn check_input_empty(consumed: usize, input_len: usize, written: usize) -> Resul
 /// - Between calls, a pending error has staged bytes before it, and the
 ///   phase is `Open`.
 #[derive(Debug, Clone)]
-pub(crate) struct AtomicUnitCarry<C, const P: usize, const S: usize> {
+pub struct AtomicUnitCarry<C, const P: usize, const S: usize> {
     converter: C,
     /// An incomplete unit at the end of the last input.
     partial: PartialUnit<P>,
@@ -731,7 +748,9 @@ pub(crate) struct AtomicUnitCarry<C, const P: usize, const S: usize> {
 }
 
 impl<C: AtomicUnitConverter, const P: usize, const S: usize> AtomicUnitCarry<C, P, S> {
-    pub(crate) const fn new(converter: C) -> Self {
+    /// A carry around `converter`, with no partial unit and no staged
+    /// bytes.
+    pub const fn new(converter: C) -> Self {
         Self {
             converter,
             partial: PartialUnit::new(),
@@ -742,7 +761,7 @@ impl<C: AtomicUnitConverter, const P: usize, const S: usize> AtomicUnitCarry<C, 
     }
 
     /// The converter.
-    pub(crate) fn converter(&self) -> &C {
+    pub fn converter(&self) -> &C {
         &self.converter
     }
 
@@ -751,23 +770,23 @@ impl<C: AtomicUnitConverter, const P: usize, const S: usize> AtomicUnitCarry<C, 
     /// Do not convert through it. The carry state (the partial unit,
     /// the staged bytes, the phase) then becomes wrong, and no check
     /// finds it.
-    pub(crate) fn converter_mut(&mut self) -> &mut C {
+    pub fn converter_mut(&mut self) -> &mut C {
         &mut self.converter
     }
 
     /// The converter, by value. The partial unit and the staged bytes
     /// are lost.
-    pub(crate) fn into_converter(self) -> C {
+    pub fn into_converter(self) -> C {
         self.converter
     }
 
     /// The number of bytes in the partial unit.
-    pub(crate) fn partial_len(&self) -> usize {
+    pub fn partial_len(&self) -> usize {
         self.partial.len
     }
 
     /// The number of staged bytes.
-    pub(crate) fn staged_len(&self) -> usize {
+    pub fn staged_len(&self) -> usize {
         self.staged.len()
     }
 
@@ -811,7 +830,7 @@ impl<C: AtomicUnitConverter, const P: usize, const S: usize> AtomicUnitCarry<C, 
     /// After the call, the carry can keep bytes for the next calls: the
     /// partial unit, and the staged bytes that did not fit into
     /// `output`.
-    pub(crate) fn process(&mut self, input: &[u8], output: &mut [u8]) -> Result<Progress, Error> {
+    pub fn process(&mut self, input: &[u8], output: &mut [u8]) -> Result<Progress, Error> {
         self.phase.check_open()?;
 
         //
@@ -932,7 +951,7 @@ impl<C: AtomicUnitConverter, const P: usize, const S: usize> AtomicUnitCarry<C, 
     }
 
     /// Write the staged bytes. Then report a pending error.
-    pub(crate) fn flush(&mut self, output: &mut [u8]) -> Result<DrainProgress, Error> {
+    pub fn flush(&mut self, output: &mut [u8]) -> Result<DrainProgress, Error> {
         self.phase.check_open()?;
         let DrainProgress::Done { written } = self.staged.drain(output) else {
             return Ok(DrainProgress::OutputFilled);
@@ -956,7 +975,7 @@ impl<C: AtomicUnitConverter, const P: usize, const S: usize> AtomicUnitCarry<C, 
     ///
     /// When `output` becomes full, the staged bytes stay for the next
     /// call.
-    pub(crate) fn finish(&mut self, output: &mut [u8]) -> Result<DrainProgress, Error> {
+    pub fn finish(&mut self, output: &mut [u8]) -> Result<DrainProgress, Error> {
         if self.phase.is_finished() {
             return Ok(DrainProgress::Done { written: 0 });
         }
