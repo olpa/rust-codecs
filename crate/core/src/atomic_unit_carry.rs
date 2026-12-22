@@ -740,9 +740,9 @@ fn check_input_empty(consumed: usize, input_len: usize, written: usize) -> Resul
 pub struct AtomicUnitCarry<C, const P: usize, const S: usize> {
     converter: C,
     /// An incomplete unit at the end of the last input.
-    partial: PartialUnit<P>,
+    in_partial_unit: PartialUnit<P>,
     /// Bytes that wait for room in `output`.
-    staged: Staged<S>,
+    out_staged: Staged<S>,
     /// `Open` until the converter ends its stream, then `Finishing`
     /// until `finish` reports `Done`.
     phase: FinishPhase,
@@ -756,8 +756,8 @@ impl<C: AtomicUnitConverter, const P: usize, const S: usize> AtomicUnitCarry<C, 
     pub const fn new(converter: C) -> Self {
         Self {
             converter,
-            partial: PartialUnit::new(),
-            staged: Staged::new(),
+            in_partial_unit: PartialUnit::new(),
+            out_staged: Staged::new(),
             phase: FinishPhase::Open,
             pending_error: None,
         }
@@ -784,13 +784,13 @@ impl<C: AtomicUnitConverter, const P: usize, const S: usize> AtomicUnitCarry<C, 
     }
 
     /// The number of bytes in the partial unit.
-    pub fn partial_len(&self) -> usize {
-        self.partial.len
+    pub fn in_partial_unit_len(&self) -> usize {
+        self.in_partial_unit.len
     }
 
     /// The number of staged bytes.
-    pub fn staged_len(&self) -> usize {
-        self.staged.len()
+    pub fn out_staged_len(&self) -> usize {
+        self.out_staged.len()
     }
 
     /// Report `error` after the output from before it. The counts of
@@ -801,10 +801,10 @@ impl<C: AtomicUnitConverter, const P: usize, const S: usize> AtomicUnitCarry<C, 
     /// - Otherwise, keep `error` for the next call, and return `Ok`: the
     ///   caller reports that `output` is full.
     fn report_after_staged(&mut self, error: Error, output: &mut [u8]) -> Result<(), Error> {
-        if self.staged.is_empty() {
+        if self.out_staged.is_empty() {
             return Err(error);
         }
-        match self.staged.drain(&mut output[error.written..]) {
+        match self.out_staged.drain(&mut output[error.written..]) {
             DrainProgress::Done { written } => Err(Error {
                 written: error.written + written,
                 ..error
@@ -840,8 +840,8 @@ impl<C: AtomicUnitConverter, const P: usize, const S: usize> AtomicUnitCarry<C, 
         // Write the staged bytes, then report a pending error
         //
         let mut written = 0;
-        if !self.staged.is_empty() {
-            let DrainProgress::Done { written: drained } = self.staged.drain(output) else {
+        if !self.out_staged.is_empty() {
+            let DrainProgress::Done { written: drained } = self.out_staged.drain(output) else {
                 return Ok(Progress::OutputFilled { consumed: 0 });
             };
             written = drained;
@@ -854,7 +854,7 @@ impl<C: AtomicUnitConverter, const P: usize, const S: usize> AtomicUnitCarry<C, 
         // Convert the partial unit
         //
         let mut partial_taken = 0;
-        if self.partial.len > 0 {
+        if self.in_partial_unit.len > 0 {
             let t = match self.complete_and_stage_partial_unit(input) {
                 Ok(Some(t)) => t,
                 Ok(None) => return Ok(Progress::InputConsumed { written }),
@@ -872,9 +872,9 @@ impl<C: AtomicUnitConverter, const P: usize, const S: usize> AtomicUnitCarry<C, 
         //
         // Write the staged bytes of the partial unit
         //
-        if !self.staged.is_empty() {
+        if !self.out_staged.is_empty() {
             let DrainProgress::Done { written: drained } =
-                self.staged.drain(&mut output[written..])
+                self.out_staged.drain(&mut output[written..])
             else {
                 // `output` is full, and staged bytes are left.
                 return Ok(Progress::OutputFilled {
@@ -901,7 +901,7 @@ impl<C: AtomicUnitConverter, const P: usize, const S: usize> AtomicUnitCarry<C, 
                 &mut self.converter,
                 rest,
                 &mut output[written..],
-                &mut self.staged,
+                &mut self.out_staged,
             );
             match progress {
                 Ok(Progress::InputConsumed { written: w }) => written += w,
@@ -939,7 +939,7 @@ impl<C: AtomicUnitConverter, const P: usize, const S: usize> AtomicUnitCarry<C, 
                         written,
                     ));
                 }
-                self.partial.set(bytes);
+                self.in_partial_unit.set(bytes);
                 Ok(Progress::InputConsumed { written })
             }
             // The invalid bytes count as consumed. The next call starts
@@ -956,7 +956,7 @@ impl<C: AtomicUnitConverter, const P: usize, const S: usize> AtomicUnitCarry<C, 
     /// Write the staged bytes. Then report a pending error.
     pub fn flush(&mut self, output: &mut [u8]) -> Result<DrainProgress, Error> {
         self.phase.check_open()?;
-        let DrainProgress::Done { written } = self.staged.drain(output) else {
+        let DrainProgress::Done { written } = self.out_staged.drain(output) else {
             return Ok(DrainProgress::OutputFilled);
         };
         if let Some(e) = self.pending_error.take() {
@@ -988,8 +988,8 @@ impl<C: AtomicUnitConverter, const P: usize, const S: usize> AtomicUnitCarry<C, 
             //
             // Write the staged bytes, then report a pending error
             //
-            if !self.staged.is_empty() {
-                let DrainProgress::Done { written: drained } = self.staged.drain(output) else {
+            if !self.out_staged.is_empty() {
+                let DrainProgress::Done { written: drained } = self.out_staged.drain(output) else {
                     // `output` is full, and staged bytes are left.
                     return Ok(DrainProgress::OutputFilled);
                 };
@@ -1014,9 +1014,9 @@ impl<C: AtomicUnitConverter, const P: usize, const S: usize> AtomicUnitCarry<C, 
 
         // The staged bytes are the final output of the converter, or
         // what an earlier `finish` call left.
-        if !self.staged.is_empty() {
+        if !self.out_staged.is_empty() {
             let DrainProgress::Done { written: drained } =
-                self.staged.drain(&mut output[written..])
+                self.out_staged.drain(&mut output[written..])
             else {
                 // `output` is full, and staged bytes are left.
                 return Ok(DrainProgress::OutputFilled);
@@ -1038,18 +1038,18 @@ impl<C: AtomicUnitConverter, const P: usize, const S: usize> AtomicUnitCarry<C, 
     /// tries again with no partial unit.
     fn end_converter_stream(&mut self) -> Result<(), Error> {
         debug_assert!(
-            self.staged.is_empty(),
-            "end_converter_stream: `staged` should be empty"
+            self.out_staged.is_empty(),
+            "end_converter_stream: `out_staged` should be empty"
         );
-        let partial_len = self.partial.len;
+        let partial_len = self.in_partial_unit.len;
         let step = self
             .converter
-            .end(self.partial.bytes(), &mut self.staged.buf);
-        self.partial.len = 0;
+            .end(self.in_partial_unit.bytes(), &mut self.out_staged.buf);
+        self.in_partial_unit.len = 0;
         let TransferCounts { consumed, written } = step.counts;
         check_counts(step.counts, partial_len, S)?;
-        self.staged.pos = 0;
-        self.staged.end = written;
+        self.out_staged.pos = 0;
+        self.out_staged.end = written;
         match step.stop {
             ConvertStop::InputEmpty => {
                 if consumed != partial_len {
@@ -1089,10 +1089,10 @@ impl<C: AtomicUnitConverter, const P: usize, const S: usize> AtomicUnitCarry<C, 
     /// fails before the bytes of `input` in the unit, `consumed` is 0.
     fn complete_and_stage_partial_unit(&mut self, input: &[u8]) -> Result<Option<usize>, Error> {
         debug_assert!(
-            self.partial.len > 0,
+            self.in_partial_unit.len > 0,
             "complete_and_stage_partial_unit: the partial unit should not be empty"
         );
-        let earlier = self.partial.len;
+        let earlier = self.in_partial_unit.len;
 
         //
         // Complete the unit, byte by byte
@@ -1102,8 +1102,8 @@ impl<C: AtomicUnitConverter, const P: usize, const S: usize> AtomicUnitCarry<C, 
             let Some(&byte) = input.get(taken) else {
                 return Ok(None);
             };
-            if self.partial.len == P {
-                self.partial.len = 0;
+            if self.in_partial_unit.len == P {
+                self.in_partial_unit.len = 0;
                 return Err(error(
                     ErrorKind::ContractViolation,
                     SUBCODE_PARTIAL_TOO_LONG,
@@ -1111,13 +1111,13 @@ impl<C: AtomicUnitConverter, const P: usize, const S: usize> AtomicUnitCarry<C, 
                     0,
                 ));
             }
-            self.partial.push(byte);
+            self.in_partial_unit.push(byte);
             taken += 1;
-            match self.converter.split(self.partial.bytes()) {
+            match self.converter.split(self.in_partial_unit.bytes()) {
                 (unit, Tail::Empty) => break unit,
                 (_, Tail::Incomplete(_)) => {}
                 (_, Tail::Invalid(_)) => {
-                    self.partial.len = 0;
+                    self.in_partial_unit.len = 0;
                     // The byte that broke the unit is not consumed.
                     return Err(error(
                         ErrorKind::CorruptStream,
@@ -1132,11 +1132,11 @@ impl<C: AtomicUnitConverter, const P: usize, const S: usize> AtomicUnitCarry<C, 
         //
         // Convert the unit into the staging buffer
         //
-        let step = step_into_staged(&mut self.converter, unit, &mut self.staged);
+        let step = step_into_staged(&mut self.converter, unit, &mut self.out_staged);
 
         // The unit is consumed, also after an error. The carry does not
         // undo what the converter did: see `AtomicUnitCarry`.
-        self.partial.len = 0;
+        self.in_partial_unit.len = 0;
         match step.stop {
             ConvertStop::InputEmpty => Ok(Some(taken)),
             // One unit fits into the empty staging buffer.

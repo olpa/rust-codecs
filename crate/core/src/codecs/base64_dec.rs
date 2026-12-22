@@ -169,8 +169,8 @@ where
         let units = self.0.converter();
         f.debug_struct("Base64Dec")
             .field("config", units.engine.config())
-            .field("pending_input", &self.0.partial_len())
-            .field("pending_output", &self.0.staged_len())
+            .field("pending_input", &self.0.in_partial_unit_len())
+            .field("pending_output", &self.0.out_staged_len())
             .field("done", &units.done)
             .finish_non_exhaustive()
     }

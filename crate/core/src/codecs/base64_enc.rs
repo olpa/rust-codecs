@@ -86,8 +86,8 @@ where
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("Base64Enc")
             .field("config", self.0.converter().engine.config())
-            .field("pending_input", &self.0.partial_len())
-            .field("pending_output", &self.0.staged_len())
+            .field("pending_input", &self.0.in_partial_unit_len())
+            .field("pending_output", &self.0.out_staged_len())
             .finish_non_exhaustive()
     }
 }
