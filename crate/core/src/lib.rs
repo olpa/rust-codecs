@@ -240,6 +240,9 @@ pub use stream::{stream_to_stream, DriveError, DriveErrorKind, Pump};
 mod chain;
 pub use chain::Chain;
 
+#[cfg(any(feature = "base64", feature = "json", feature = "encoding_rs"))]
+mod atomic_unit_carry;
+
 mod boundary_as_codec;
 pub use boundary_as_codec::BoundaryAwareCodecAsCodec;
 

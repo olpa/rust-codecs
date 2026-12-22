@@ -10,17 +10,72 @@
 use base64::engine::general_purpose::{GeneralPurpose, STANDARD};
 use base64::engine::Engine;
 
-use super::base64_shared::{self, PendingInput, PendingOutput, ENCODED_GROUP, GROUP};
+use super::base64_shared::{ENCODED_GROUP, GROUP, SUBCODE_INTERNAL_BUFFER};
+use crate::atomic_unit_carry::{AtomicUnitCarry, AtomicUnitConverter, ConvertStep, Tail};
 use crate::{Codec, DrainCodec, DrainProgress, Error, ErrorKind, Progress};
+
+/// The converter of [`Base64Enc`]: it encodes whole groups.
+#[derive(Clone)]
+struct Base64EncUnits<E> {
+    engine: E,
+}
+
+impl<E: Engine> Base64EncUnits<E> {
+    /// Encode `src` into the start of `dst`. `dst` must have room for
+    /// the result.
+    fn encode(&self, src: &[u8], dst: &mut [u8]) -> Result<usize, ConvertStep> {
+        self.engine.encode_slice(src, dst).map_err(|_| {
+            ConvertStep::failed(ErrorKind::ContractViolation, SUBCODE_INTERNAL_BUFFER, 0, 0)
+        })
+    }
+}
+
+impl<E: Engine> AtomicUnitConverter for Base64EncUnits<E> {
+    type Input = [u8];
+
+    // Any bytes are valid input.
+    const SUBCODE_INVALID: usize = 0;
+
+    /// The whole groups, then the incomplete group.
+    fn split<'a>(&self, bytes: &'a [u8]) -> (&'a [u8], Tail<'a>) {
+        let whole = bytes.len() / GROUP * GROUP;
+        let (groups, rest) = bytes.split_at(whole);
+        if rest.is_empty() {
+            return (groups, Tail::Empty);
+        }
+        (groups, Tail::Incomplete(rest))
+    }
+
+    fn step(&mut self, src: &[u8], dst: &mut [u8]) -> ConvertStep {
+        let groups = (src.len() / GROUP).min(dst.len() / ENCODED_GROUP);
+        let consumed = groups * GROUP;
+        let written = match self.encode(&src[..consumed], &mut dst[..groups * ENCODED_GROUP]) {
+            Ok(written) => written,
+            Err(step) => return step,
+        };
+        if consumed == src.len() {
+            ConvertStep::input_empty(consumed, written)
+        } else {
+            ConvertStep::next_does_not_fit(consumed, written)
+        }
+    }
+
+    /// Encode the short final group. The engine adds the padding, if
+    /// its config asks for padding.
+    fn end(&mut self, partial: &[u8], dst: &mut [u8]) -> ConvertStep {
+        match self.encode(partial, dst) {
+            Ok(written) => ConvertStep::input_empty(partial.len(), written),
+            Err(step) => step,
+        }
+    }
+}
 
 /// Base64 encoder, parameterized over the [`Engine`] (alphabet and
 /// padding behavior) it encodes with.
 #[derive(Clone)]
-pub struct Base64Enc<E: Engine = GeneralPurpose> {
-    engine: E,
-    pending_input: PendingInput<GROUP>,
-    pending_output: PendingOutput<ENCODED_GROUP>,
-}
+pub struct Base64Enc<E: Engine = GeneralPurpose>(
+    AtomicUnitCarry<Base64EncUnits<E>, GROUP, ENCODED_GROUP>,
+);
 
 /// It shows the engine's config and the number of pending bytes, but
 /// not the engine's tables.
@@ -30,9 +85,9 @@ where
 {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("Base64Enc")
-            .field("config", self.engine.config())
-            .field("pending_input", &self.pending_input.len())
-            .field("pending_output", &self.pending_output.len())
+            .field("config", self.0.converter().engine.config())
+            .field("pending_input", &self.0.partial_len())
+            .field("pending_output", &self.0.staged_len())
             .finish_non_exhaustive()
     }
 }
@@ -41,23 +96,7 @@ impl<E: Engine> Base64Enc<E> {
     /// Build a [`Base64Enc`] that encodes with a caller-supplied `Engine`
     /// (e.g. `base64::engine::general_purpose::URL_SAFE_NO_PAD`).
     pub fn with_engine(engine: E) -> Self {
-        Self {
-            engine,
-            pending_input: PendingInput::new(),
-            pending_output: PendingOutput::new(),
-        }
-    }
-
-    fn stage_group(&mut self, group: &[u8], consumed: usize, written: usize) -> Result<(), Error> {
-        let engine = &self.engine;
-        base64_shared::stage_group(&mut self.pending_output, consumed, written, |buffer| {
-            engine.encode_slice(group, buffer).map_err(|_| Error {
-                kind: ErrorKind::ContractViolation,
-                codec_subcode: base64_shared::SUBCODE_INTERNAL_BUFFER,
-                consumed: 0,
-                written: 0,
-            })
-        })
+        Self(AtomicUnitCarry::new(Base64EncUnits { engine }))
     }
 }
 
@@ -65,116 +104,19 @@ impl<E: Engine> DrainCodec for Base64Enc<E> {
     /// Write the pending output. A partial group of input stays
     /// pending: only `finish` can convert it.
     fn flush(&mut self, output: &mut [u8]) -> Result<DrainProgress, Error> {
-        let written = self.pending_output.drain(output);
-        if !self.pending_output.is_empty() {
-            debug_assert_eq!(written, output.len());
-            return Ok(DrainProgress::OutputFilled);
-        }
-        Ok(DrainProgress::Done { written })
+        self.0.flush(output)
     }
 
+    /// Write the pending output, then encode the short final group
+    /// with padding.
     fn finish(&mut self, output: &mut [u8]) -> Result<DrainProgress, Error> {
-        let mut out_pos = self.pending_output.drain(output);
-        if !self.pending_output.is_empty() {
-            debug_assert_eq!(out_pos, output.len());
-            return Ok(DrainProgress::OutputFilled);
-        }
-        if !self.pending_input.is_empty() {
-            // The engine pads a final short group itself — that's why
-            // partial groups are deferred to finish and never encoded
-            // in process.
-            let (group, len) = self.pending_input.take_partial();
-            self.stage_group(&group[..len], 0, out_pos)?;
-            out_pos += self.pending_output.drain(&mut output[out_pos..]);
-            if !self.pending_output.is_empty() {
-                debug_assert_eq!(out_pos, output.len());
-                return Ok(DrainProgress::OutputFilled);
-            }
-        }
-        Ok(DrainProgress::Done { written: out_pos })
+        self.0.finish(output)
     }
 }
 
 impl<E: Engine> Codec for Base64Enc<E> {
     fn process(&mut self, input: &[u8], output: &mut [u8]) -> Result<Progress, Error> {
-        let mut in_pos = 0;
-
-        //
-        // ## Drain pending output
-        //
-
-        let mut out_pos = self.pending_output.drain(output);
-        if !self.pending_output.is_empty() {
-            debug_assert_eq!(out_pos, output.len());
-            return Ok(Progress::OutputFilled { consumed: 0 });
-        }
-
-        //
-        // ## Collect and encode pending input
-        //
-
-        if !self.pending_input.is_empty() {
-            in_pos += self.pending_input.fill(input);
-            if !self.pending_input.is_full() {
-                debug_assert_eq!(in_pos, input.len());
-                return Ok(Progress::InputConsumed { written: out_pos });
-            }
-            let group = self.pending_input.take();
-            self.stage_group(&group, in_pos, out_pos)?;
-            out_pos += self.pending_output.drain(&mut output[out_pos..]);
-            if !self.pending_output.is_empty() {
-                debug_assert_eq!(out_pos, output.len());
-                return Ok(Progress::OutputFilled { consumed: in_pos });
-            }
-        }
-
-        //
-        // ## Encode step: fill output as much as possible
-        //
-
-        let remaining_in = input.len() - in_pos;
-        let remaining_out = output.len() - out_pos;
-        let groups = (remaining_in / GROUP).min(remaining_out / ENCODED_GROUP);
-        if groups > 0 {
-            let in_bytes = groups * GROUP;
-            let out_bytes = groups * ENCODED_GROUP;
-            let dst = &mut output[out_pos..out_pos + out_bytes];
-            out_pos += self
-                .engine
-                .encode_slice(&input[in_pos..in_pos + in_bytes], dst)
-                .map_err(|_| Error {
-                    kind: ErrorKind::ContractViolation,
-                    codec_subcode: base64_shared::SUBCODE_INTERNAL_BUFFER,
-                    consumed: in_pos,
-                    written: out_pos,
-                })?;
-            in_pos += in_bytes;
-        }
-
-        // After bulk, at most one of these holds: a whole input group
-        // remains (the output's remainder is under one encoded group —
-        // emit through pending_output to fill it completely), or the
-        // input remainder is under one group (buffer it and report the
-        // input consumed).
-        if input.len() - in_pos >= GROUP && out_pos < output.len() {
-            self.stage_group(&input[in_pos..in_pos + GROUP], in_pos, out_pos)?;
-            in_pos += GROUP;
-            out_pos += self.pending_output.drain(&mut output[out_pos..]);
-        }
-        if input.len() - in_pos >= GROUP {
-            debug_assert_eq!(out_pos, output.len());
-            return Ok(Progress::OutputFilled { consumed: in_pos });
-        }
-
-        //
-        // ## Buffer leftover input
-        //
-
-        // Buffer any leftover < GROUP bytes for the next call.
-        if in_pos < input.len() {
-            self.pending_input.set(&input[in_pos..]);
-        }
-        Ok(Progress::InputConsumed { written: out_pos })
+        self.0.process(input, output)
     }
 }
 

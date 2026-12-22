@@ -14,18 +14,150 @@
 use base64::engine::general_purpose::{GeneralPurpose, STANDARD};
 use base64::engine::Engine;
 
-use super::base64_shared::{self, PendingInput, PendingOutput, ENCODED_GROUP, GROUP};
+use super::base64_shared::{ENCODED_GROUP, GROUP, SUBCODE_UNEXPECTED_END};
+use crate::atomic_unit_carry::{AtomicUnitCarry, AtomicUnitConverter, ConvertStep, Tail};
 use crate::{Codec, DrainCodec, DrainProgress, Error, ErrorKind, Progress};
+
+/// The padding byte of base64.
+const PAD: u8 = b'=';
+
+/// The converter of [`Base64Dec`]: it decodes whole groups.
+#[derive(Clone)]
+struct Base64DecUnits<E> {
+    engine: E,
+    /// A group with padding was decoded. It ends the data: more input
+    /// is an error.
+    done: bool,
+}
+
+impl<E: Engine> Base64DecUnits<E> {
+    /// Decode the whole groups of `src` into `dst` one by one. Stop at
+    /// the first corrupt group, or after a group with padding. `dst`
+    /// must have room for all groups.
+    ///
+    /// Return the counts after the last good group, or the error step.
+    fn decode_group_by_group(
+        &mut self,
+        src: &[u8],
+        dst: &mut [u8],
+    ) -> Result<(usize, usize), ConvertStep> {
+        let mut consumed = 0;
+        let mut written = 0;
+        for group in src.as_chunks::<ENCODED_GROUP>().0 {
+            let Ok(n) = self
+                .engine
+                .decode_slice(group, &mut dst[written..written + GROUP])
+            else {
+                return Err(ConvertStep::failed(
+                    ErrorKind::CorruptStream,
+                    0,
+                    consumed,
+                    written,
+                ));
+            };
+            consumed += ENCODED_GROUP;
+            written += n;
+            if n < GROUP {
+                self.done = true;
+                break;
+            }
+        }
+        Ok((consumed, written))
+    }
+}
+
+impl<E: Engine> AtomicUnitConverter for Base64DecUnits<E> {
+    type Input = [u8];
+
+    // `split` gives no `Invalid` tail. `step` finds corrupt groups.
+    const SUBCODE_INVALID: usize = 0;
+
+    /// The whole groups, then the incomplete group.
+    ///
+    /// A group with padding ends the data. If bytes come after such a
+    /// group, or after the end of the data, all bytes go to `step`. It
+    /// reports the bytes after the end as an error.
+    fn split<'a>(&self, bytes: &'a [u8]) -> (&'a [u8], Tail<'a>) {
+        if self.done {
+            return (bytes, Tail::Empty);
+        }
+        if let Some(pad) = bytes.iter().position(|&b| b == PAD) {
+            let padded_group_end = (pad / ENCODED_GROUP + 1) * ENCODED_GROUP;
+            if bytes.len() > padded_group_end {
+                return (bytes, Tail::Empty);
+            }
+        }
+        let whole = bytes.len() / ENCODED_GROUP * ENCODED_GROUP;
+        let (groups, rest) = bytes.split_at(whole);
+        if rest.is_empty() {
+            return (groups, Tail::Empty);
+        }
+        (groups, Tail::Incomplete(rest))
+    }
+
+    fn step(&mut self, src: &[u8], dst: &mut [u8]) -> ConvertStep {
+        if self.done {
+            return ConvertStep::failed(ErrorKind::CorruptStream, 0, 0, 0);
+        }
+
+        //
+        // Decode as many whole groups as fit into `dst`
+        //
+        let groups = (src.len() / ENCODED_GROUP).min(dst.len() / GROUP);
+        let block = &src[..groups * ENCODED_GROUP];
+        let block_dst = &mut dst[..groups * GROUP];
+        // Decode all groups as one block first. If the block is corrupt,
+        // or has padding before its end, decode it again group by group:
+        // the error must come at the corrupt group, after the output of
+        // the good groups before it.
+        let (consumed, written) = match self.engine.decode_slice(block, block_dst) {
+            Ok(written) => {
+                if written < block_dst.len() {
+                    self.done = true;
+                }
+                (block.len(), written)
+            }
+            Err(_) => match self.decode_group_by_group(block, block_dst) {
+                Ok(counts) => counts,
+                Err(step) => return step,
+            },
+        };
+
+        //
+        // Report why the step stopped
+        //
+        if consumed == src.len() {
+            return ConvertStep::input_empty(consumed, written);
+        }
+        if self.done {
+            // Input after the group with padding.
+            return ConvertStep::failed(ErrorKind::CorruptStream, 0, consumed, written);
+        }
+        ConvertStep::next_does_not_fit(consumed, written)
+    }
+
+    /// Decode the short final group. It is valid only for an engine
+    /// that does not require padding.
+    fn end(&mut self, partial: &[u8], dst: &mut [u8]) -> ConvertStep {
+        if partial.is_empty() {
+            return ConvertStep::input_empty(0, 0);
+        }
+        match self.engine.decode_slice(partial, dst) {
+            Ok(written) => ConvertStep::input_empty(partial.len(), written),
+            // The stream ended before the group is complete. The error
+            // of the `base64` crate depends on the length of the group,
+            // so do not look at it.
+            Err(_) => ConvertStep::failed(ErrorKind::CorruptStream, SUBCODE_UNEXPECTED_END, 0, 0),
+        }
+    }
+}
 
 /// Base64 decoder, parameterized over the [`Engine`] (alphabet and
 /// padding behavior) it decodes with.
 #[derive(Clone)]
-pub struct Base64Dec<E: Engine = GeneralPurpose> {
-    engine: E,
-    pending_input: PendingInput<ENCODED_GROUP>,
-    pending_output: PendingOutput<GROUP>,
-    done: bool,
-}
+pub struct Base64Dec<E: Engine = GeneralPurpose>(
+    AtomicUnitCarry<Base64DecUnits<E>, ENCODED_GROUP, GROUP>,
+);
 
 /// It shows the engine's config and the number of pending bytes, but
 /// not the engine's tables.
@@ -34,11 +166,12 @@ where
     E::Config: core::fmt::Debug,
 {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let units = self.0.converter();
         f.debug_struct("Base64Dec")
-            .field("config", self.engine.config())
-            .field("pending_input", &self.pending_input.len())
-            .field("pending_output", &self.pending_output.len())
-            .field("done", &self.done)
+            .field("config", units.engine.config())
+            .field("pending_input", &self.0.partial_len())
+            .field("pending_output", &self.0.staged_len())
+            .field("done", &units.done)
             .finish_non_exhaustive()
     }
 }
@@ -50,48 +183,10 @@ impl<E: Engine> Base64Dec<E> {
     /// The decoder ignores ASCII whitespace. Do not use an alphabet
     /// that contains a space.
     pub fn with_engine(engine: E) -> Self {
-        Self {
+        Self(AtomicUnitCarry::new(Base64DecUnits {
             engine,
-            pending_input: PendingInput::new(),
-            pending_output: PendingOutput::new(),
             done: false,
-        }
-    }
-
-    fn stage_group(
-        &mut self,
-        group: &[u8],
-        consumed: usize,
-        written: usize,
-    ) -> Result<usize, Error> {
-        let engine = &self.engine;
-        // Only `finish`'s deferred/partial call can ever hand this a
-        // short group; every `process`-time call passes a full one. A
-        // full group failing to decode is malformed data (subcode 0); a
-        // short one failing just means the stream ended before
-        // completing a unit (`SUBCODE_UNEXPECTED_END`) — the base64
-        // crate's own error variant for "too short" isn't consistent
-        // enough across lengths to key off instead (e.g. a 2-byte tail
-        // reports `InvalidPadding`, not `InvalidLength`).
-        let failure = if group.len() < ENCODED_GROUP {
-            Error {
-                kind: ErrorKind::CorruptStream,
-                codec_subcode: base64_shared::SUBCODE_UNEXPECTED_END,
-                consumed: 0,
-                written: 0,
-            }
-        } else {
-            Error {
-                kind: ErrorKind::CorruptStream,
-                codec_subcode: 0,
-                consumed: 0,
-                written: 0,
-            }
-        };
-        base64_shared::stage_group(&mut self.pending_output, consumed, written, |buffer| {
-            engine.decode_slice(group, buffer).map_err(|_| failure)
-        })?;
-        Ok(self.pending_output.len())
+        }))
     }
 }
 
@@ -99,41 +194,20 @@ impl<E: Engine> DrainCodec for Base64Dec<E> {
     /// Write the pending output. A partial group of input stays
     /// pending: only `finish` can convert it.
     fn flush(&mut self, output: &mut [u8]) -> Result<DrainProgress, Error> {
-        let written = self.pending_output.drain(output);
-        if !self.pending_output.is_empty() {
-            debug_assert_eq!(written, output.len());
-            return Ok(DrainProgress::OutputFilled);
-        }
-        Ok(DrainProgress::Done { written })
+        self.0.flush(output)
     }
 
+    /// Write the pending output, then decode a short final group. A
+    /// short group is valid only for an engine that does not require
+    /// padding, such as `URL_SAFE_NO_PAD`.
     fn finish(&mut self, output: &mut [u8]) -> Result<DrainProgress, Error> {
-        let mut out_pos = self.pending_output.drain(output);
-        if !self.pending_output.is_empty() {
-            debug_assert_eq!(out_pos, output.len());
-            return Ok(DrainProgress::OutputFilled);
-        }
-        if !self.pending_input.is_empty() {
-            // A short trailing group is only valid at true
-            // end-of-stream, and only for engines that don't require
-            // padding (e.g. URL_SAFE_NO_PAD); the engine itself
-            // enforces that — a padded engine like STANDARD rejects an
-            // unpadded partial group here.
-            let (group, len) = self.pending_input.take_partial();
-            self.stage_group(&group[..len], 0, out_pos)?;
-            out_pos += self.pending_output.drain(&mut output[out_pos..]);
-            if !self.pending_output.is_empty() {
-                debug_assert_eq!(out_pos, output.len());
-                return Ok(DrainProgress::OutputFilled);
-            }
-        }
-        Ok(DrainProgress::Done { written: out_pos })
+        self.0.finish(output)
     }
 }
 
 impl<E: Engine> Codec for Base64Dec<E> {
     /// Split `input` into runs without whitespace, and decode each run
-    /// with `process_run`. The whitespace bytes count as consumed.
+    /// with the carry. The whitespace bytes count as consumed.
     fn process(&mut self, input: &[u8], output: &mut [u8]) -> Result<Progress, Error> {
         let mut in_pos = 0;
         let mut out_pos = 0;
@@ -153,9 +227,12 @@ impl<E: Engine> Codec for Base64Dec<E> {
                 .iter()
                 .position(u8::is_ascii_whitespace)
                 .map_or(scan_end, |len| in_pos + len);
-            // Call `process_run` also for an empty run. It writes the
+            // Call the carry also for an empty run. It writes the
             // pending output.
-            match self.process_run(&input[in_pos..run_end], &mut output[out_pos..]) {
+            match self
+                .0
+                .process(&input[in_pos..run_end], &mut output[out_pos..])
+            {
                 Ok(Progress::InputConsumed { written }) => {
                     out_pos += written;
                     in_pos = run_end;
@@ -177,154 +254,6 @@ impl<E: Engine> Codec for Base64Dec<E> {
                 return Ok(Progress::InputConsumed { written: out_pos });
             }
         }
-    }
-}
-
-impl<E: Engine> Base64Dec<E> {
-    /// Decode `input` that contains no whitespace. Same contract as
-    /// [`Codec::process`].
-    fn process_run(&mut self, input: &[u8], output: &mut [u8]) -> Result<Progress, Error> {
-        let mut in_pos = 0;
-
-        //
-        // ## Drain pending output
-        //
-
-        let mut out_pos = self.pending_output.drain(output);
-        if !self.pending_output.is_empty() {
-            debug_assert_eq!(out_pos, output.len());
-            return Ok(Progress::OutputFilled { consumed: 0 });
-        }
-
-        if self.done {
-            if !input.is_empty() {
-                return Err(Error {
-                    kind: ErrorKind::CorruptStream,
-                    codec_subcode: 0,
-                    consumed: 0,
-                    written: out_pos,
-                });
-            }
-            return Ok(Progress::InputConsumed { written: out_pos });
-        }
-
-        //
-        // ## Collect and encode pending input
-        //
-
-        if !self.pending_input.is_empty() {
-            in_pos += self.pending_input.fill(input);
-            if !self.pending_input.is_full() {
-                debug_assert_eq!(in_pos, input.len());
-                return Ok(Progress::InputConsumed { written: out_pos });
-            }
-            let group = self.pending_input.take();
-            // The group started in an earlier call. An error in it
-            // reports no input of this call as consumed.
-            let produced = self.stage_group(&group, 0, out_pos)?;
-            if produced < GROUP {
-                self.done = true;
-            }
-            // Write the decoded bytes of the padded group before the
-            // error for trailing input. If the output is full, the
-            // next call reports the error. So the output before the
-            // error does not depend on the output size.
-            out_pos += self.pending_output.drain(&mut output[out_pos..]);
-            if !self.pending_output.is_empty() {
-                debug_assert_eq!(out_pos, output.len());
-                return Ok(Progress::OutputFilled { consumed: in_pos });
-            }
-            if self.done && in_pos < input.len() {
-                return Err(Error {
-                    kind: ErrorKind::CorruptStream,
-                    codec_subcode: 0,
-                    consumed: in_pos,
-                    written: out_pos,
-                });
-            }
-        }
-
-        //
-        // ## Encode step: fill output as much as possible
-        //
-
-        // Bulk-decode as many whole groups as fit both remaining
-        // input and output, straight from the caller's slices.
-        let remaining_in = input.len() - in_pos;
-        let remaining_out = output.len() - out_pos;
-        let groups = (remaining_in / ENCODED_GROUP).min(remaining_out / GROUP);
-        if groups > 0 {
-            let in_bytes = groups * ENCODED_GROUP;
-            let out_bytes = groups * GROUP;
-            let dst = &mut output[out_pos..out_pos + out_bytes];
-            // If the block is corrupt, do not report an error yet. The
-            // group loop below decodes the valid groups again, one by
-            // one, and reports the error at the corrupt group.
-            if let Ok(written) = self
-                .engine
-                .decode_slice(&input[in_pos..in_pos + in_bytes], dst)
-            {
-                out_pos += written;
-                in_pos += in_bytes;
-                if written < out_bytes {
-                    self.done = true;
-                    if in_pos < input.len() {
-                        return Err(Error {
-                            kind: ErrorKind::CorruptStream,
-                            codec_subcode: 0,
-                            consumed: in_pos,
-                            written: out_pos,
-                        });
-                    }
-                    return Ok(Progress::InputConsumed { written: out_pos });
-                }
-            }
-        }
-
-        // After bulk, whole input groups may remain because the
-        // output's remainder is under one decoded group (decode
-        // through pending_output to fill it completely) -- or, once
-        // one of them turns out to carry padding, because the rest
-        // needs to be checked for trailing input instead of decoded
-        // -- or because the bulk block was corrupt.
-        while input.len() - in_pos >= ENCODED_GROUP {
-            let next_group: [u8; ENCODED_GROUP] =
-                input[in_pos..in_pos + ENCODED_GROUP].try_into().unwrap();
-            if out_pos == output.len() {
-                return Ok(Progress::OutputFilled { consumed: in_pos });
-            }
-            let produced = self.stage_group(&next_group, in_pos, out_pos)?;
-            in_pos += ENCODED_GROUP;
-            if produced < GROUP {
-                self.done = true;
-            }
-            // As above: write the decoded bytes before the error for
-            // trailing input.
-            out_pos += self.pending_output.drain(&mut output[out_pos..]);
-            if !self.pending_output.is_empty() {
-                debug_assert_eq!(out_pos, output.len());
-                return Ok(Progress::OutputFilled { consumed: in_pos });
-            }
-            if self.done && in_pos < input.len() {
-                return Err(Error {
-                    kind: ErrorKind::CorruptStream,
-                    codec_subcode: 0,
-                    consumed: in_pos,
-                    written: out_pos,
-                });
-            }
-        }
-
-        //
-        // ## Buffer leftover input
-        //
-
-        // Buffer any leftover < ENCODED_GROUP characters for the next
-        // call.
-        if in_pos < input.len() {
-            self.pending_input.set(&input[in_pos..]);
-        }
-        Ok(Progress::InputConsumed { written: out_pos })
     }
 }
 

@@ -1,182 +1,151 @@
 //! JSON string-content escaping codec, built on the [`json_escape`] crate.
 //!
-//! The codec works on bytes. It does not check that the input is
-//! valid UTF-8. Bytes that are not valid UTF-8 pass through
-//! unchanged, so the output can be invalid JSON. Check the input
-//! first if you need valid JSON.
+//! The input must be valid UTF-8, and the output is the escaped string
+//! content, without the quotes around it.
 //!
 //! This codec belongs in its own crate eventually. See the crate
 //! docs' note on why it lives here for now.
 //!
 //! Behind the `json` feature flag.
+//!
+//! # Errors
+//!
+//! - The input is not valid UTF-8: [`ErrorKind::CorruptStream`] with the
+//!   subcode [`SUBCODE_INVALID_UTF8`]. The `consumed` field counts the
+//!   invalid bytes. The next `process` call works with the input after
+//!   `consumed`.
+//! - The input ends in the middle of a character: `finish` fails with
+//!   [`ErrorKind::CorruptStream`] and the subcode
+//!   [`SUBCODE_INCOMPLETE_UTF8`]. The codec drops the incomplete
+//!   character, and the next `finish` call ends the stream.
+//! - After `finish`, `process` and `flush` fail with
+//!   [`ErrorKind::ContractViolation`].
+//!
+//! The codec reports an error after it writes the output from before
+//! the error. If `output` becomes full first, the call reports
+//! `OutputFilled`, and a later call reports the error with `consumed` 0.
 
-use json_escape::explicit::escape_bytes;
+use json_escape::explicit::escape_str;
 
+use crate::atomic_unit_carry::{
+    split_utf8, AtomicUnitCarry, AtomicUnitConverter, ConvertStep, Tail,
+};
 use crate::{Codec, DrainCodec, DrainProgress, Error, ErrorKind, Progress};
 
-/// The stream ended where it should not have.
-const SUBCODE_UNEXPECTED_END: usize = 1;
+/// The input is not valid UTF-8.
+pub const SUBCODE_INVALID_UTF8: usize = 1;
+/// The input ended in the middle of a UTF-8 character.
+pub const SUBCODE_INCOMPLETE_UTF8: usize = 2;
 
-/// An escape sequence known for the byte right after `pending_literal_len`'s
-/// bytes, tracked through its two possible states so the invalid
-/// combination (known-but-not-started *and* mid-write at once) isn't
-/// representable. Escape sequences are `&'static str`, so a partially
-/// written one is just a re-slice of the original — no separate buffer
-/// or position counter needed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-enum PendingEscape {
-    #[default]
-    None,
-    /// Known from a scan, but its trigger byte isn't marked consumed
-    /// yet — that only happens once this moves to `Started`.
-    NotStarted(&'static str),
-    /// Trigger byte consumed; this is what's left to write.
-    Started(&'static str),
-}
+// The codec has atomic units. An input unit is one UTF-8 character. An
+// output unit is the character itself, or its escape sequence, such as
+// `\n` or `\u0001`. The codec uses `AtomicUnitCarry` to accept input
+// and output that are split at any byte.
 
-/// Escapes raw bytes into JSON string content.
-#[derive(Debug, Clone, Default)]
-pub struct JsonEnc {
-    /// Leading bytes of the next `process` call's `input` already known
-    /// (from a previous call's scan) to need no escaping.
-    pending_literal_len: usize,
-    pending_escape: PendingEscape,
-}
+/// The longest UTF-8 character, in bytes.
+const MAX_UTF8_CHAR_LEN: usize = 4;
 
-impl JsonEnc {
-    fn flush_pending(&mut self, input: &[u8], output: &mut [u8]) -> Result<(usize, usize), Error> {
+/// The longest output unit: an escape sequence such as `\u0001`.
+const MAX_ESCAPE_LEN: usize = 6;
+
+/// The converter of [`JsonEnc`]: it escapes whole characters.
+#[derive(Debug, Clone)]
+struct JsonEncUnits;
+
+impl AtomicUnitConverter for JsonEncUnits {
+    type Input = str;
+
+    const SUBCODE_INVALID: usize = SUBCODE_INVALID_UTF8;
+
+    fn split<'a>(&self, bytes: &'a [u8]) -> (&'a str, Tail<'a>) {
+        split_utf8(bytes)
+    }
+
+    fn step(&mut self, src: &str, dst: &mut [u8]) -> ConvertStep {
+        // Scan only the input that can fit into `dst`: each input byte
+        // makes one or more output bytes. Otherwise, each call with a
+        // small output scans the full remaining input for the next
+        // escape, and the total time is quadratic.
+        let window = &src[..src.ceil_char_boundary(dst.len().min(src.len()))];
+
         let mut consumed = 0;
         let mut written = 0;
-
-        if let PendingEscape::Started(tail) = self.pending_escape {
-            let bytes = tail.as_bytes();
-            let n = bytes.len().min(output.len() - written);
-            output[written..written + n].copy_from_slice(&bytes[..n]);
-            written += n;
-            if n < bytes.len() {
-                self.pending_escape = PendingEscape::Started(&tail[n..]);
-                return Ok((consumed, written));
+        for chunk in escape_str(window) {
+            //
+            // Write the literal part, at least up to a character boundary
+            //
+            let literal = chunk.literal();
+            let room = dst.len() - written;
+            if literal.len() > room {
+                let n = literal.floor_char_boundary(room);
+                dst[written..written + n].copy_from_slice(&literal.as_bytes()[..n]);
+                return ConvertStep::next_does_not_fit(consumed + n, written + n);
             }
-            self.pending_escape = PendingEscape::None;
-        }
+            dst[written..written + literal.len()].copy_from_slice(literal.as_bytes());
+            consumed += literal.len();
+            written += literal.len();
 
-        if self.pending_literal_len > 0 {
-            let n = self.pending_literal_len.min(output.len() - written);
-            output[written..written + n].copy_from_slice(&input[..n]);
-            written += n;
-            consumed += n;
-            self.pending_literal_len -= n;
-            if self.pending_literal_len > 0 {
-                return Ok((consumed, written));
-            }
-        }
-
-        if let PendingEscape::NotStarted(s) = self.pending_escape {
-            consumed += 1;
-            let bytes = s.as_bytes();
-            let n = bytes.len().min(output.len() - written);
-            output[written..written + n].copy_from_slice(&bytes[..n]);
-            written += n;
-            self.pending_escape = if n < bytes.len() {
-                PendingEscape::Started(&s[n..])
-            } else {
-                PendingEscape::None
+            //
+            // Write the escape sequence as a whole
+            //
+            let Some(escaped) = chunk.escaped() else {
+                continue;
             };
+            if escaped.len() > dst.len() - written {
+                return ConvertStep::next_does_not_fit(consumed, written);
+            }
+            dst[written..written + escaped.len()].copy_from_slice(escaped.as_bytes());
+            written += escaped.len();
+            // `json_escape` escapes only ASCII characters: one byte.
+            consumed += 1;
         }
 
-        Ok((consumed, written))
+        // The window is converted. If input is left, `dst` is full: the
+        // window has at least `dst.len()` bytes.
+        if consumed == src.len() {
+            ConvertStep::input_empty(consumed, written)
+        } else {
+            ConvertStep::next_does_not_fit(consumed, written)
+        }
+    }
+
+    /// Fail on an incomplete character. JSON escaping has no last
+    /// bytes.
+    fn end(&mut self, partial: &[u8], _dst: &mut [u8]) -> ConvertStep {
+        if !partial.is_empty() {
+            return ConvertStep::failed(ErrorKind::CorruptStream, SUBCODE_INCOMPLETE_UTF8, 0, 0);
+        }
+        ConvertStep::input_empty(0, 0)
+    }
+}
+
+/// Escapes UTF-8 text into JSON string content.
+#[derive(Debug, Clone)]
+pub struct JsonEnc(AtomicUnitCarry<JsonEncUnits, MAX_UTF8_CHAR_LEN, MAX_ESCAPE_LEN>);
+
+impl Default for JsonEnc {
+    fn default() -> Self {
+        Self(AtomicUnitCarry::new(JsonEncUnits))
     }
 }
 
 impl DrainCodec for JsonEnc {
-    /// Write the rest of a started escape sequence. Only this output
-    /// is held inside the codec. A pending literal and a not-started
-    /// escape belong to input that `process` did not consume yet. The
-    /// caller still has that input.
+    /// Write the rest of an escape sequence that did not fit into an
+    /// earlier `output`. An incomplete character stays: only more
+    /// input completes it.
     fn flush(&mut self, output: &mut [u8]) -> Result<DrainProgress, Error> {
-        let PendingEscape::Started(tail) = self.pending_escape else {
-            return Ok(DrainProgress::Done { written: 0 });
-        };
-        let bytes = tail.as_bytes();
-        let n = bytes.len().min(output.len());
-        output[..n].copy_from_slice(&bytes[..n]);
-        if n < bytes.len() {
-            self.pending_escape = PendingEscape::Started(&tail[n..]);
-            return Ok(DrainProgress::OutputFilled);
-        }
-        self.pending_escape = PendingEscape::None;
-        Ok(DrainProgress::Done { written: n })
+        self.0.flush(output)
     }
 
+    /// Write the rest of an escape sequence, and end the stream.
     fn finish(&mut self, output: &mut [u8]) -> Result<DrainProgress, Error> {
-        // A well-behaved driver never reaches this with pending_literal_len
-        // nonzero: as long as it's nonzero, `process` reports less than
-        // full input consumed, which keeps the driver calling `process`
-        // again instead of `finish`.
-        if self.pending_literal_len > 0 {
-            return Err(Error {
-                kind: ErrorKind::CorruptStream,
-                codec_subcode: SUBCODE_UNEXPECTED_END,
-                consumed: 0,
-                written: 0,
-            });
-        }
-        let (_, written) = self.flush_pending(&[], output)?;
-        if matches!(self.pending_escape, PendingEscape::Started(_)) {
-            return Ok(DrainProgress::OutputFilled);
-        }
-        Ok(DrainProgress::Done { written })
+        self.0.finish(output)
     }
 }
 
 impl Codec for JsonEnc {
     fn process(&mut self, input: &[u8], output: &mut [u8]) -> Result<Progress, Error> {
-        let (mut consumed, mut written) = self.flush_pending(input, output)?;
-        if self.pending_literal_len > 0 || matches!(self.pending_escape, PendingEscape::Started(_))
-        {
-            // Still pending: either flush_pending ran out of output
-            // mid-literal, or an escape's tail didn't fully drain.
-            // Either way, re-scanning input[consumed..] now would
-            // rescan bytes already known to be part of pending_literal_len's
-            // run.
-            return Ok(Progress::OutputFilled { consumed });
-        }
-
-        for chunk in escape_bytes(&input[consumed..]) {
-            let literal = chunk.literal();
-            let n = literal.len().min(output.len() - written);
-            output[written..written + n].copy_from_slice(&literal[..n]);
-            written += n;
-            consumed += n;
-            if n < literal.len() {
-                // Output ran out mid-literal: remember both the
-                // unwritten literal tail (`pending_literal_len`) and this
-                // chunk's already-computed trailing escape
-                // (`pending_escape`, if any), so the next call doesn't
-                // have to re-run `escape_bytes` to rediscover it.
-                self.pending_literal_len = literal.len() - n;
-                self.pending_escape = match chunk.escaped() {
-                    Some(s) => PendingEscape::NotStarted(s),
-                    None => PendingEscape::None,
-                };
-                return Ok(Progress::OutputFilled { consumed });
-            }
-
-            let Some(s) = chunk.escaped() else { continue };
-            consumed += 1;
-            let bytes = s.as_bytes();
-            let n = bytes.len().min(output.len() - written);
-            output[written..written + n].copy_from_slice(&bytes[..n]);
-            written += n;
-            if n < bytes.len() {
-                self.pending_escape = PendingEscape::Started(&s[n..]);
-                return Ok(Progress::OutputFilled { consumed });
-            }
-        }
-        // The loop above only returns early when output runs out
-        // mid-chunk; reaching here means every chunk `escape_bytes`
-        // yielded — i.e. all of `input` — was fully written.
-        Ok(Progress::InputConsumed { written })
+        self.0.process(input, output)
     }
 }
 
@@ -189,10 +158,10 @@ pub fn json_enc() -> JsonEnc {
 mod tests {
     use std::io::{Cursor, Read, Write};
 
-    use super::{escape_bytes, json_enc, JsonEnc, PendingEscape, SUBCODE_UNEXPECTED_END};
+    use super::{escape_str, json_enc, SUBCODE_INCOMPLETE_UTF8, SUBCODE_INVALID_UTF8};
     use crate::sources_and_sinks::std_io::{CodecReader, CodecWriter};
-    use crate::sources_and_sinks::vec::{encode_string, VecSink, VecSource};
-    use crate::{Codec, DrainCodec, DrainProgress, DriveErrorKind, ErrorKind, Progress};
+    use crate::sources_and_sinks::vec::encode_string;
+    use crate::{Codec, DrainCodec, DrainProgress, Error, ErrorKind, Progress};
 
     #[test]
     fn round_trip() {
@@ -210,58 +179,64 @@ mod tests {
     }
 
     #[test]
-    fn passes_through_invalid_utf8_unchanged() {
-        // Escaping never needs to decode characters, so bytes that aren't
-        // valid UTF-8 at all are still handled correctly. `encode_string`
-        // requires valid UTF-8, so this drives the Vec adapters directly.
-        let mut input = VecSource::new(b"\xff\xfe".to_vec());
-        let mut output = VecSink::default();
-        crate::stream_to_stream(&mut input, json_enc(), &mut output)
-            .map_err(|error| match error.kind {
-                DriveErrorKind::Codec(error) => error,
-                _ => unreachable!("infallible Vec adapter"),
-            })
-            .unwrap();
-        assert_eq!(output.into_inner(), b"\xff\xfe");
+    fn rejects_invalid_utf8_and_continues_after_it() {
+        // "\xff" is never valid UTF-8. The error counts it as consumed,
+        // and the next call continues after it.
+        let mut codec = json_enc();
+        let mut output = [0u8; 16];
+        let error = codec.process(b"a\xff\n", &mut output).unwrap_err();
+        assert_eq!(
+            error,
+            Error {
+                kind: ErrorKind::CorruptStream,
+                codec_subcode: SUBCODE_INVALID_UTF8,
+                consumed: 2,
+                written: 1,
+            }
+        );
+        assert_eq!(&output[..1], b"a");
+        let progress = codec.process(b"\n", &mut output).unwrap();
+        assert_eq!(progress, Progress::InputConsumed { written: 2 });
+        assert_eq!(&output[..2], b"\\n");
     }
 
     #[test]
-    fn caches_the_escape_already_known_when_a_literal_only_partly_fits() {
-        // "AAA\n" scanned as one chunk: literal="AAA", escaped=Some("\n"
-        // -> "\\n"). With only 2 bytes of output room, the literal can't
-        // fully fit, but the trailing escape was already determined by
-        // that same scan — it must be cached (not discarded) so the
-        // next call doesn't have to re-run escape_bytes to rediscover
-        // it.
-        let mut codec = JsonEnc::default();
-        let mut output = [0u8; 2];
-        let progress = codec.process(b"AAA\n", &mut output).unwrap();
-        assert_eq!(progress, Progress::OutputFilled { consumed: 2 });
-        assert_eq!(&output, b"AA");
-        assert_eq!(codec.pending_literal_len, 1);
-        assert_eq!(codec.pending_escape, PendingEscape::NotStarted("\\n"));
+    fn rejects_an_incomplete_character_at_finish() {
+        // "\xe2\x82" is the start of "€" (E2 82 AC). The codec keeps it
+        // until `finish`, which fails. The next `finish` ends the
+        // stream.
+        let mut codec = json_enc();
+        let mut output = [0u8; 16];
+        let progress = codec.process(b"a\xe2\x82", &mut output).unwrap();
+        assert_eq!(progress, Progress::InputConsumed { written: 1 });
+        let error = codec.finish(&mut output).unwrap_err();
+        assert_eq!(error.kind, ErrorKind::CorruptStream);
+        assert_eq!(error.codec_subcode, SUBCODE_INCOMPLETE_UTF8);
+        assert_eq!(
+            codec.finish(&mut output).unwrap(),
+            DrainProgress::Done { written: 0 }
+        );
     }
 
-    /// Input covering every kind of state transition: literal ->
-    /// escape, escape -> escape, escape -> literal, and a literal run
-    /// long enough to need `pending_literal_len` on its own. Paired with the
-    /// expected output from a single, non-streaming call to the
-    /// underlying `escape_bytes`, independent of this codec's
-    /// pending-state bookkeeping.
+    /// Input with every kind of transition: literal -> escape, escape
+    /// -> escape, escape -> literal, a multibyte character, and a
+    /// literal run longer than any output buffer. Paired with the
+    /// expected output from one non-streaming call to `escape_str`.
     fn escape_transitions_fixture() -> (Vec<u8>, Vec<u8>) {
-        let mut input = Vec::new();
-        input.extend_from_slice(&[b'A'; 5]); // long literal run
-        input.push(b'\n'); // 2-byte escape, right after a literal
-        input.push(b'"'); // 2-byte escape, right after another escape
-        input.extend_from_slice(b"BBB"); // literal run right after an escape
-        input.push(0x01); // 6-byte \u escape
-        input.push(b'C'); // literal right after a \u escape
-        input.push(b'\\'); // 2-byte escape
-        input.extend_from_slice(&[b'D'; 4000]); // literal run longer than any output buffer
+        let mut input = String::new();
+        input.push_str("AAAAA"); // long literal run
+        input.push('\n'); // 2-byte escape, right after a literal
+        input.push('"'); // 2-byte escape, right after another escape
+        input.push_str("BBB"); // literal run right after an escape
+        input.push('\u{1}'); // 6-byte \u escape
+        input.push('C'); // literal right after a \u escape
+        input.push('\\'); // 2-byte escape
+        input.push('日'); // 3-byte character, right after an escape
+        input.push_str(&"D".repeat(4000)); // literal run longer than any output buffer
 
-        let expected = escape_bytes(&input)
+        let expected = escape_str(&input)
             .flat_map(|chunk| {
-                let mut v = chunk.literal().to_vec();
+                let mut v = chunk.literal().as_bytes().to_vec();
                 if let Some(s) = chunk.escaped() {
                     v.extend_from_slice(s.as_bytes());
                 }
@@ -269,7 +244,62 @@ mod tests {
             })
             .collect();
 
-        (input, expected)
+        (input.into_bytes(), expected)
+    }
+
+    /// Feed `input` to a new codec in pieces of `in_chunk` bytes, with
+    /// an output of `out_chunk` bytes. Return all output.
+    fn escape_in_pieces(input: &[u8], in_chunk: usize, out_chunk: usize) -> Vec<u8> {
+        let mut codec = json_enc();
+        let mut collected = Vec::new();
+        let mut out = vec![0u8; out_chunk];
+        for piece in input.chunks(in_chunk) {
+            let mut pos = 0;
+            loop {
+                match codec.process(&piece[pos..], &mut out).unwrap() {
+                    Progress::InputConsumed { written } => {
+                        collected.extend_from_slice(&out[..written]);
+                        break;
+                    }
+                    Progress::OutputFilled { consumed } => {
+                        collected.extend_from_slice(&out);
+                        pos += consumed;
+                    }
+                }
+            }
+        }
+        loop {
+            match codec.finish(&mut out).unwrap() {
+                DrainProgress::OutputFilled => collected.extend_from_slice(&out),
+                DrainProgress::Done { written } => {
+                    collected.extend_from_slice(&out[..written]);
+                    return collected;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn matches_one_shot_escape_for_any_split() {
+        let (mut input, _) = escape_transitions_fixture();
+        input.truncate(40);
+        input.extend_from_slice("€😀\u{1f}x".as_bytes());
+        let text = core::str::from_utf8(&input).unwrap();
+        let expected: Vec<u8> = escape_str(text)
+            .flat_map(|chunk| {
+                let mut v = chunk.literal().as_bytes().to_vec();
+                if let Some(s) = chunk.escaped() {
+                    v.extend_from_slice(s.as_bytes());
+                }
+                v
+            })
+            .collect();
+        for in_chunk in 1..=9 {
+            for out_chunk in 1..=9 {
+                let output = escape_in_pieces(&input, in_chunk, out_chunk);
+                assert_eq!(output, expected, "in {in_chunk} out {out_chunk}");
+            }
+        }
     }
 
     #[test]
@@ -306,10 +336,9 @@ mod tests {
 
     #[test]
     fn escape_spans_a_below_minimum_output_buffer() {
-        // A 1-byte output buffer can never fit a whole escape sequence
-        // atomically — `PendingEscape::Started` spreads it across as
-        // many calls as needed instead of erroring, the same way base64's carry lets
-        // an encoded group span calls smaller than it.
+        // A 1-byte output buffer can never fit a whole escape sequence.
+        // The carry stages the sequence and writes it over as many
+        // calls as necessary.
         let mut writer = CodecWriter::new(Vec::new(), json_enc(), vec![0u8; 1]).unwrap();
         writer.write_all(b"\x01").unwrap();
         let (out, _) = writer.finish().unwrap();
@@ -317,24 +346,21 @@ mod tests {
     }
 
     #[test]
-    fn finish_before_pending_literal_drains_errors_instead_of_panicking() {
-        // A caller that ignores `Progress::OutputFilled` and calls
-        // `finish` anyway has no legitimate way to recover those
-        // leftover literal bytes (they only ever existed in the prior
-        // `process` call's `input`), so this must surface as an error
-        // rather than panic on the empty-slice stand-in `finish` uses
-        // internally.
+    fn finish_after_output_filled_does_not_need_the_rest_of_the_input() {
+        // The 2-byte output takes "AA". The codec does not consume the
+        // third "A" and "\n", and it keeps no state for them. So
+        // `finish` ends the stream with no error.
         let mut codec = json_enc();
         let mut output = [0u8; 2];
         let progress = codec.process(b"AAA\n", &mut output).unwrap();
         assert_eq!(progress, Progress::OutputFilled { consumed: 2 });
-        assert_eq!(codec.pending_literal_len, 1);
+        assert_eq!(&output, b"AA");
 
         let mut finish_output = [0u8; 16];
-        let result = codec.finish(&mut finish_output);
-        let error = result.unwrap_err();
-        assert_eq!(error.kind, ErrorKind::CorruptStream);
-        assert_eq!(error.codec_subcode, SUBCODE_UNEXPECTED_END);
+        assert_eq!(
+            codec.finish(&mut finish_output).unwrap(),
+            DrainProgress::Done { written: 0 }
+        );
     }
 
     #[test]
@@ -385,7 +411,7 @@ mod tests {
     }
 
     #[test]
-    fn flush_keeps_a_pending_literal() {
+    fn flush_writes_nothing_for_unconsumed_input() {
         // A 1-byte output takes only "a". The codec did not consume
         // "b", so it holds no output for "b".
         let mut enc = json_enc();

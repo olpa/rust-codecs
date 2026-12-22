@@ -40,25 +40,6 @@ now ignores ASCII whitespace.
 
 ## Decisions
 
-### `JsonEnc` keeps state about bytes that it did not consume (decided 2026-10-01)
-
-`JsonEnc` stores `pending_literal_len` and `PendingEscape::NotStarted`.
-These describe input bytes that the codec has not consumed. The cache
-is safe only when the caller passes the same unconsumed bytes again.
-The `Codec` contract requires this.
-
-One case breaks the rule. A `write` can return `Ok(n)` with
-`n < buf.len()`, for example when the sink is full. The `Write`
-contract does not oblige the caller to pass `buf[n..]` next. If the
-caller passes other bytes, the codec can emit an unescaped quote, or it
-can panic.
-
-We keep the code as it is. The codec will move to its own crate and get
-a rewrite there. Check this case again when you rewrite it.
-
-`JsonEnc` also passes invalid UTF-8 through unchanged. The output can
-be invalid JSON. The module docs say so.
-
 ### `Base64Dec` ignores whitespace with every engine
 
 `Base64Dec` ignores whitespace for every engine. An alphabet with a

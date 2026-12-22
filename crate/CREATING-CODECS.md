@@ -84,15 +84,15 @@ Two mismatches follow:
   write a partial group either. It must render the group somewhere
   else, pass as much as fits, and keep the rest for the next call.
 
-Base64 solves both with a small internal buffer sized to one atomic
-unit: `PendingInput<3>` on the input side, `PendingOutput<4>` on the
-output side (`core/src/codecs/base64_shared.rs`).
+Base64 solves both with a small internal carry sized to one atomic
+unit: a partial unit of up to 3 bytes on the input side, and a staging
+buffer of 4 bytes on the output side (`AtomicUnitCarry` in
+`core/src/atomic_unit_carry.rs`).
 
-`Base64Enc::process` (`core/src/codecs/base64_enc.rs`) uses them in a
-fixed order:
+`AtomicUnitCarry::process` uses them in a fixed order:
 
-1. drain whatever `PendingOutput` already holds into `output`
-2. fill `PendingInput`; if a full group just completed, encode it
+1. drain whatever the staging buffer already holds into `output`
+2. fill the partial unit; if a full group just completed, encode it
 3. transform the rest of the input directly
 
 The general rule: a codec with an atomic transform unit needs a carry
@@ -108,7 +108,7 @@ Base64 is the counter-example: `finish` writes the format's padding.
 
 Only whole 3-byte groups pass through `Base64Enc::process`. A stream
 whose length is not a multiple of 3 always ends with 1 or 2 bytes
-still in `PendingInput` when the caller signals end-of-input. No more
+still in the partial unit when the caller signals end-of-input. No more
 input follows to complete that group. The base64 format defines what
 to do: pad the short group with `=` bytes. This keeps the decoded
 length correct.
@@ -122,8 +122,8 @@ rules, `finish` is not optional.
 holds internally. The codec decides how much to write. The stream does
 not end.
 
-Base64 again: `Base64Enc::flush` writes what `PendingOutput` holds. A
-partial group in `PendingInput` stays. Only `finish` can encode it,
+Base64 again: `Base64Enc::flush` writes what the staging buffer holds.
+A partial group in the partial unit stays. Only `finish` can encode it,
 because the encoding needs padding.
 
 ## Boundary-aware codecs
