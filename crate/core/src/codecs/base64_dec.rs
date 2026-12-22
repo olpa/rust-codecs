@@ -15,32 +15,32 @@ use base64::engine::general_purpose::{GeneralPurpose, STANDARD};
 use base64::engine::Engine;
 
 use super::base64_shared::{ENCODED_GROUP, GROUP, SUBCODE_UNEXPECTED_END};
-use crate::atomic_unit_carry::{AtomicUnitCarry, AtomicUnitConverter, ConvertStep, Tail};
+use crate::atomic_unit_carry::{AtomicUnitCarry, Tail, UnitAlignedCodec, UnitAlignedProgress};
 use crate::{Codec, DrainCodec, DrainProgress, Error, ErrorKind, Progress};
 
 /// The padding byte of base64.
 const PAD: u8 = b'=';
 
-/// The converter of [`Base64Dec`]: it decodes whole groups.
+/// The inner codec of [`Base64Dec`]: it decodes whole groups.
 #[derive(Clone)]
-struct Base64DecUnits<E> {
+struct Base64DecInner<E> {
     engine: E,
     /// A group with padding was decoded. It ends the data: more input
     /// is an error.
     done: bool,
 }
 
-impl<E: Engine> Base64DecUnits<E> {
+impl<E: Engine> Base64DecInner<E> {
     /// Decode the whole groups of `src` into `dst` one by one. Stop at
     /// the first corrupt group, or after a group with padding. `dst`
     /// must have room for all groups.
     ///
-    /// Return the counts after the last good group, or the error step.
+    /// Return the counts after the last good group, or the error.
     fn decode_group_by_group(
         &mut self,
         src: &[u8],
         dst: &mut [u8],
-    ) -> Result<(usize, usize), ConvertStep> {
+    ) -> Result<(usize, usize), Error> {
         let mut consumed = 0;
         let mut written = 0;
         for group in src.as_chunks::<ENCODED_GROUP>().0 {
@@ -48,12 +48,12 @@ impl<E: Engine> Base64DecUnits<E> {
                 .engine
                 .decode_slice(group, &mut dst[written..written + GROUP])
             else {
-                return Err(ConvertStep::failed(
-                    ErrorKind::CorruptStream,
-                    0,
+                return Err(Error {
+                    kind: ErrorKind::CorruptStream,
+                    codec_subcode: 0,
                     consumed,
                     written,
-                ));
+                });
             };
             consumed += ENCODED_GROUP;
             written += n;
@@ -66,7 +66,7 @@ impl<E: Engine> Base64DecUnits<E> {
     }
 }
 
-impl<E: Engine> AtomicUnitConverter for Base64DecUnits<E> {
+impl<E: Engine> UnitAlignedCodec for Base64DecInner<E> {
     type Input = [u8];
 
     // `split` gives no `Invalid` tail. `step` finds corrupt groups.
@@ -95,9 +95,14 @@ impl<E: Engine> AtomicUnitConverter for Base64DecUnits<E> {
         (groups, Tail::Incomplete(rest))
     }
 
-    fn step(&mut self, src: &[u8], dst: &mut [u8]) -> ConvertStep {
+    fn step(&mut self, src: &[u8], dst: &mut [u8]) -> Result<UnitAlignedProgress, Error> {
         if self.done {
-            return ConvertStep::failed(ErrorKind::CorruptStream, 0, 0, 0);
+            return Err(Error {
+                kind: ErrorKind::CorruptStream,
+                codec_subcode: 0,
+                consumed: 0,
+                written: 0,
+            });
         }
 
         //
@@ -117,37 +122,44 @@ impl<E: Engine> AtomicUnitConverter for Base64DecUnits<E> {
                 }
                 (block.len(), written)
             }
-            Err(_) => match self.decode_group_by_group(block, block_dst) {
-                Ok(counts) => counts,
-                Err(step) => return step,
-            },
+            Err(_) => self.decode_group_by_group(block, block_dst)?,
         };
 
         //
         // Report why the step stopped
         //
         if consumed == src.len() {
-            return ConvertStep::input_empty(consumed, written);
+            return Ok(UnitAlignedProgress::InputConsumed { written });
         }
         if self.done {
             // Input after the group with padding.
-            return ConvertStep::failed(ErrorKind::CorruptStream, 0, consumed, written);
+            return Err(Error {
+                kind: ErrorKind::CorruptStream,
+                codec_subcode: 0,
+                consumed,
+                written,
+            });
         }
-        ConvertStep::next_does_not_fit(consumed, written)
+        Ok(UnitAlignedProgress::NextDoesNotFit { consumed, written })
     }
 
     /// Decode the short final group. It is valid only for an engine
     /// that does not require padding.
-    fn end(&mut self, partial: &[u8], dst: &mut [u8]) -> ConvertStep {
+    fn end(&mut self, partial: &[u8], dst: &mut [u8]) -> Result<UnitAlignedProgress, Error> {
         if partial.is_empty() {
-            return ConvertStep::input_empty(0, 0);
+            return Ok(UnitAlignedProgress::InputConsumed { written: 0 });
         }
         match self.engine.decode_slice(partial, dst) {
-            Ok(written) => ConvertStep::input_empty(partial.len(), written),
+            Ok(written) => Ok(UnitAlignedProgress::InputConsumed { written }),
             // The stream ended before the group is complete. The error
             // of the `base64` crate depends on the length of the group,
             // so do not look at it.
-            Err(_) => ConvertStep::failed(ErrorKind::CorruptStream, SUBCODE_UNEXPECTED_END, 0, 0),
+            Err(_) => Err(Error {
+                kind: ErrorKind::CorruptStream,
+                codec_subcode: SUBCODE_UNEXPECTED_END,
+                consumed: 0,
+                written: 0,
+            }),
         }
     }
 }
@@ -156,7 +168,7 @@ impl<E: Engine> AtomicUnitConverter for Base64DecUnits<E> {
 /// padding behavior) it decodes with.
 #[derive(Clone)]
 pub struct Base64Dec<E: Engine = GeneralPurpose>(
-    AtomicUnitCarry<Base64DecUnits<E>, ENCODED_GROUP, GROUP>,
+    AtomicUnitCarry<Base64DecInner<E>, ENCODED_GROUP, GROUP>,
 );
 
 /// It shows the engine's config and the number of pending bytes, but
@@ -166,12 +178,12 @@ where
     E::Config: core::fmt::Debug,
 {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        let units = self.0.converter();
+        let inner = self.0.get_ref();
         f.debug_struct("Base64Dec")
-            .field("config", units.engine.config())
+            .field("config", inner.engine.config())
             .field("pending_input", &self.0.in_partial_unit_len())
             .field("pending_output", &self.0.out_staged_len())
-            .field("done", &units.done)
+            .field("done", &inner.done)
             .finish_non_exhaustive()
     }
 }
@@ -183,7 +195,7 @@ impl<E: Engine> Base64Dec<E> {
     /// The decoder ignores ASCII whitespace. Do not use an alphabet
     /// that contains a space.
     pub fn with_engine(engine: E) -> Self {
-        Self(AtomicUnitCarry::new(Base64DecUnits {
+        Self(AtomicUnitCarry::new(Base64DecInner {
             engine,
             done: false,
         }))

@@ -46,7 +46,7 @@ use ::encoding_rs::{CoderResult, Decoder, DecoderResult, Encoder, EncoderResult,
 #[cfg(test)]
 use crate::atomic_unit_carry::error;
 use crate::atomic_unit_carry::{
-    split_utf8, AtomicUnitCarry, AtomicUnitConverter, ConvertStep, ConvertStop, Tail,
+    split_utf8, AtomicUnitCarry, Tail, UnitAlignedCodec, UnitAlignedProgress,
 };
 use crate::{Codec, DrainCodec, DrainProgress, Error, ErrorKind, Progress};
 
@@ -105,7 +105,7 @@ pub const SUBCODE_INCOMPLETE_UTF8: usize = 4;
 /// The size of the staging buffer.
 ///
 /// If an output unit does not fit into `output`, the carry writes it
-/// into the staging buffer first. One step of the converter must fit
+/// into the staging buffer first. One step of the inner codec must fit
 /// into this buffer.
 ///
 /// The worst case is an encoder in [`ErrorMode::Replace`]: it needs
@@ -127,44 +127,55 @@ type Carry<C> = AtomicUnitCarry<C, MAX_UTF8_CHAR_LEN, STAGING_LEN>;
 
 /// An `encoding_rs::Decoder` with its error mode.
 #[derive(Debug)]
-struct ToUtf8Units {
+struct ToUtf8Inner {
     decoder: Decoder,
     mode: ErrorMode,
     had_replacements: bool,
 }
 
-impl ToUtf8Units {
+impl ToUtf8Inner {
     /// Call the decoder once. `last` marks the end of the stream.
-    fn decode(&mut self, src: &[u8], dst: &mut [u8], last: bool) -> ConvertStep {
+    fn decode(
+        &mut self,
+        src: &[u8],
+        dst: &mut [u8],
+        last: bool,
+    ) -> Result<UnitAlignedProgress, Error> {
         match self.mode {
             ErrorMode::Replace => {
                 let (result, read, written, replaced) = self.decoder.decode_to_utf8(src, dst, last);
                 self.had_replacements |= replaced;
-                let stop = match result {
-                    CoderResult::InputEmpty => ConvertStop::InputEmpty,
-                    CoderResult::OutputFull => ConvertStop::NextDoesNotFit,
-                };
-                ConvertStep::new(stop, read, written)
+                match result {
+                    CoderResult::InputEmpty => Ok(UnitAlignedProgress::InputConsumed { written }),
+                    CoderResult::OutputFull => Ok(UnitAlignedProgress::NextDoesNotFit {
+                        consumed: read,
+                        written,
+                    }),
+                }
             }
             ErrorMode::Fatal => {
                 let (result, read, written) = self
                     .decoder
                     .decode_to_utf8_without_replacement(src, dst, last);
-                let stop = match result {
-                    DecoderResult::InputEmpty => ConvertStop::InputEmpty,
-                    DecoderResult::OutputFull => ConvertStop::NextDoesNotFit,
-                    DecoderResult::Malformed(_, _) => ConvertStop::Failed {
+                match result {
+                    DecoderResult::InputEmpty => Ok(UnitAlignedProgress::InputConsumed { written }),
+                    DecoderResult::OutputFull => Ok(UnitAlignedProgress::NextDoesNotFit {
+                        consumed: read,
+                        written,
+                    }),
+                    DecoderResult::Malformed(_, _) => Err(Error {
                         kind: ErrorKind::CorruptStream,
                         codec_subcode: SUBCODE_MALFORMED,
-                    },
-                };
-                ConvertStep::new(stop, read, written)
+                        consumed: read,
+                        written,
+                    }),
+                }
             }
         }
     }
 }
 
-impl AtomicUnitConverter for ToUtf8Units {
+impl UnitAlignedCodec for ToUtf8Inner {
     type Input = [u8];
 
     // `split` gives no `Invalid` tail. The decoder reports malformed
@@ -176,13 +187,13 @@ impl AtomicUnitConverter for ToUtf8Units {
         (bytes, Tail::Empty)
     }
 
-    fn step(&mut self, src: &[u8], dst: &mut [u8]) -> ConvertStep {
+    fn step(&mut self, src: &[u8], dst: &mut [u8]) -> Result<UnitAlignedProgress, Error> {
         self.decode(src, dst, false)
     }
 
     /// The carry keeps no partial unit for a decoder, so `partial` is
     /// empty. The decoder fails on its own partial unit.
-    fn end(&mut self, partial: &[u8], dst: &mut [u8]) -> ConvertStep {
+    fn end(&mut self, partial: &[u8], dst: &mut [u8]) -> Result<UnitAlignedProgress, Error> {
         self.decode(partial, dst, true)
     }
 }
@@ -222,12 +233,12 @@ impl AtomicUnitConverter for ToUtf8Units {
 ///   panics if a decoder is used after the end of its stream, and this
 ///   error prevents that.
 #[derive(Debug)]
-pub struct ToUtf8AsCodec(Carry<ToUtf8Units>);
+pub struct ToUtf8AsCodec(Carry<ToUtf8Inner>);
 
 impl ToUtf8AsCodec {
     /// A decoder adapter for `inner`.
     pub fn new(inner: Decoder, mode: ErrorMode) -> Self {
-        Self(Carry::new(ToUtf8Units {
+        Self(Carry::new(ToUtf8Inner {
             decoder: inner,
             mode,
             had_replacements: false,
@@ -236,7 +247,7 @@ impl ToUtf8AsCodec {
 
     /// The inner decoder.
     pub fn get_ref(&self) -> &Decoder {
-        &self.0.converter().decoder
+        &self.0.get_ref().decoder
     }
 
     // `ToUtf8AsCodec` and `FromUtf8AsCodec` have no `get_mut` method. Do
@@ -248,30 +259,30 @@ impl ToUtf8AsCodec {
     /// The inner decoder, by value. The adapter loses the output that it
     /// did not write yet.
     pub fn into_inner(self) -> Decoder {
-        self.0.into_converter().decoder
+        self.0.into_inner().decoder
     }
 
     /// The encoding of the decoder. BOM sniffing can change it after
     /// the first bytes of input.
     pub fn encoding(&self) -> &'static Encoding {
-        self.0.converter().decoder.encoding()
+        self.0.get_ref().decoder.encoding()
     }
 
     /// The error mode.
     pub fn mode(&self) -> ErrorMode {
-        self.0.converter().mode
+        self.0.get_ref().mode
     }
 
     /// Whether the decoder wrote U+FFFD for malformed input. Only in
     /// [`ErrorMode::Replace`]. The value stays until
     /// [`clear_had_replacements`](Self::clear_had_replacements).
     pub fn had_replacements(&self) -> bool {
-        self.0.converter().had_replacements
+        self.0.get_ref().had_replacements
     }
 
     /// Reset [`had_replacements`](Self::had_replacements) to `false`.
     pub fn clear_had_replacements(&mut self) {
-        self.0.converter_mut().had_replacements = false;
+        self.0.get_mut().had_replacements = false;
     }
 }
 
@@ -304,7 +315,7 @@ impl Codec for ToUtf8AsCodec {
 
 /// An `encoding_rs::Encoder` with its error mode.
 #[derive(Debug)]
-struct FromUtf8Units {
+struct FromUtf8Inner {
     encoder: Encoder,
     mode: ErrorMode,
     had_unmappables: bool,
@@ -312,42 +323,53 @@ struct FromUtf8Units {
     unmappable: Option<char>,
 }
 
-impl FromUtf8Units {
+impl FromUtf8Inner {
     /// Call the encoder once. `last` marks the end of the stream.
-    fn encode(&mut self, src: &str, dst: &mut [u8], last: bool) -> ConvertStep {
+    fn encode(
+        &mut self,
+        src: &str,
+        dst: &mut [u8],
+        last: bool,
+    ) -> Result<UnitAlignedProgress, Error> {
         match self.mode {
             ErrorMode::Replace => {
                 let (result, read, written, replaced) =
                     self.encoder.encode_from_utf8(src, dst, last);
                 self.had_unmappables |= replaced;
-                let stop = match result {
-                    CoderResult::InputEmpty => ConvertStop::InputEmpty,
-                    CoderResult::OutputFull => ConvertStop::NextDoesNotFit,
-                };
-                ConvertStep::new(stop, read, written)
+                match result {
+                    CoderResult::InputEmpty => Ok(UnitAlignedProgress::InputConsumed { written }),
+                    CoderResult::OutputFull => Ok(UnitAlignedProgress::NextDoesNotFit {
+                        consumed: read,
+                        written,
+                    }),
+                }
             }
             ErrorMode::Fatal => {
                 let (result, read, written) = self
                     .encoder
                     .encode_from_utf8_without_replacement(src, dst, last);
-                let stop = match result {
-                    EncoderResult::InputEmpty => ConvertStop::InputEmpty,
-                    EncoderResult::OutputFull => ConvertStop::NextDoesNotFit,
+                match result {
+                    EncoderResult::InputEmpty => Ok(UnitAlignedProgress::InputConsumed { written }),
+                    EncoderResult::OutputFull => Ok(UnitAlignedProgress::NextDoesNotFit {
+                        consumed: read,
+                        written,
+                    }),
                     EncoderResult::Unmappable(c) => {
                         self.unmappable = Some(c);
-                        ConvertStop::Failed {
+                        Err(Error {
                             kind: ErrorKind::Unsupported,
                             codec_subcode: SUBCODE_UNMAPPABLE,
-                        }
+                            consumed: read,
+                            written,
+                        })
                     }
-                };
-                ConvertStep::new(stop, read, written)
+                }
             }
         }
     }
 }
 
-impl AtomicUnitConverter for FromUtf8Units {
+impl UnitAlignedCodec for FromUtf8Inner {
     type Input = str;
 
     const SUBCODE_INVALID: usize = SUBCODE_INVALID_UTF8;
@@ -356,15 +378,20 @@ impl AtomicUnitConverter for FromUtf8Units {
         split_utf8(bytes)
     }
 
-    fn step(&mut self, src: &str, dst: &mut [u8]) -> ConvertStep {
+    fn step(&mut self, src: &str, dst: &mut [u8]) -> Result<UnitAlignedProgress, Error> {
         self.encode(src, dst, false)
     }
 
     /// Fail on an incomplete character, and do not call the encoder.
     /// The next `finish` call ends the stream of the encoder.
-    fn end(&mut self, partial: &[u8], dst: &mut [u8]) -> ConvertStep {
+    fn end(&mut self, partial: &[u8], dst: &mut [u8]) -> Result<UnitAlignedProgress, Error> {
         if !partial.is_empty() {
-            return ConvertStep::failed(ErrorKind::CorruptStream, SUBCODE_INCOMPLETE_UTF8, 0, 0);
+            return Err(Error {
+                kind: ErrorKind::CorruptStream,
+                codec_subcode: SUBCODE_INCOMPLETE_UTF8,
+                consumed: 0,
+                written: 0,
+            });
         }
         self.encode("", dst, true)
     }
@@ -409,12 +436,12 @@ impl AtomicUnitConverter for FromUtf8Units {
 ///   panics if an encoder is used after the end of its stream, and this
 ///   error prevents that.
 #[derive(Debug)]
-pub struct FromUtf8AsCodec(Carry<FromUtf8Units>);
+pub struct FromUtf8AsCodec(Carry<FromUtf8Inner>);
 
 impl FromUtf8AsCodec {
     /// An encoder adapter for `inner`.
     pub fn new(inner: Encoder, mode: ErrorMode) -> Self {
-        Self(Carry::new(FromUtf8Units {
+        Self(Carry::new(FromUtf8Inner {
             encoder: inner,
             mode,
             had_unmappables: false,
@@ -424,7 +451,7 @@ impl FromUtf8AsCodec {
 
     /// The inner encoder.
     pub fn get_ref(&self) -> &Encoder {
-        &self.0.converter().encoder
+        &self.0.get_ref().encoder
     }
 
     // Do not add `get_mut`. See the comment in `ToUtf8AsCodec`.
@@ -432,41 +459,41 @@ impl FromUtf8AsCodec {
     /// The inner encoder, by value. The adapter loses the output that it
     /// did not write yet, and a partial character.
     pub fn into_inner(self) -> Encoder {
-        self.0.into_converter().encoder
+        self.0.into_inner().encoder
     }
 
     /// The encoding of the encoder.
     pub fn encoding(&self) -> &'static Encoding {
-        self.0.converter().encoder.encoding()
+        self.0.get_ref().encoder.encoding()
     }
 
     /// The error mode.
     pub fn mode(&self) -> ErrorMode {
-        self.0.converter().mode
+        self.0.get_ref().mode
     }
 
     /// Whether the encoder wrote a numeric character reference for an
     /// unmappable character. Only in [`ErrorMode::Replace`]. The value
     /// stays until [`clear_had_unmappables`](Self::clear_had_unmappables).
     pub fn had_unmappables(&self) -> bool {
-        self.0.converter().had_unmappables
+        self.0.get_ref().had_unmappables
     }
 
     /// Reset [`had_unmappables`](Self::had_unmappables) to `false`.
     pub fn clear_had_unmappables(&mut self) {
-        self.0.converter_mut().had_unmappables = false;
+        self.0.get_mut().had_unmappables = false;
     }
 
     /// The character of the last unmappable error. Only in
     /// [`ErrorMode::Fatal`]. The value stays until the next unmappable
     /// error or [`clear_unmappable`](Self::clear_unmappable).
     pub fn unmappable(&self) -> Option<char> {
-        self.0.converter().unmappable
+        self.0.get_ref().unmappable
     }
 
     /// Reset [`unmappable`](Self::unmappable) to `None`.
     pub fn clear_unmappable(&mut self) {
-        self.0.converter_mut().unmappable = None;
+        self.0.get_mut().unmappable = None;
     }
 }
 

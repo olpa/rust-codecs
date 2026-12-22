@@ -11,26 +11,29 @@ use base64::engine::general_purpose::{GeneralPurpose, STANDARD};
 use base64::engine::Engine;
 
 use super::base64_shared::{ENCODED_GROUP, GROUP, SUBCODE_INTERNAL_BUFFER};
-use crate::atomic_unit_carry::{AtomicUnitCarry, AtomicUnitConverter, ConvertStep, Tail};
+use crate::atomic_unit_carry::{AtomicUnitCarry, Tail, UnitAlignedCodec, UnitAlignedProgress};
 use crate::{Codec, DrainCodec, DrainProgress, Error, ErrorKind, Progress};
 
-/// The converter of [`Base64Enc`]: it encodes whole groups.
+/// The inner codec of [`Base64Enc`]: it encodes whole groups.
 #[derive(Clone)]
-struct Base64EncUnits<E> {
+struct Base64EncInner<E> {
     engine: E,
 }
 
-impl<E: Engine> Base64EncUnits<E> {
+impl<E: Engine> Base64EncInner<E> {
     /// Encode `src` into the start of `dst`. `dst` must have room for
     /// the result.
-    fn encode(&self, src: &[u8], dst: &mut [u8]) -> Result<usize, ConvertStep> {
-        self.engine.encode_slice(src, dst).map_err(|_| {
-            ConvertStep::failed(ErrorKind::ContractViolation, SUBCODE_INTERNAL_BUFFER, 0, 0)
+    fn encode(&self, src: &[u8], dst: &mut [u8]) -> Result<usize, Error> {
+        self.engine.encode_slice(src, dst).map_err(|_| Error {
+            kind: ErrorKind::ContractViolation,
+            codec_subcode: SUBCODE_INTERNAL_BUFFER,
+            consumed: 0,
+            written: 0,
         })
     }
 }
 
-impl<E: Engine> AtomicUnitConverter for Base64EncUnits<E> {
+impl<E: Engine> UnitAlignedCodec for Base64EncInner<E> {
     type Input = [u8];
 
     // Any bytes are valid input.
@@ -46,27 +49,22 @@ impl<E: Engine> AtomicUnitConverter for Base64EncUnits<E> {
         (groups, Tail::Incomplete(rest))
     }
 
-    fn step(&mut self, src: &[u8], dst: &mut [u8]) -> ConvertStep {
+    fn step(&mut self, src: &[u8], dst: &mut [u8]) -> Result<UnitAlignedProgress, Error> {
         let groups = (src.len() / GROUP).min(dst.len() / ENCODED_GROUP);
         let consumed = groups * GROUP;
-        let written = match self.encode(&src[..consumed], &mut dst[..groups * ENCODED_GROUP]) {
-            Ok(written) => written,
-            Err(step) => return step,
-        };
+        let written = self.encode(&src[..consumed], &mut dst[..groups * ENCODED_GROUP])?;
         if consumed == src.len() {
-            ConvertStep::input_empty(consumed, written)
+            Ok(UnitAlignedProgress::InputConsumed { written })
         } else {
-            ConvertStep::next_does_not_fit(consumed, written)
+            Ok(UnitAlignedProgress::NextDoesNotFit { consumed, written })
         }
     }
 
     /// Encode the short final group. The engine adds the padding, if
     /// its config asks for padding.
-    fn end(&mut self, partial: &[u8], dst: &mut [u8]) -> ConvertStep {
-        match self.encode(partial, dst) {
-            Ok(written) => ConvertStep::input_empty(partial.len(), written),
-            Err(step) => step,
-        }
+    fn end(&mut self, partial: &[u8], dst: &mut [u8]) -> Result<UnitAlignedProgress, Error> {
+        let written = self.encode(partial, dst)?;
+        Ok(UnitAlignedProgress::InputConsumed { written })
     }
 }
 
@@ -74,7 +72,7 @@ impl<E: Engine> AtomicUnitConverter for Base64EncUnits<E> {
 /// padding behavior) it encodes with.
 #[derive(Clone)]
 pub struct Base64Enc<E: Engine = GeneralPurpose>(
-    AtomicUnitCarry<Base64EncUnits<E>, GROUP, ENCODED_GROUP>,
+    AtomicUnitCarry<Base64EncInner<E>, GROUP, ENCODED_GROUP>,
 );
 
 /// It shows the engine's config and the number of pending bytes, but
@@ -85,7 +83,7 @@ where
 {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("Base64Enc")
-            .field("config", self.0.converter().engine.config())
+            .field("config", self.0.get_ref().engine.config())
             .field("pending_input", &self.0.in_partial_unit_len())
             .field("pending_output", &self.0.out_staged_len())
             .finish_non_exhaustive()
@@ -96,7 +94,7 @@ impl<E: Engine> Base64Enc<E> {
     /// Build a [`Base64Enc`] that encodes with a caller-supplied `Engine`
     /// (e.g. `base64::engine::general_purpose::URL_SAFE_NO_PAD`).
     pub fn with_engine(engine: E) -> Self {
-        Self(AtomicUnitCarry::new(Base64EncUnits { engine }))
+        Self(AtomicUnitCarry::new(Base64EncInner { engine }))
     }
 }
 

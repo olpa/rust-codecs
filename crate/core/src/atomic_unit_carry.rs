@@ -144,20 +144,20 @@
 //
 // ## Terms
 //
-// - Converter: the part of a codec that converts whole units. It
-//   implements [`AtomicUnitConverter`].
+// - Inner codec: the part of a codec that converts whole units. It
+//   implements [`UnitAlignedCodec`].
 // - Partial unit: an incomplete input unit at the end of an input.
 //   The carry keeps it until the next input completes it.
-// - Staged bytes: output that the converter wrote, but that did not
+// - Staged bytes: output that the inner codec wrote, but that did not
 //   fit into the output of the caller. The carry keeps them in the
 //   staging buffer.
 //
 // ## Data flow
 //
 // ```text
-// input --+-- completes the partial unit --> converter --> staging --> output
+// input --+-- completes the partial unit --> inner codec --> staging --> output
 //         |
-//         +-- the rest ---------------------> converter -------------> output
+//         +-- the rest ---------------------> inner codec -------------> output
 //         |                                       |
 //         |                                       +-- overflow --> staging
 //         |
@@ -179,8 +179,8 @@
 // `finish` has three steps.
 //
 // 1. Write the staged bytes. Then report a pending error.
-// 2. Give the partial unit to [`AtomicUnitConverter::end`]. The
-//    converter converts it, or fails. Then the converter writes its
+// 2. Give the partial unit to [`UnitAlignedCodec::end`]. The
+//    inner codec converts it, or fails. Then the inner codec writes its
 //    last bytes. They go into the empty staging buffer.
 // 3. Write the staged bytes.
 //
@@ -204,34 +204,31 @@
 //
 // # Errors of the carry
 //
-// The carry checks what the converter reports. If a check fails, the
+// The carry checks what the inner codec reports. If a check fails, the
 // carry reports [`ErrorKind::ContractViolation`] with one of these
 // subcodes:
 //
-// - [`Error::SUBCODE_BYTE_COUNT_CLAIM`]: the converter reported more
+// - [`Error::SUBCODE_BYTE_COUNT_CLAIM`]: the inner codec reported more
 //   bytes than it got.
 // - A subcode from 0x101 to 0x1FF: see the `SUBCODE_*` constants of
 //   this module.
 //
-// A converter must not report `ContractViolation` with a subcode from
+// An inner codec must not report `ContractViolation` with a subcode from
 // 0x101 to 0x1FF. The carry reserves this range.
 
 use crate::step::FinishPhase;
-use crate::{DrainProgress, Error, ErrorKind, Progress, TransferCounts};
+use crate::{DrainProgress, Error, ErrorKind, Progress};
 
 // ----
 // Subcodes
 // ----
 
-/// The converter wrote no more into the staging buffer than fits
+/// The inner codec wrote no more into the staging buffer than fits
 /// into the output, but it still reported that the output is full.
 pub const SUBCODE_NO_PROGRESS: usize = 0x101;
-/// The converter reported the end of input, but it did not read all
-/// of the input.
-pub const SUBCODE_INPUT_LEFT: usize = 0x102;
-/// The converter stopped at a position inside a UTF-8 character.
+/// The inner codec stopped at a position inside a UTF-8 character.
 pub const SUBCODE_NOT_CHAR_BOUNDARY: usize = 0x103;
-/// At the end of the stream, the final output of the converter did
+/// At the end of the stream, the final output of the inner codec did
 /// not fit into the empty staging buffer.
 pub const SUBCODE_END_TOO_LONG: usize = 0x104;
 /// An incomplete unit does not fit into the partial unit buffer.
@@ -265,10 +262,10 @@ fn shift_error(e: Error, consumed: usize, written: usize) -> Error {
 // Staging buffer
 // ----
 
-/// The staging buffer: bytes from the converter that wait for room in
+/// The staging buffer: bytes from the inner codec that wait for room in
 /// `output`. The bytes `buf[pos..end]` are still to write.
 ///
-/// `N` must hold the largest output of one converter step.
+/// `N` must hold the largest output of one step of the inner codec.
 #[derive(Debug, Clone)]
 struct Staged<const N: usize> {
     buf: [u8; N],
@@ -346,72 +343,54 @@ impl<const N: usize> PartialUnit<N> {
 }
 
 // ----
-// Converter
+// Inner codec
 // ----
 
-/// Why one call of the converter stopped.
-pub enum ConvertStop {
-    /// The converter read all of its input.
-    InputEmpty,
-    /// The next output unit does not fit into the rest of the output.
-    NextDoesNotFit,
-    /// The converter found an error.
-    Failed {
-        kind: ErrorKind,
-        codec_subcode: usize,
-    },
+/// How a call of a [`UnitAlignedCodec`] ended without an error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnitAlignedProgress {
+    /// The call read all of its input and wrote `written` bytes.
+    InputConsumed { written: usize },
+    /// The call read `consumed` bytes and wrote `written` bytes. The
+    /// next output unit does not fit into the rest of the output.
+    NextDoesNotFit { consumed: usize, written: usize },
 }
 
-/// The result of one call of the converter.
-pub struct ConvertStep {
-    stop: ConvertStop,
-    counts: TransferCounts,
-}
-
-impl ConvertStep {
-    /// A step that stopped for `stop`, after `consumed` input bytes and
-    /// `written` output bytes.
-    pub fn new(stop: ConvertStop, consumed: usize, written: usize) -> Self {
-        Self {
-            stop,
-            counts: TransferCounts { consumed, written },
+impl UnitAlignedProgress {
+    /// The [`Progress::validated`] counterpart for [`UnitAlignedCodec`].
+    pub fn validated(
+        self,
+        input_len: usize,
+        output_len: usize,
+    ) -> Result<UnitAlignedProgress, Error> {
+        let honest = match self {
+            UnitAlignedProgress::InputConsumed { written } => written <= output_len,
+            UnitAlignedProgress::NextDoesNotFit { consumed, written } => {
+                consumed <= input_len && written <= output_len
+            }
+        };
+        if honest {
+            Ok(self)
+        } else {
+            Err(error(
+                ErrorKind::ContractViolation,
+                Error::SUBCODE_BYTE_COUNT_CLAIM,
+                0,
+                0,
+            ))
         }
     }
 
-    /// A step that read all `consumed` bytes of its input.
-    pub fn input_empty(consumed: usize, written: usize) -> Self {
-        Self::new(ConvertStop::InputEmpty, consumed, written)
-    }
-
-    /// A step that stopped before the next output unit.
-    pub fn next_does_not_fit(consumed: usize, written: usize) -> Self {
-        Self::new(ConvertStop::NextDoesNotFit, consumed, written)
-    }
-
-    /// A step that found an error after `consumed` and `written`
-    /// bytes.
-    pub fn failed(kind: ErrorKind, codec_subcode: usize, consumed: usize, written: usize) -> Self {
-        Self::new(
-            ConvertStop::Failed {
-                kind,
-                codec_subcode,
-            },
-            consumed,
-            written,
-        )
-    }
-
-    fn contract_violation(codec_subcode: usize, consumed: usize, written: usize) -> Self {
-        Self::failed(
-            ErrorKind::ContractViolation,
-            codec_subcode,
-            consumed,
-            written,
-        )
+    /// The number of bytes that the call wrote.
+    fn written(self) -> usize {
+        match self {
+            UnitAlignedProgress::InputConsumed { written }
+            | UnitAlignedProgress::NextDoesNotFit { written, .. } => written,
+        }
     }
 }
 
-/// The input of a converter: bytes, or UTF-8 text.
+/// The input of an inner codec: bytes, or UTF-8 text.
 ///
 /// The trait is sealed: only `[u8]` and `str` implement it.
 pub trait Input: sealed::Sealed {
@@ -454,8 +433,8 @@ impl Input for str {
     }
 }
 
-/// The bytes after the input that the converter can read. See
-/// [`AtomicUnitConverter::split`].
+/// The bytes after the input that the inner codec can read. See
+/// [`UnitAlignedCodec::split`].
 pub enum Tail<'a> {
     /// No bytes are left.
     Empty,
@@ -467,33 +446,34 @@ pub enum Tail<'a> {
     Invalid(&'a [u8]),
 }
 
-/// The part of a codec that converts whole units.
+/// A codec that gets and gives whole units only.
 ///
-/// The converter does not need to accept any split. The carry calls it
-/// only with whole input units, and gives it an output with room for
-/// the next output unit, or the staging buffer.
-pub trait AtomicUnitConverter {
-    /// What the converter reads.
+/// The inner codec does not need to accept any split. The carry calls
+/// it only with whole input units, and gives it an output with room
+/// for the next output unit, or the staging buffer. [`AtomicUnitCarry`]
+/// makes it a [`Codec`](crate::Codec).
+pub trait UnitAlignedCodec {
+    /// What the inner codec reads.
     type Input: Input + ?Sized + 'static;
 
     /// The subcode of the error for a [`Tail::Invalid`].
     const SUBCODE_INVALID: usize;
 
-    /// Split `bytes` into the input that the converter can read, and
+    /// Split `bytes` into the input that the inner codec can read, and
     /// the tail.
     ///
     /// The carry calls `split` also on a partial unit, after each byte
-    /// that it adds. The result can depend on the state of the
-    /// converter.
+    /// that it adds. The result can depend on the state of the inner
+    /// codec.
     fn split<'a>(&self, bytes: &'a [u8]) -> (&'a Self::Input, Tail<'a>);
 
     /// Convert `src` into `dst`. Write only whole output units.
     ///
-    /// - Read all of `src`: [`ConvertStop::InputEmpty`].
+    /// - Read all of `src`: [`UnitAlignedProgress::InputConsumed`].
     /// - Stop before an output unit that does not fit into the rest of
-    ///   `dst`: [`ConvertStop::NextDoesNotFit`].
-    /// - Find an error: [`ConvertStop::Failed`]. The counts tell where.
-    fn step(&mut self, src: &Self::Input, dst: &mut [u8]) -> ConvertStep;
+    ///   `dst`: [`UnitAlignedProgress::NextDoesNotFit`].
+    /// - Find an error: an [`Error`]. Its counts tell where.
+    fn step(&mut self, src: &Self::Input, dst: &mut [u8]) -> Result<UnitAlignedProgress, Error>;
 
     /// End the stream. `partial` is the partial unit: no more input
     /// can complete it. It can be empty. `dst` is the empty staging
@@ -501,14 +481,14 @@ pub trait AtomicUnitConverter {
     ///
     /// Convert the partial unit, or fail. Then write the last bytes of
     /// the stream, if the format has them. On success, report
-    /// [`ConvertStop::InputEmpty`], with `consumed` equal to the length
-    /// of `partial`.
-    fn end(&mut self, partial: &[u8], dst: &mut [u8]) -> ConvertStep;
+    /// [`UnitAlignedProgress::InputConsumed`]. All output must fit
+    /// into `dst`.
+    fn end(&mut self, partial: &[u8], dst: &mut [u8]) -> Result<UnitAlignedProgress, Error>;
 }
 
 /// Split `bytes` into the longest valid UTF-8 prefix, and what comes
-/// after it. A converter with UTF-8 input can use it as
-/// [`AtomicUnitConverter::split`].
+/// after it. An inner codec with UTF-8 input can use it as
+/// [`UnitAlignedCodec::split`].
 pub fn split_utf8(bytes: &[u8]) -> (&str, Tail<'_>) {
     // The first chunk of `utf8_chunks` has the longest valid prefix
     // possible, then the invalid bytes after it.
@@ -532,35 +512,39 @@ pub fn split_utf8(bytes: &[u8]) -> (&str, Tail<'_>) {
 }
 
 /// If the output of the caller has no room for a whole output unit,
-/// the staging buffer gives the converter this room, so that the
+/// the staging buffer gives the inner codec this room, so that the
 /// caller makes progress.
 ///
 /// - `staged` must be empty.
 /// - The counts of the result are relative to `src`, and `written`
 ///   counts the staged bytes.
-fn step_into_staged<C: AtomicUnitConverter, const S: usize>(
-    converter: &mut C,
+fn step_into_staged<C: UnitAlignedCodec, const S: usize>(
+    inner: &mut C,
     src: &C::Input,
     staged: &mut Staged<S>,
-) -> ConvertStep {
+) -> Result<UnitAlignedProgress, Error> {
     debug_assert!(
         staged.is_empty(),
         "step_into_staged: `staged` should be empty"
     );
-    let step = converter.step(src, &mut staged.buf);
-    let TransferCounts { consumed, written } = step.counts;
-    if let Err(e) = check_counts(step.counts, src.len(), S) {
-        return ConvertStep::contract_violation(e.codec_subcode, e.consumed, e.written);
-    }
+    let result = inner.step(src, &mut staged.buf);
+    stage(result, src.len(), staged)
+}
+
+/// Check the counts of a call that wrote into `staged.buf`. Then mark
+/// the written bytes as staged, also before an error.
+fn stage<const S: usize>(
+    result: Result<UnitAlignedProgress, Error>,
+    input_len: usize,
+    staged: &mut Staged<S>,
+) -> Result<UnitAlignedProgress, Error> {
+    let written = match result {
+        Ok(progress) => progress.validated(input_len, S)?.written(),
+        Err(e) => e.validated(input_len, S)?.written,
+    };
     staged.pos = 0;
     staged.end = written;
-    match step.stop {
-        ConvertStop::InputEmpty => match check_input_empty(consumed, src.len(), written) {
-            Ok(()) => step,
-            Err(e) => ConvertStep::contract_violation(e.codec_subcode, e.consumed, e.written),
-        },
-        ConvertStop::NextDoesNotFit | ConvertStop::Failed { .. } => step,
-    }
+    result
 }
 
 /// Convert `input` into `output`, and the output that does not fit
@@ -568,10 +552,10 @@ fn step_into_staged<C: AtomicUnitConverter, const S: usize>(
 ///
 /// The steps:
 ///
-/// 1. Call the converter with `output`. If it reads all of `input`, or
-///    fills `output`, the call ends.
+/// 1. Call the inner codec with `output`. If it reads all of `input`,
+///    or fills `output`, the call ends.
 /// 2. Otherwise, the next output unit does not fit into the rest of
-///    `output`. Call the converter again with the rest of `input`,
+///    `output`. Call the inner codec again with the rest of `input`,
 ///    writing into `staged`.
 /// 3. Write the staged bytes into `output`. The bytes that do not fit
 ///    stay in `staged`.
@@ -579,8 +563,8 @@ fn step_into_staged<C: AtomicUnitConverter, const S: usize>(
 /// The result has the guarantees of [`Codec::process`](crate::Codec::process):
 /// `input` is fully consumed, or `output` is fully filled. Staged bytes
 /// can be left only when `output` is full.
-fn convert_into_output_and_staged<C: AtomicUnitConverter, const S: usize>(
-    converter: &mut C,
+fn convert_into_output_and_staged<C: UnitAlignedCodec, const S: usize>(
+    inner: &mut C,
     input: &C::Input,
     output: &mut [u8],
     staged: &mut Staged<S>,
@@ -598,38 +582,36 @@ fn convert_into_output_and_staged<C: AtomicUnitConverter, const S: usize>(
         "convert_into_output_and_staged: `staged` should be empty"
     );
     let input_len = input.len();
+    let output_len = output.len();
 
     //
     // Convert into the output
     //
-    let direct = converter.step(input, output);
-    let TransferCounts { consumed, written } = direct.counts;
-    check_counts(direct.counts, input_len, output.len())?;
-    match direct.stop {
-        ConvertStop::InputEmpty => {
-            check_input_empty(consumed, input_len, written)?;
+    let direct = match inner.step(input, output) {
+        Ok(progress) => progress.validated(input_len, output_len)?,
+        Err(e) => return Err(e.validated(input_len, output_len)?),
+    };
+    let (consumed, written) = match direct {
+        UnitAlignedProgress::InputConsumed { written } => {
             return Ok(Progress::InputConsumed { written });
         }
-        ConvertStop::Failed {
-            kind,
-            codec_subcode,
-        } => return Err(error(kind, codec_subcode, consumed, written)),
-        ConvertStop::NextDoesNotFit => {
-            if written == output.len() {
+        UnitAlignedProgress::NextDoesNotFit { consumed, written } => {
+            if written == output_len {
                 return Ok(Progress::OutputFilled { consumed });
             }
+            (consumed, written)
         }
-    }
+    };
 
-    // The converter stopped before `output` is full: the next output
+    // The inner codec stopped before `output` is full: the next output
     // unit does not fit into the rest of `output`. Convert the unit
     // into the staging buffer, then write what fits into `output`.
 
     // `tail` should not fail:
     //
-    // - `consumed` is within `input`, see `check_counts` above.
+    // - `consumed` is within `input`, see `validated` above.
     // - For UTF-8 input, `None` means that `consumed` is inside a
-    //   character. That is a bug in the converter.
+    //   character. That is a bug in the inner codec.
     let Some(rest) = input.tail(consumed) else {
         return Err(error(
             ErrorKind::ContractViolation,
@@ -638,18 +620,20 @@ fn convert_into_output_and_staged<C: AtomicUnitConverter, const S: usize>(
             written,
         ));
     };
-    let refill = step_into_staged(converter, rest, staged);
+    let refill = step_into_staged(inner, rest, staged);
 
     // The counts of `refill` are relative to `rest`. Its `written`
     // counts staged bytes, not bytes in `output`. Thus only `consumed`
     // adds up.
-    let consumed = consumed + refill.counts.consumed;
-    match refill.stop {
-        ConvertStop::InputEmpty => {}
-        ConvertStop::NextDoesNotFit => {
+    let consumed = match refill {
+        Ok(UnitAlignedProgress::InputConsumed { .. }) => consumed + rest.len(),
+        Ok(UnitAlignedProgress::NextDoesNotFit {
+            consumed: refilled, ..
+        }) => {
+            let consumed = consumed + refilled;
             // A unit that did not fit into the rest of `output` must be
             // longer than the rest.
-            if staged.end <= output.len() - written {
+            if staged.end <= output_len - written {
                 return Err(error(
                     ErrorKind::ContractViolation,
                     SUBCODE_NO_PROGRESS,
@@ -657,17 +641,21 @@ fn convert_into_output_and_staged<C: AtomicUnitConverter, const S: usize>(
                     written,
                 ));
             }
+            consumed
         }
-        ConvertStop::Failed {
-            kind,
-            codec_subcode,
-        } => return Err(error(kind, codec_subcode, consumed, written)),
-    }
+        Err(e) => {
+            return Err(Error {
+                consumed: consumed + e.consumed,
+                written,
+                ..e
+            });
+        }
+    };
 
     //
     // Write the staged bytes
     //
-    // The staging buffer can be empty. For example, a converter can
+    // The staging buffer can be empty. For example, an inner codec can
     // keep the rest of the input inside, and write nothing.
     if staged.is_empty() {
         return Ok(Progress::InputConsumed { written });
@@ -680,45 +668,18 @@ fn convert_into_output_and_staged<C: AtomicUnitConverter, const S: usize>(
     }
 }
 
-/// Fail if the converter reported more bytes than it got.
-fn check_counts(counts: TransferCounts, input_len: usize, output_len: usize) -> Result<(), Error> {
-    if counts.consumed > input_len || counts.written > output_len {
-        return Err(error(
-            ErrorKind::ContractViolation,
-            Error::SUBCODE_BYTE_COUNT_CLAIM,
-            0,
-            0,
-        ));
-    }
-    Ok(())
-}
-
-/// Fail if the converter reported `InputEmpty`, but did not read all
-/// of the input.
-fn check_input_empty(consumed: usize, input_len: usize, written: usize) -> Result<(), Error> {
-    if consumed != input_len {
-        return Err(error(
-            ErrorKind::ContractViolation,
-            SUBCODE_INPUT_LEFT,
-            consumed,
-            written,
-        ));
-    }
-    Ok(())
-}
-
 // ----
 // Carry
 // ----
 
-/// The carry of a codec with atomic units. It makes a converter of
-/// whole units into a codec that accepts any split.
+/// The carry of a codec with atomic units. It makes a codec of whole
+/// units into a codec that accepts any split.
 ///
-/// - `C`: the converter.
+/// - `C`: the inner codec.
 /// - `P`: the size of the partial unit buffer. It must hold the
 ///   longest input unit.
 /// - `S`: the size of the staging buffer. It must hold the largest
-///   output of one converter step.
+///   output of one step of the inner codec.
 ///
 /// # Invariants
 ///
@@ -728,34 +689,34 @@ fn check_input_empty(consumed: usize, input_len: usize, written: usize) -> Resul
 ///   buffer is empty.
 /// - `process` and `finish` write into the staging buffer only when it
 ///   is empty. Their step 1 empties it, or the call ends.
-/// - The phase becomes `Finishing` exactly when the converter has
+/// - The phase becomes `Finishing` exactly when the inner codec has
 ///   ended its stream. After that, the carry does not call the
-///   converter again.
+///   inner codec again.
 /// - An error moves the stream forward. The carry does not undo what
-///   the converter did: the staged bytes stay, and a partial unit that
-///   went into the converter is consumed.
+///   the inner codec did: the staged bytes stay, and a partial unit that
+///   went into the inner codec is consumed.
 /// - Between calls, a pending error has staged bytes before it, and the
 ///   phase is `Open`.
 #[derive(Debug, Clone)]
 pub struct AtomicUnitCarry<C, const P: usize, const S: usize> {
-    converter: C,
+    inner: C,
     /// An incomplete unit at the end of the last input.
     in_partial_unit: PartialUnit<P>,
     /// Bytes that wait for room in `output`.
     out_staged: Staged<S>,
-    /// `Open` until the converter ends its stream, then `Finishing`
+    /// `Open` until the inner codec ends its stream, then `Finishing`
     /// until `finish` reports `Done`.
     phase: FinishPhase,
     /// An error that waits for the staged bytes from before it.
     pending_error: Option<Error>,
 }
 
-impl<C: AtomicUnitConverter, const P: usize, const S: usize> AtomicUnitCarry<C, P, S> {
-    /// A carry around `converter`, with no partial unit and no staged
+impl<C: UnitAlignedCodec, const P: usize, const S: usize> AtomicUnitCarry<C, P, S> {
+    /// A carry around `inner`, with no partial unit and no staged
     /// bytes.
-    pub const fn new(converter: C) -> Self {
+    pub const fn new(inner: C) -> Self {
         Self {
-            converter,
+            inner,
             in_partial_unit: PartialUnit::new(),
             out_staged: Staged::new(),
             phase: FinishPhase::Open,
@@ -763,24 +724,24 @@ impl<C: AtomicUnitConverter, const P: usize, const S: usize> AtomicUnitCarry<C, 
         }
     }
 
-    /// The converter.
-    pub fn converter(&self) -> &C {
-        &self.converter
+    /// The inner codec.
+    pub fn get_ref(&self) -> &C {
+        &self.inner
     }
 
-    /// The converter, to change its settings or flags.
+    /// The inner codec, to change its settings or flags.
     ///
     /// Do not convert through it. The carry state (the partial unit,
     /// the staged bytes, the phase) then becomes wrong, and no check
     /// finds it.
-    pub fn converter_mut(&mut self) -> &mut C {
-        &mut self.converter
+    pub fn get_mut(&mut self) -> &mut C {
+        &mut self.inner
     }
 
-    /// The converter, by value. The partial unit and the staged bytes
+    /// The inner codec, by value. The partial unit and the staged bytes
     /// are lost.
-    pub fn into_converter(self) -> C {
-        self.converter
+    pub fn into_inner(self) -> C {
+        self.inner
     }
 
     /// The number of bytes in the partial unit.
@@ -887,7 +848,7 @@ impl<C: AtomicUnitConverter, const P: usize, const S: usize> AtomicUnitCarry<C, 
         //
         // Convert the rest of the input
         //
-        let (rest, tail) = self.converter.split(&input[partial_taken..]);
+        let (rest, tail) = self.inner.split(&input[partial_taken..]);
         let rest_len = rest.len();
         if rest_len > 0 {
             // `convert_into_output_and_staged` needs room in `output`.
@@ -898,7 +859,7 @@ impl<C: AtomicUnitConverter, const P: usize, const S: usize> AtomicUnitCarry<C, 
                 });
             }
             let progress = convert_into_output_and_staged(
-                &mut self.converter,
+                &mut self.inner,
                 rest,
                 &mut output[written..],
                 &mut self.out_staged,
@@ -968,10 +929,10 @@ impl<C: AtomicUnitConverter, const P: usize, const S: usize> AtomicUnitCarry<C, 
     /// End the stream.
     ///
     /// 1. Write the staged bytes. Then report a pending error.
-    /// 2. End the stream of the converter into the staging buffer. Then
+    /// 2. End the stream of the inner codec into the staging buffer. Then
     ///    write the staged bytes.
     ///
-    /// The phase becomes `Finishing` exactly when the converter has
+    /// The phase becomes `Finishing` exactly when the inner codec has
     /// ended its stream. Before that, step 1 or an error in step 2 can
     /// end the call, and the carry stays open, as after `flush`. After
     /// that, `finish` only writes the staged bytes.
@@ -1000,9 +961,9 @@ impl<C: AtomicUnitConverter, const P: usize, const S: usize> AtomicUnitCarry<C, 
             }
 
             //
-            // End the stream of the converter
+            // End the stream of the inner codec
             //
-            if let Err(e) = self.end_converter_stream() {
+            if let Err(e) = self.end_inner_stream() {
                 self.report_after_staged(shift_error(e, 0, written), output)?;
                 return Ok(DrainProgress::OutputFilled);
             }
@@ -1012,7 +973,7 @@ impl<C: AtomicUnitConverter, const P: usize, const S: usize> AtomicUnitCarry<C, 
         // Write the final output
         //
 
-        // The staged bytes are the final output of the converter, or
+        // The staged bytes are the final output of the inner codec, or
         // what an earlier `finish` call left.
         if !self.out_staged.is_empty() {
             let DrainProgress::Done { written: drained } =
@@ -1028,40 +989,27 @@ impl<C: AtomicUnitConverter, const P: usize, const S: usize> AtomicUnitCarry<C, 
         Ok(DrainProgress::Done { written })
     }
 
-    /// Give the partial unit to the converter, and end the stream of
-    /// the converter into the staging buffer. The staging buffer must
+    /// Give the partial unit to the inner codec, and end the stream of
+    /// the inner codec into the staging buffer. The staging buffer must
     /// be empty.
     ///
     /// The partial unit is consumed, also after an error: no more input
     /// can complete it. On success, the phase becomes `Finishing`.
     /// After an error, it stays `Open`, and the next `finish` call
     /// tries again with no partial unit.
-    fn end_converter_stream(&mut self) -> Result<(), Error> {
+    fn end_inner_stream(&mut self) -> Result<(), Error> {
         debug_assert!(
             self.out_staged.is_empty(),
-            "end_converter_stream: `out_staged` should be empty"
+            "end_inner_stream: `out_staged` should be empty"
         );
         let partial_len = self.in_partial_unit.len;
-        let step = self
-            .converter
+        let result = self
+            .inner
             .end(self.in_partial_unit.bytes(), &mut self.out_staged.buf);
         self.in_partial_unit.len = 0;
-        let TransferCounts { consumed, written } = step.counts;
-        check_counts(step.counts, partial_len, S)?;
-        self.out_staged.pos = 0;
-        self.out_staged.end = written;
-        match step.stop {
-            ConvertStop::InputEmpty => {
-                if consumed != partial_len {
-                    return Err(error(
-                        ErrorKind::ContractViolation,
-                        SUBCODE_INPUT_LEFT,
-                        0,
-                        0,
-                    ));
-                }
-            }
-            ConvertStop::NextDoesNotFit => {
+        match stage(result, partial_len, &mut self.out_staged) {
+            Ok(UnitAlignedProgress::InputConsumed { .. }) => {}
+            Ok(UnitAlignedProgress::NextDoesNotFit { .. }) => {
                 return Err(error(
                     ErrorKind::ContractViolation,
                     SUBCODE_END_TOO_LONG,
@@ -1069,10 +1017,13 @@ impl<C: AtomicUnitConverter, const P: usize, const S: usize> AtomicUnitCarry<C, 
                     0,
                 ));
             }
-            ConvertStop::Failed {
-                kind,
-                codec_subcode,
-            } => return Err(error(kind, codec_subcode, 0, 0)),
+            Err(e) => {
+                return Err(Error {
+                    consumed: 0,
+                    written: 0,
+                    ..e
+                });
+            }
         }
         self.phase.start_finish();
         Ok(())
@@ -1085,7 +1036,7 @@ impl<C: AtomicUnitConverter, const P: usize, const S: usize> AtomicUnitCarry<C, 
     /// `input` ends before the unit is complete. Then the partial unit
     /// holds all of `input`.
     ///
-    /// The counts of an error are relative to `input`. If the converter
+    /// The counts of an error are relative to `input`. If the inner codec
     /// fails before the bytes of `input` in the unit, `consumed` is 0.
     fn complete_and_stage_partial_unit(&mut self, input: &[u8]) -> Result<Option<usize>, Error> {
         debug_assert!(
@@ -1113,7 +1064,7 @@ impl<C: AtomicUnitConverter, const P: usize, const S: usize> AtomicUnitCarry<C, 
             }
             self.in_partial_unit.push(byte);
             taken += 1;
-            match self.converter.split(self.in_partial_unit.bytes()) {
+            match self.inner.split(self.in_partial_unit.bytes()) {
                 (unit, Tail::Empty) => break unit,
                 (_, Tail::Incomplete(_)) => {}
                 (_, Tail::Invalid(_)) => {
@@ -1132,15 +1083,15 @@ impl<C: AtomicUnitConverter, const P: usize, const S: usize> AtomicUnitCarry<C, 
         //
         // Convert the unit into the staging buffer
         //
-        let step = step_into_staged(&mut self.converter, unit, &mut self.out_staged);
+        let step = step_into_staged(&mut self.inner, unit, &mut self.out_staged);
 
         // The unit is consumed, also after an error. The carry does not
-        // undo what the converter did: see `AtomicUnitCarry`.
+        // undo what the inner codec did: see `AtomicUnitCarry`.
         self.in_partial_unit.len = 0;
-        match step.stop {
-            ConvertStop::InputEmpty => Ok(Some(taken)),
+        match step {
+            Ok(UnitAlignedProgress::InputConsumed { .. }) => Ok(Some(taken)),
             // One unit fits into the empty staging buffer.
-            ConvertStop::NextDoesNotFit => Err(error(
+            Ok(UnitAlignedProgress::NextDoesNotFit { .. }) => Err(error(
                 ErrorKind::ContractViolation,
                 SUBCODE_NO_PROGRESS,
                 taken,
@@ -1148,15 +1099,11 @@ impl<C: AtomicUnitConverter, const P: usize, const S: usize> AtomicUnitCarry<C, 
             )),
             // The counts of the step are relative to the unit. The
             // first `earlier` bytes of the unit came in earlier calls.
-            ConvertStop::Failed {
-                kind,
-                codec_subcode,
-            } => Err(error(
-                kind,
-                codec_subcode,
-                step.counts.consumed.saturating_sub(earlier),
-                0,
-            )),
+            Err(e) => Err(Error {
+                consumed: e.consumed.saturating_sub(earlier),
+                written: 0,
+                ..e
+            }),
         }
     }
 }

@@ -28,7 +28,7 @@
 use json_escape::explicit::escape_str;
 
 use crate::atomic_unit_carry::{
-    split_utf8, AtomicUnitCarry, AtomicUnitConverter, ConvertStep, Tail,
+    split_utf8, AtomicUnitCarry, Tail, UnitAlignedCodec, UnitAlignedProgress,
 };
 use crate::{Codec, DrainCodec, DrainProgress, Error, ErrorKind, Progress};
 
@@ -48,11 +48,11 @@ const MAX_UTF8_CHAR_LEN: usize = 4;
 /// The longest output unit: an escape sequence such as `\u0001`.
 const MAX_ESCAPE_LEN: usize = 6;
 
-/// The converter of [`JsonEnc`]: it escapes whole characters.
+/// The inner codec of [`JsonEnc`]: it escapes whole characters.
 #[derive(Debug, Clone)]
-struct JsonEncUnits;
+struct JsonEncInner;
 
-impl AtomicUnitConverter for JsonEncUnits {
+impl UnitAlignedCodec for JsonEncInner {
     type Input = str;
 
     const SUBCODE_INVALID: usize = SUBCODE_INVALID_UTF8;
@@ -61,7 +61,7 @@ impl AtomicUnitConverter for JsonEncUnits {
         split_utf8(bytes)
     }
 
-    fn step(&mut self, src: &str, dst: &mut [u8]) -> ConvertStep {
+    fn step(&mut self, src: &str, dst: &mut [u8]) -> Result<UnitAlignedProgress, Error> {
         // Scan only the input that can fit into `dst`: each input byte
         // makes one or more output bytes. Otherwise, each call with a
         // small output scans the full remaining input for the next
@@ -79,7 +79,10 @@ impl AtomicUnitConverter for JsonEncUnits {
             if literal.len() > room {
                 let n = literal.floor_char_boundary(room);
                 dst[written..written + n].copy_from_slice(&literal.as_bytes()[..n]);
-                return ConvertStep::next_does_not_fit(consumed + n, written + n);
+                return Ok(UnitAlignedProgress::NextDoesNotFit {
+                    consumed: consumed + n,
+                    written: written + n,
+                });
             }
             dst[written..written + literal.len()].copy_from_slice(literal.as_bytes());
             consumed += literal.len();
@@ -92,7 +95,7 @@ impl AtomicUnitConverter for JsonEncUnits {
                 continue;
             };
             if escaped.len() > dst.len() - written {
-                return ConvertStep::next_does_not_fit(consumed, written);
+                return Ok(UnitAlignedProgress::NextDoesNotFit { consumed, written });
             }
             dst[written..written + escaped.len()].copy_from_slice(escaped.as_bytes());
             written += escaped.len();
@@ -103,29 +106,34 @@ impl AtomicUnitConverter for JsonEncUnits {
         // The window is converted. If input is left, `dst` is full: the
         // window has at least `dst.len()` bytes.
         if consumed == src.len() {
-            ConvertStep::input_empty(consumed, written)
+            Ok(UnitAlignedProgress::InputConsumed { written })
         } else {
-            ConvertStep::next_does_not_fit(consumed, written)
+            Ok(UnitAlignedProgress::NextDoesNotFit { consumed, written })
         }
     }
 
     /// Fail on an incomplete character. JSON escaping has no last
     /// bytes.
-    fn end(&mut self, partial: &[u8], _dst: &mut [u8]) -> ConvertStep {
+    fn end(&mut self, partial: &[u8], _dst: &mut [u8]) -> Result<UnitAlignedProgress, Error> {
         if !partial.is_empty() {
-            return ConvertStep::failed(ErrorKind::CorruptStream, SUBCODE_INCOMPLETE_UTF8, 0, 0);
+            return Err(Error {
+                kind: ErrorKind::CorruptStream,
+                codec_subcode: SUBCODE_INCOMPLETE_UTF8,
+                consumed: 0,
+                written: 0,
+            });
         }
-        ConvertStep::input_empty(0, 0)
+        Ok(UnitAlignedProgress::InputConsumed { written: 0 })
     }
 }
 
 /// Escapes UTF-8 text into JSON string content.
 #[derive(Debug, Clone)]
-pub struct JsonEnc(AtomicUnitCarry<JsonEncUnits, MAX_UTF8_CHAR_LEN, MAX_ESCAPE_LEN>);
+pub struct JsonEnc(AtomicUnitCarry<JsonEncInner, MAX_UTF8_CHAR_LEN, MAX_ESCAPE_LEN>);
 
 impl Default for JsonEnc {
     fn default() -> Self {
-        Self(AtomicUnitCarry::new(JsonEncUnits))
+        Self(AtomicUnitCarry::new(JsonEncInner))
     }
 }
 
