@@ -1108,3 +1108,535 @@ impl<C: UnitAlignedInner, const P: usize, const S: usize> UnitCarry<C, P, S> {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        error, split_utf8, Tail, UnitAlignedInner, UnitAlignedProgress, UnitCarry,
+        SUBCODE_END_TOO_LONG, SUBCODE_NO_PROGRESS, SUBCODE_PARTIAL_TOO_LONG,
+    };
+    use crate::test_support::{Collected, DotGroupEnc, DotGroupEncInner};
+    use crate::{Codec, DrainCodec, DrainProgress, Error, ErrorKind, Progress};
+
+    /// How a [`FailingDotGroupEnc`] fails.
+    #[derive(Clone, Copy)]
+    enum Failure {
+        /// The group with this byte is invalid input: `split` gives it as
+        /// [`Tail::Invalid`], up to and with the byte.
+        InvalidAt(u8),
+        /// `step` fails at the group with this byte. The error counts the
+        /// group as consumed, and counts the output before it.
+        StepFailsAt(u8),
+        /// `end` fails if there is a partial unit.
+        EndFailsOnPartial,
+        /// `step` reports 1 byte more than `dst` holds.
+        Overclaims,
+        /// `step` always reports that the next unit does not fit, and
+        /// converts nothing.
+        StopsEarly,
+        /// `end` reports that its output does not fit.
+        EndTooLong,
+        /// `split` never finds a complete unit.
+        NeverComplete,
+    }
+
+    /// A [`FailingDotGroupEnc`] in a carry with the buffer sizes of
+    /// [`DotGroupEnc`].
+    type FailingCarry =
+        UnitCarry<FailingDotGroupEnc, { DotGroupEnc::IN_GROUP_LEN }, { DotGroupEnc::END_LEN }>;
+
+    /// A [`DotGroupEnc`] inner codec that fails as `failure` tells. In all
+    /// other cases, it does what `inner` does.
+    struct FailingDotGroupEnc {
+        inner: DotGroupEncInner,
+        failure: Failure,
+    }
+
+    impl FailingDotGroupEnc {
+        /// The subcode of the error of [`Failure::StepFailsAt`].
+        const SUBCODE_STEP: usize = 2;
+        /// The subcode of the error of [`Failure::EndFailsOnPartial`].
+        const SUBCODE_END: usize = 3;
+
+        /// A carry around a new `FailingDotGroupEnc`.
+        fn carry(failure: Failure) -> FailingCarry {
+            UnitCarry::new(Self {
+                inner: DotGroupEncInner,
+                failure,
+            })
+        }
+    }
+
+    impl UnitAlignedInner for FailingDotGroupEnc {
+        type Input = [u8];
+
+        const SUBCODE_INVALID: usize = 1;
+
+        fn split<'a>(&self, bytes: &'a [u8]) -> (&'a [u8], Tail<'a>) {
+            match self.failure {
+                Failure::InvalidAt(marker) => {
+                    if let Some(pos) = bytes.iter().position(|&b| b == marker) {
+                        let start = pos / DotGroupEnc::IN_GROUP_LEN * DotGroupEnc::IN_GROUP_LEN;
+                        return (&bytes[..start], Tail::Invalid(&bytes[start..=pos]));
+                    }
+                    self.inner.split(bytes)
+                }
+                Failure::NeverComplete => {
+                    if bytes.is_empty() {
+                        return (bytes, Tail::Empty);
+                    }
+                    (&bytes[..0], Tail::Incomplete(bytes))
+                }
+                Failure::StepFailsAt(_)
+                | Failure::EndFailsOnPartial
+                | Failure::Overclaims
+                | Failure::StopsEarly
+                | Failure::EndTooLong => self.inner.split(bytes),
+            }
+        }
+
+        fn step(&mut self, src: &[u8], dst: &mut [u8]) -> Result<UnitAlignedProgress, Error> {
+            match self.failure {
+                Failure::StepFailsAt(marker) => {
+                    let Some(pos) = src.iter().position(|&b| b == marker) else {
+                        return self.inner.step(src, dst);
+                    };
+                    let start = pos / DotGroupEnc::IN_GROUP_LEN * DotGroupEnc::IN_GROUP_LEN;
+                    match self.inner.step(&src[..start], dst)? {
+                        UnitAlignedProgress::InputConsumed { written } => Err(Error {
+                            kind: ErrorKind::CorruptStream,
+                            codec_subcode: Self::SUBCODE_STEP,
+                            consumed: start + DotGroupEnc::IN_GROUP_LEN,
+                            written,
+                        }),
+                        progress @ UnitAlignedProgress::NextDoesNotFit { .. } => Ok(progress),
+                    }
+                }
+                Failure::Overclaims => Ok(UnitAlignedProgress::InputConsumed {
+                    written: dst.len() + 1,
+                }),
+                Failure::StopsEarly => Ok(UnitAlignedProgress::NextDoesNotFit {
+                    consumed: 0,
+                    written: 0,
+                }),
+                Failure::InvalidAt(_)
+                | Failure::EndFailsOnPartial
+                | Failure::EndTooLong
+                | Failure::NeverComplete => self.inner.step(src, dst),
+            }
+        }
+
+        fn end(&mut self, partial: &[u8], dst: &mut [u8]) -> Result<UnitAlignedProgress, Error> {
+            match self.failure {
+                Failure::EndFailsOnPartial if !partial.is_empty() => Err(Error {
+                    kind: ErrorKind::CorruptStream,
+                    codec_subcode: Self::SUBCODE_END,
+                    consumed: 0,
+                    written: 0,
+                }),
+                Failure::EndTooLong => Ok(UnitAlignedProgress::NextDoesNotFit {
+                    consumed: 0,
+                    written: 0,
+                }),
+                Failure::EndFailsOnPartial
+                | Failure::InvalidAt(_)
+                | Failure::StepFailsAt(_)
+                | Failure::Overclaims
+                | Failure::StopsEarly
+                | Failure::NeverComplete => self.inner.end(partial, dst),
+            }
+        }
+    }
+
+    /// Encode `input` with [`DotGroupEnc`]. Give the input in chunks of
+    /// `in_chunk` bytes, and an output of `out_chunk` bytes to each
+    /// call.
+    fn encode_split(input: &[u8], in_chunk: usize, out_chunk: usize) -> Collected {
+        let mut codec = DotGroupEnc::new();
+        let mut collected = Collected::new();
+        let mut out = [0u8; 16];
+        let out = &mut out[..out_chunk];
+        for chunk in input.chunks(in_chunk) {
+            let mut pos = 0;
+            loop {
+                match codec.process(&chunk[pos..], out).unwrap() {
+                    Progress::InputConsumed { written } => {
+                        collected.extend_from_slice(&out[..written]);
+                        break;
+                    }
+                    Progress::OutputFilled { consumed } => {
+                        collected.extend_from_slice(out);
+                        pos += consumed;
+                    }
+                }
+            }
+        }
+        loop {
+            match codec.finish(out).unwrap() {
+                DrainProgress::Done { written } => {
+                    collected.extend_from_slice(&out[..written]);
+                    return collected;
+                }
+                DrainProgress::OutputFilled => collected.extend_from_slice(out),
+            }
+        }
+    }
+
+    // ----
+    // Any split
+    // ----
+
+    #[test]
+    fn output_does_not_depend_on_the_splits() {
+        // The 1-byte outputs also make `finish` write its 5 bytes over
+        // several calls.
+        let input = b"Hello, World!";
+        let expected = b"Hel.lo,. Wo.rld.!__.$";
+        for in_chunk in 1..=input.len() {
+            for out_chunk in 1..=8 {
+                let collected = encode_split(input, in_chunk, out_chunk);
+                assert_eq!(
+                    collected.as_slice(),
+                    expected,
+                    "in_chunk {in_chunk}, out_chunk {out_chunk}",
+                );
+            }
+        }
+    }
+
+    // ----
+    // flush and finish
+    // ----
+
+    #[test]
+    fn flush_writes_the_staged_bytes() {
+        // A 1-byte output takes only "a" of "abc.". The carry stages
+        // "bc.".
+        let mut enc = DotGroupEnc::new();
+        let mut out = [0u8; 3];
+        let progress = enc.process(b"abc", &mut out[..1]).unwrap();
+        assert_eq!(progress, Progress::OutputFilled { consumed: 3 });
+        assert_eq!(out[0], b'a');
+
+        assert_eq!(enc.flush(&mut []), Ok(DrainProgress::OutputFilled));
+        assert_eq!(enc.flush(&mut out), Ok(DrainProgress::Done { written: 3 }));
+        assert_eq!(&out, b"bc.");
+    }
+
+    #[test]
+    fn flush_keeps_the_partial_unit() {
+        // Only `finish` can convert the partial unit "d".
+        let mut enc = DotGroupEnc::new();
+        let mut out = [0u8; 8];
+        let progress = enc.process(b"abcd", &mut out).unwrap();
+        assert_eq!(progress, Progress::InputConsumed { written: 4 });
+        assert_eq!(&out[..4], b"abc.");
+
+        assert_eq!(enc.flush(&mut out), Ok(DrainProgress::Done { written: 0 }));
+        assert_eq!(enc.finish(&mut out), Ok(DrainProgress::Done { written: 5 }));
+        assert_eq!(&out[..5], b"d__.$");
+    }
+
+    #[test]
+    fn finish_after_output_filled_does_not_need_the_rest_of_the_input() {
+        // The 4-byte output takes "abc.". The carry does not consume
+        // "def", and keeps no state for it.
+        let mut enc = DotGroupEnc::new();
+        let mut out = [0u8; 4];
+        let progress = enc.process(b"abcdef", &mut out).unwrap();
+        assert_eq!(progress, Progress::OutputFilled { consumed: 3 });
+        assert_eq!(&out, b"abc.");
+
+        assert_eq!(enc.flush(&mut out), Ok(DrainProgress::Done { written: 0 }));
+        assert_eq!(enc.finish(&mut out), Ok(DrainProgress::Done { written: 1 }));
+        assert_eq!(out[0], b'$');
+    }
+
+    #[test]
+    fn calls_after_finish_do_not_reach_the_inner_codec() {
+        let after_finish = error(
+            ErrorKind::ContractViolation,
+            Error::SUBCODE_AFTER_FINISH,
+            0,
+            0,
+        );
+        let mut enc = DotGroupEnc::new();
+        let mut out = [0u8; 8];
+        assert_eq!(enc.finish(&mut out), Ok(DrainProgress::Done { written: 1 }));
+        assert_eq!(enc.process(b"abc", &mut out), Err(after_finish));
+        assert_eq!(enc.flush(&mut out), Err(after_finish));
+        assert_eq!(enc.finish(&mut out), Ok(DrainProgress::Done { written: 0 }));
+    }
+
+    // ----
+    // Errors of the inner codec
+    // ----
+
+    #[test]
+    fn invalid_input_counts_as_consumed() {
+        // "d!" is invalid. The next call continues after it.
+        let mut carry = FailingDotGroupEnc::carry(Failure::InvalidAt(b'!'));
+        let mut out = [0u8; 8];
+        assert_eq!(
+            carry.process(b"abcd!efg", &mut out),
+            Err(error(
+                ErrorKind::CorruptStream,
+                FailingDotGroupEnc::SUBCODE_INVALID,
+                5,
+                4
+            ))
+        );
+        assert_eq!(&out[..4], b"abc.");
+
+        let progress = carry.process(b"efg", &mut out).unwrap();
+        assert_eq!(progress, Progress::InputConsumed { written: 4 });
+        assert_eq!(&out[..4], b"efg.");
+    }
+
+    #[test]
+    fn invalid_byte_after_a_partial_unit_is_not_consumed() {
+        // The partial unit "ab" and "!" make an invalid unit. The
+        // partial unit is dropped, and "!" is not consumed. The next
+        // call gets "!" again and consumes it.
+        let mut carry = FailingDotGroupEnc::carry(Failure::InvalidAt(b'!'));
+        let mut out = [0u8; 8];
+        let invalid = |consumed| {
+            error(
+                ErrorKind::CorruptStream,
+                FailingDotGroupEnc::SUBCODE_INVALID,
+                consumed,
+                0,
+            )
+        };
+        let progress = carry.process(b"ab", &mut out).unwrap();
+        assert_eq!(progress, Progress::InputConsumed { written: 0 });
+        assert_eq!(carry.process(b"!cd", &mut out), Err(invalid(0)));
+        assert_eq!(carry.process(b"!cd", &mut out), Err(invalid(1)));
+        assert_eq!(carry.in_partial_unit_len(), 0);
+    }
+
+    #[test]
+    fn step_error_counts_the_output_before_it() {
+        // The group "de#" fails. The error counts it as consumed, and
+        // the output "abc." before it as written.
+        let mut carry = FailingDotGroupEnc::carry(Failure::StepFailsAt(b'#'));
+        let mut out = [0u8; 8];
+        assert_eq!(
+            carry.process(b"abcde#gh", &mut out),
+            Err(error(
+                ErrorKind::CorruptStream,
+                FailingDotGroupEnc::SUBCODE_STEP,
+                6,
+                4
+            ))
+        );
+        assert_eq!(&out[..4], b"abc.");
+
+        let progress = carry.process(b"gh", &mut out).unwrap();
+        assert_eq!(progress, Progress::InputConsumed { written: 0 });
+        assert_eq!(
+            carry.finish(&mut out),
+            Ok(DrainProgress::Done { written: 5 })
+        );
+        assert_eq!(&out[..5], b"gh_.$");
+    }
+
+    #[test]
+    fn step_error_in_a_completed_partial_unit_counts_only_the_new_bytes() {
+        // "ab" comes in the first call, "#" completes the unit in the
+        // second call. The error counts only "#" as consumed.
+        let mut carry = FailingDotGroupEnc::carry(Failure::StepFailsAt(b'#'));
+        let mut out = [0u8; 8];
+        let progress = carry.process(b"ab", &mut out).unwrap();
+        assert_eq!(progress, Progress::InputConsumed { written: 0 });
+        assert_eq!(
+            carry.process(b"#cd", &mut out),
+            Err(error(
+                ErrorKind::CorruptStream,
+                FailingDotGroupEnc::SUBCODE_STEP,
+                1,
+                0
+            ))
+        );
+    }
+
+    /// A carry with a pending error after the staged bytes "bc.". The
+    /// call before wrote "a".
+    fn carry_with_a_pending_error() -> FailingCarry {
+        // "abc." does not fit into the 1-byte output, so the carry
+        // stages it. Then "#ef" fails.
+        let mut carry = FailingDotGroupEnc::carry(Failure::StepFailsAt(b'#'));
+        let mut out = [0u8; 1];
+        let progress = carry.process(b"abc#ef", &mut out).unwrap();
+        assert_eq!(progress, Progress::OutputFilled { consumed: 6 });
+        assert_eq!(out[0], b'a');
+        carry
+    }
+
+    /// The pending error of [`carry_with_a_pending_error`], after the
+    /// call writes "bc.".
+    const PENDING: Error = Error {
+        kind: ErrorKind::CorruptStream,
+        codec_subcode: FailingDotGroupEnc::SUBCODE_STEP,
+        consumed: 0,
+        written: 3,
+    };
+
+    #[test]
+    fn process_reports_a_pending_error_after_the_staged_bytes() {
+        let mut carry = carry_with_a_pending_error();
+        let mut out = [0u8; 8];
+        assert_eq!(carry.process(&[], &mut out), Err(PENDING));
+        assert_eq!(&out[..3], b"bc.");
+    }
+
+    #[test]
+    fn flush_reports_a_pending_error_after_the_staged_bytes() {
+        let mut carry = carry_with_a_pending_error();
+        let mut out = [0u8; 8];
+        assert_eq!(carry.flush(&mut out), Err(PENDING));
+        assert_eq!(&out[..3], b"bc.");
+    }
+
+    #[test]
+    fn finish_reports_a_pending_error_after_the_staged_bytes() {
+        let mut carry = carry_with_a_pending_error();
+        let mut out = [0u8; 8];
+        assert_eq!(carry.finish(&mut out), Err(PENDING));
+        assert_eq!(&out[..3], b"bc.");
+
+        // The stream is still open. The next `finish` ends it.
+        assert_eq!(
+            carry.finish(&mut out),
+            Ok(DrainProgress::Done { written: 1 })
+        );
+        assert_eq!(out[0], b'$');
+    }
+
+    #[test]
+    fn end_error_drops_the_partial_unit() {
+        // `end` fails on the partial unit "d". The next `finish` has no
+        // partial unit, and ends the stream.
+        let mut carry = FailingDotGroupEnc::carry(Failure::EndFailsOnPartial);
+        let mut out = [0u8; 8];
+        let progress = carry.process(b"abcd", &mut out).unwrap();
+        assert_eq!(progress, Progress::InputConsumed { written: 4 });
+        assert_eq!(
+            carry.finish(&mut out),
+            Err(error(
+                ErrorKind::CorruptStream,
+                FailingDotGroupEnc::SUBCODE_END,
+                0,
+                0
+            ))
+        );
+        assert_eq!(
+            carry.finish(&mut out),
+            Ok(DrainProgress::Done { written: 1 })
+        );
+        assert_eq!(out[0], b'$');
+    }
+
+    // ----
+    // Contract violations of the inner codec
+    // ----
+
+    fn violation(subcode: usize, consumed: usize) -> Error {
+        error(ErrorKind::ContractViolation, subcode, consumed, 0)
+    }
+
+    #[test]
+    fn rejects_an_overclaim() {
+        let mut carry = FailingDotGroupEnc::carry(Failure::Overclaims);
+        let mut out = [0u8; 8];
+        assert_eq!(
+            carry.process(b"abc", &mut out),
+            Err(violation(Error::SUBCODE_BYTE_COUNT_CLAIM, 0))
+        );
+    }
+
+    #[test]
+    fn rejects_no_progress() {
+        let mut out = [0u8; 8];
+
+        let mut carry = FailingDotGroupEnc::carry(Failure::StopsEarly);
+        assert_eq!(
+            carry.process(b"abc", &mut out),
+            Err(violation(SUBCODE_NO_PROGRESS, 0))
+        );
+
+        // In a completed partial unit.
+        let mut carry = FailingDotGroupEnc::carry(Failure::StopsEarly);
+        assert_eq!(
+            carry.process(b"ab", &mut out),
+            Ok(Progress::InputConsumed { written: 0 })
+        );
+        assert_eq!(
+            carry.process(b"c", &mut out),
+            Err(violation(SUBCODE_NO_PROGRESS, 1))
+        );
+    }
+
+    #[test]
+    fn rejects_an_end_that_does_not_fit() {
+        let mut carry = FailingDotGroupEnc::carry(Failure::EndTooLong);
+        let mut out = [0u8; 8];
+        assert_eq!(
+            carry.finish(&mut out),
+            Err(violation(SUBCODE_END_TOO_LONG, 0))
+        );
+    }
+
+    #[test]
+    fn rejects_a_partial_unit_that_is_too_long() {
+        let mut out = [0u8; 8];
+
+        let mut carry = FailingDotGroupEnc::carry(Failure::NeverComplete);
+        assert_eq!(
+            carry.process(b"abc", &mut out),
+            Err(violation(SUBCODE_PARTIAL_TOO_LONG, 0))
+        );
+
+        // While the carry completes a partial unit.
+        let mut carry = FailingDotGroupEnc::carry(Failure::NeverComplete);
+        assert_eq!(
+            carry.process(b"ab", &mut out),
+            Ok(Progress::InputConsumed { written: 0 })
+        );
+        assert_eq!(
+            carry.process(b"cd", &mut out),
+            Err(violation(SUBCODE_PARTIAL_TOO_LONG, 1))
+        );
+    }
+
+    // ----
+    // split_utf8
+    // ----
+
+    #[test]
+    fn split_utf8_keeps_valid_text() {
+        let (text, tail) = split_utf8("grüß".as_bytes());
+        assert_eq!(text, "grüß");
+        assert!(matches!(tail, Tail::Empty));
+    }
+
+    #[test]
+    fn split_utf8_finds_a_cut_off_character() {
+        // 0xC3 starts "ü".
+        let (text, tail) = split_utf8(b"gr\xC3");
+        assert_eq!(text, "gr");
+        assert!(matches!(tail, Tail::Incomplete(b"\xC3")));
+    }
+
+    #[test]
+    fn split_utf8_finds_invalid_bytes() {
+        let (text, tail) = split_utf8(b"gr\xFFx");
+        assert_eq!(text, "gr");
+        assert!(matches!(tail, Tail::Invalid(b"\xFF")));
+
+        // 0xC3 starts a character, but "x" cannot continue it.
+        let (text, tail) = split_utf8(b"gr\xC3x");
+        assert_eq!(text, "gr");
+        assert!(matches!(tail, Tail::Invalid(b"\xC3")));
+    }
+}

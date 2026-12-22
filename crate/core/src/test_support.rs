@@ -513,10 +513,10 @@ pub(crate) struct DotGroupEnc(
 );
 
 impl DotGroupEnc {
-    const IN_GROUP_LEN: usize = 3;
-    const OUT_GROUP_LEN: usize = 4;
+    pub(crate) const IN_GROUP_LEN: usize = 3;
+    pub(crate) const OUT_GROUP_LEN: usize = 4;
     /// The end of the stream: the short final group and the `$`.
-    const END_LEN: usize = Self::OUT_GROUP_LEN + 1;
+    pub(crate) const END_LEN: usize = Self::OUT_GROUP_LEN + 1;
 
     pub(crate) fn new() -> Self {
         Self(UnitCarry::new(DotGroupEncInner))
@@ -540,7 +540,7 @@ impl Codec for DotGroupEnc {
 }
 
 /// The inner codec of [`DotGroupEnc`]: it encodes whole groups.
-struct DotGroupEncInner;
+pub(crate) struct DotGroupEncInner;
 
 impl DotGroupEncInner {
     /// Encode `group` into the start of `dst`. `group` has 1 to 3

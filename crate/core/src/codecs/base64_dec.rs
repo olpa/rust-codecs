@@ -524,21 +524,6 @@ mod tests {
     }
 
     #[test]
-    fn flush_writes_pending_output() {
-        // "YWJj" decodes to "abc". A 1-byte output takes only "a". The
-        // decoder holds "bc" as pending output.
-        let mut dec = base64_dec();
-        let mut out = [0u8; 8];
-        let progress = dec.process(b"YWJj", &mut out[..1]).unwrap();
-        assert_eq!(progress, Progress::OutputFilled { consumed: 4 });
-        assert_eq!(out[0], b'a');
-
-        let drained = dec.flush(&mut out).unwrap();
-        assert_eq!(drained, DrainProgress::Done { written: 2 });
-        assert_eq!(&out[..2], b"bc");
-    }
-
-    #[test]
     fn skips_final_newline() {
         // The output of `echo hello | base64`.
         assert_eq!(

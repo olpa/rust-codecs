@@ -160,12 +160,11 @@ pub fn json_enc() -> JsonEnc {
     JsonEnc::default()
 }
 
-#[cfg(all(test, feature = "std"))]
+#[cfg(all(test, feature = "alloc"))]
 mod tests {
-    use std::io::{Cursor, Read, Write};
+    use alloc::{vec, vec::Vec};
 
     use super::{escape_str, json_enc, SUBCODE_INCOMPLETE_UTF8, SUBCODE_INVALID_UTF8};
-    use crate::sources_and_sinks::std_io::{CodecReader, CodecWriter};
     use crate::sources_and_sinks::vec::encode_string;
     use crate::{Codec, DrainCodec, DrainProgress, Error, ErrorKind, Progress};
 
@@ -209,8 +208,7 @@ mod tests {
     #[test]
     fn rejects_an_incomplete_character_at_finish() {
         // "\xe2\x82" is the start of "€" (E2 82 AC). The codec keeps it
-        // until `finish`, which fails. The next `finish` ends the
-        // stream.
+        // until `finish`, which fails.
         let mut codec = json_enc();
         let mut output = [0u8; 16];
         let progress = codec.process(b"a\xe2\x82", &mut output).unwrap();
@@ -218,29 +216,11 @@ mod tests {
         let error = codec.finish(&mut output).unwrap_err();
         assert_eq!(error.kind, ErrorKind::CorruptStream);
         assert_eq!(error.codec_subcode, SUBCODE_INCOMPLETE_UTF8);
-        assert_eq!(
-            codec.finish(&mut output).unwrap(),
-            DrainProgress::Done { written: 0 }
-        );
     }
 
-    /// Input with every kind of transition: literal -> escape, escape
-    /// -> escape, escape -> literal, a multibyte character, and a
-    /// literal run longer than any output buffer. Paired with the
-    /// expected output from one non-streaming call to `escape_str`.
-    fn escape_transitions_fixture() -> (Vec<u8>, Vec<u8>) {
-        let mut input = String::new();
-        input.push_str("AAAAA"); // long literal run
-        input.push('\n'); // 2-byte escape, right after a literal
-        input.push('"'); // 2-byte escape, right after another escape
-        input.push_str("BBB"); // literal run right after an escape
-        input.push('\u{1}'); // 6-byte \u escape
-        input.push('C'); // literal right after a \u escape
-        input.push('\\'); // 2-byte escape
-        input.push('日'); // 3-byte character, right after an escape
-        input.push_str(&"D".repeat(4000)); // literal run longer than any output buffer
-
-        let expected = escape_str(&input)
+    /// The output of one non-streaming call to `escape_str`.
+    fn one_shot_escape(text: &str) -> Vec<u8> {
+        escape_str(text)
             .flat_map(|chunk| {
                 let mut v = chunk.literal().as_bytes().to_vec();
                 if let Some(s) = chunk.escaped() {
@@ -248,9 +228,7 @@ mod tests {
                 }
                 v
             })
-            .collect();
-
-        (input.into_bytes(), expected)
+            .collect()
     }
 
     /// Feed `input` to a new codec in pieces of `in_chunk` bytes, with
@@ -287,145 +265,17 @@ mod tests {
 
     #[test]
     fn matches_one_shot_escape_for_any_split() {
-        let (mut input, _) = escape_transitions_fixture();
-        input.truncate(40);
-        input.extend_from_slice("€😀\u{1f}x".as_bytes());
-        let text = core::str::from_utf8(&input).unwrap();
-        let expected: Vec<u8> = escape_str(text)
-            .flat_map(|chunk| {
-                let mut v = chunk.literal().as_bytes().to_vec();
-                if let Some(s) = chunk.escaped() {
-                    v.extend_from_slice(s.as_bytes());
-                }
-                v
-            })
-            .collect();
+        // Every kind of transition: literal -> escape, escape ->
+        // escape, escape -> literal. Escapes of 2 and 6 bytes, and
+        // characters of 2 to 4 bytes.
+        let text = "AAAAA\n\"BBB\u{1}C\\日DDDD€😀\u{1f}x";
+        let input = text.as_bytes();
+        let expected = one_shot_escape(text);
         for in_chunk in 1..=9 {
             for out_chunk in 1..=9 {
-                let output = escape_in_pieces(&input, in_chunk, out_chunk);
+                let output = escape_in_pieces(input, in_chunk, out_chunk);
                 assert_eq!(output, expected, "in {in_chunk} out {out_chunk}");
             }
         }
-    }
-
-    #[test]
-    fn reader_matches_one_shot_escape_through_the_minimum_output_buffer() {
-        // 6 bytes: the smallest buffer that can always fit an escape
-        // sequence atomically, so every pending-state transition in
-        // `escape_transitions_fixture` gets forced to actually happen.
-        let (input, expected) = escape_transitions_fixture();
-
-        let mut reader = CodecReader::new(Cursor::new(input), json_enc(), vec![0u8; 6]).unwrap();
-        let mut via_reader = Vec::new();
-        let mut buf = [0u8; 6];
-        loop {
-            let n = reader.read(&mut buf).unwrap();
-            if n == 0 {
-                break;
-            }
-            via_reader.extend_from_slice(&buf[..n]);
-        }
-        assert_eq!(via_reader, expected);
-    }
-
-    #[test]
-    fn writer_matches_one_shot_escape_fed_one_byte_at_a_time() {
-        let (input, expected) = escape_transitions_fixture();
-
-        let mut writer = CodecWriter::new(Vec::new(), json_enc(), vec![0u8; 64]).unwrap();
-        for chunk in input.chunks(1) {
-            writer.write_all(chunk).unwrap();
-        }
-        let (via_writer, _) = writer.finish().unwrap();
-        assert_eq!(via_writer, expected);
-    }
-
-    #[test]
-    fn escape_spans_a_below_minimum_output_buffer() {
-        // A 1-byte output buffer can never fit a whole escape sequence.
-        // The carry stages the sequence and writes it over as many
-        // calls as necessary.
-        let mut writer = CodecWriter::new(Vec::new(), json_enc(), vec![0u8; 1]).unwrap();
-        writer.write_all(b"\x01").unwrap();
-        let (out, _) = writer.finish().unwrap();
-        assert_eq!(out, b"\\u0001");
-    }
-
-    #[test]
-    fn finish_after_output_filled_does_not_need_the_rest_of_the_input() {
-        // The 2-byte output takes "AA". The codec does not consume the
-        // third "A" and "\n", and it keeps no state for them. So
-        // `finish` ends the stream with no error.
-        let mut codec = json_enc();
-        let mut output = [0u8; 2];
-        let progress = codec.process(b"AAA\n", &mut output).unwrap();
-        assert_eq!(progress, Progress::OutputFilled { consumed: 2 });
-        assert_eq!(&output, b"AA");
-
-        let mut finish_output = [0u8; 16];
-        assert_eq!(
-            codec.finish(&mut finish_output).unwrap(),
-            DrainProgress::Done { written: 0 }
-        );
-    }
-
-    #[test]
-    fn writer_splits_a_multibyte_character_one_byte_at_a_time() {
-        // \xf0\x9f\x98\x80 (😀), fed one byte per write: no stitching is
-        // needed, each byte is just an untouched literal.
-        let mut writer = CodecWriter::new(Vec::new(), json_enc(), vec![0u8; 64]).unwrap();
-        for &b in b"\xf0\x9f\x98\x80" {
-            writer.write_all(&[b]).unwrap();
-        }
-        let (out, _) = writer.finish().unwrap();
-        assert_eq!(out, b"\xf0\x9f\x98\x80");
-    }
-
-    #[test]
-    fn finish_is_idempotent_once_done() {
-        let mut codec = json_enc();
-        let mut output = [0u8; 16];
-        assert_eq!(
-            codec.process(b"hi", &mut output).unwrap(),
-            Progress::InputConsumed { written: 2 }
-        );
-        assert_eq!(
-            codec.finish(&mut output).unwrap(),
-            DrainProgress::Done { written: 0 }
-        );
-        assert_eq!(
-            codec.finish(&mut output).unwrap(),
-            DrainProgress::Done { written: 0 }
-        );
-    }
-
-    #[test]
-    fn flush_writes_the_rest_of_a_started_escape() {
-        // "\n" escapes to two bytes. A 1-byte output takes only the
-        // backslash. The codec holds "n".
-        let mut enc = json_enc();
-        let mut out = [0u8; 1];
-        let progress = enc.process(b"\n", &mut out).unwrap();
-        assert_eq!(progress, Progress::OutputFilled { consumed: 1 });
-        assert_eq!(&out, b"\\");
-
-        let drained = enc.flush(&mut []).unwrap();
-        assert_eq!(drained, DrainProgress::OutputFilled);
-        let drained = enc.flush(&mut out).unwrap();
-        assert_eq!(drained, DrainProgress::Done { written: 1 });
-        assert_eq!(&out, b"n");
-    }
-
-    #[test]
-    fn flush_writes_nothing_for_unconsumed_input() {
-        // A 1-byte output takes only "a". The codec did not consume
-        // "b", so it holds no output for "b".
-        let mut enc = json_enc();
-        let mut out = [0u8; 8];
-        let progress = enc.process(b"ab", &mut out[..1]).unwrap();
-        assert_eq!(progress, Progress::OutputFilled { consumed: 1 });
-
-        let drained = enc.flush(&mut out).unwrap();
-        assert_eq!(drained, DrainProgress::Done { written: 0 });
     }
 }

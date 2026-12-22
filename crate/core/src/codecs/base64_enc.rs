@@ -127,67 +127,8 @@ pub fn base64_enc() -> Base64Enc {
 
 #[cfg(all(test, feature = "alloc"))]
 mod tests {
-
     use super::base64_enc;
     use crate::{Codec, DrainCodec, DrainProgress, Progress};
-    use alloc::vec::Vec;
-
-    const INPUT: &str = "Hello, World! 123";
-    const ENCODED: &str = "SGVsbG8sIFdvcmxkISAxMjM=";
-
-    #[test]
-    fn encode_into_one_byte_outputs() {
-        // Drive process/finish by hand with a 1-byte output each call:
-        // pending_output must dribble every 4-byte group out one byte
-        // at a time, upholding fully-consume-or-fully-fill throughout.
-        let input = INPUT.as_bytes();
-        let mut enc = base64_enc();
-        let mut collected = Vec::new();
-        let mut in_pos = 0;
-        while in_pos < input.len() {
-            let mut out = [0u8; 1];
-            match enc.process(&input[in_pos..], &mut out).unwrap() {
-                Progress::InputConsumed { written } => {
-                    collected.extend_from_slice(&out[..written]);
-                    in_pos = input.len();
-                }
-                Progress::OutputFilled { consumed } => {
-                    collected.extend_from_slice(&out);
-                    in_pos += consumed;
-                }
-            }
-        }
-        loop {
-            let mut out = [0u8; 1];
-            match enc.finish(&mut out).unwrap() {
-                DrainProgress::OutputFilled => collected.extend_from_slice(&out),
-                DrainProgress::Done { written } => {
-                    collected.extend_from_slice(&out[..written]);
-                    break;
-                }
-            }
-        }
-        assert_eq!(collected, ENCODED.as_bytes());
-    }
-
-    #[test]
-    fn flush_writes_pending_output() {
-        // "abc" is one full group. A 1-byte output takes only "Y".
-        // The encoder holds "WJj" as pending output.
-        let mut enc = base64_enc();
-        let mut out = [0u8; 2];
-        // The call consumes all input and fills all output. The
-        // `Progress` contract allows either variant, so ignore it.
-        enc.process(b"abc", &mut out[..1]).unwrap();
-        assert_eq!(out[0], b'Y');
-
-        let drained = enc.flush(&mut out).unwrap();
-        assert_eq!(drained, DrainProgress::OutputFilled);
-        assert_eq!(&out, b"WJ");
-        let drained = enc.flush(&mut out).unwrap();
-        assert_eq!(drained, DrainProgress::Done { written: 1 });
-        assert_eq!(&out[..1], b"j");
-    }
 
     #[test]
     fn flush_keeps_a_partial_group() {
