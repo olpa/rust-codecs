@@ -15,7 +15,7 @@ use base64::engine::general_purpose::{GeneralPurpose, STANDARD};
 use base64::engine::Engine;
 
 use super::base64_shared::{ENCODED_GROUP, GROUP, SUBCODE_UNEXPECTED_END};
-use crate::atomic_unit_carry::{AtomicUnitCarry, Tail, UnitAlignedCodec, UnitAlignedProgress};
+use crate::unit_carry::{Tail, UnitAlignedInner, UnitAlignedProgress, UnitCarry};
 use crate::{Codec, DrainCodec, DrainProgress, Error, ErrorKind, Progress};
 
 /// The padding byte of base64.
@@ -66,7 +66,7 @@ impl<E: Engine> Base64DecInner<E> {
     }
 }
 
-impl<E: Engine> UnitAlignedCodec for Base64DecInner<E> {
+impl<E: Engine> UnitAlignedInner for Base64DecInner<E> {
     type Input = [u8];
 
     // `split` gives no `Invalid` tail. `step` finds corrupt groups.
@@ -168,7 +168,7 @@ impl<E: Engine> UnitAlignedCodec for Base64DecInner<E> {
 /// padding behavior) it decodes with.
 #[derive(Clone)]
 pub struct Base64Dec<E: Engine = GeneralPurpose>(
-    AtomicUnitCarry<Base64DecInner<E>, ENCODED_GROUP, GROUP>,
+    UnitCarry<Base64DecInner<E>, ENCODED_GROUP, GROUP>,
 );
 
 /// It shows the engine's config and the number of pending bytes, but
@@ -195,7 +195,7 @@ impl<E: Engine> Base64Dec<E> {
     /// The decoder ignores ASCII whitespace. Do not use an alphabet
     /// that contains a space.
     pub fn with_engine(engine: E) -> Self {
-        Self(AtomicUnitCarry::new(Base64DecInner {
+        Self(UnitCarry::new(Base64DecInner {
             engine,
             done: false,
         }))

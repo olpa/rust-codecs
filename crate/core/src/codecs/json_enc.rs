@@ -27,9 +27,7 @@
 
 use json_escape::explicit::escape_str;
 
-use crate::atomic_unit_carry::{
-    split_utf8, AtomicUnitCarry, Tail, UnitAlignedCodec, UnitAlignedProgress,
-};
+use crate::unit_carry::{split_utf8, Tail, UnitAlignedInner, UnitAlignedProgress, UnitCarry};
 use crate::{Codec, DrainCodec, DrainProgress, Error, ErrorKind, Progress};
 
 /// The input is not valid UTF-8.
@@ -39,7 +37,7 @@ pub const SUBCODE_INCOMPLETE_UTF8: usize = 2;
 
 // The codec has atomic units. An input unit is one UTF-8 character. An
 // output unit is the character itself, or its escape sequence, such as
-// `\n` or `\u0001`. The codec uses `AtomicUnitCarry` to accept input
+// `\n` or `\u0001`. The codec uses `UnitCarry` to accept input
 // and output that are split at any byte.
 
 /// The longest UTF-8 character, in bytes.
@@ -52,7 +50,7 @@ const MAX_ESCAPE_LEN: usize = 6;
 #[derive(Debug, Clone)]
 struct JsonEncInner;
 
-impl UnitAlignedCodec for JsonEncInner {
+impl UnitAlignedInner for JsonEncInner {
     type Input = str;
 
     const SUBCODE_INVALID: usize = SUBCODE_INVALID_UTF8;
@@ -129,11 +127,11 @@ impl UnitAlignedCodec for JsonEncInner {
 
 /// Escapes UTF-8 text into JSON string content.
 #[derive(Debug, Clone)]
-pub struct JsonEnc(AtomicUnitCarry<JsonEncInner, MAX_UTF8_CHAR_LEN, MAX_ESCAPE_LEN>);
+pub struct JsonEnc(UnitCarry<JsonEncInner, MAX_UTF8_CHAR_LEN, MAX_ESCAPE_LEN>);
 
 impl Default for JsonEnc {
     fn default() -> Self {
-        Self(AtomicUnitCarry::new(JsonEncInner))
+        Self(UnitCarry::new(JsonEncInner))
     }
 }
 

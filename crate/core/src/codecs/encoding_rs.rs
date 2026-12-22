@@ -44,18 +44,16 @@
 use ::encoding_rs::{CoderResult, Decoder, DecoderResult, Encoder, EncoderResult, Encoding};
 
 #[cfg(test)]
-use crate::atomic_unit_carry::error;
-use crate::atomic_unit_carry::{
-    split_utf8, AtomicUnitCarry, Tail, UnitAlignedCodec, UnitAlignedProgress,
-};
+use crate::unit_carry::error;
+use crate::unit_carry::{split_utf8, Tail, UnitAlignedInner, UnitAlignedProgress, UnitCarry};
 use crate::{Codec, DrainCodec, DrainProgress, Error, ErrorKind, Progress};
 
 // The adapters are codecs with atomic units. An input unit is the byte
 // sequence of one character. An output unit is the bytes that the
 // `encoding_rs` decoder or encoder writes as a whole: a character, a
 // numeric character reference, or an escape sequence. The adapters use
-// `AtomicUnitCarry` to accept input and output that are split at any
-// byte. See `crate::atomic_unit_carry` for how it works.
+// `UnitCarry` to accept input and output that are split at any
+// byte. See `crate::unit_carry` for how it works.
 //
 // - The encoder adapter keeps an incomplete UTF-8 character as the
 //   partial unit of the carry.
@@ -119,7 +117,7 @@ const STAGING_LEN: usize = 48;
 const MAX_UTF8_CHAR_LEN: usize = 4;
 
 /// The carry of an adapter.
-type Carry<C> = AtomicUnitCarry<C, MAX_UTF8_CHAR_LEN, STAGING_LEN>;
+type Carry<C> = UnitCarry<C, MAX_UTF8_CHAR_LEN, STAGING_LEN>;
 
 // ----
 // Decoder
@@ -175,7 +173,7 @@ impl ToUtf8Inner {
     }
 }
 
-impl UnitAlignedCodec for ToUtf8Inner {
+impl UnitAlignedInner for ToUtf8Inner {
     type Input = [u8];
 
     // `split` gives no `Invalid` tail. The decoder reports malformed
@@ -369,7 +367,7 @@ impl FromUtf8Inner {
     }
 }
 
-impl UnitAlignedCodec for FromUtf8Inner {
+impl UnitAlignedInner for FromUtf8Inner {
     type Input = str;
 
     const SUBCODE_INVALID: usize = SUBCODE_INVALID_UTF8;

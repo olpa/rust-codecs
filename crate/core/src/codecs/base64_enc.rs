@@ -11,7 +11,7 @@ use base64::engine::general_purpose::{GeneralPurpose, STANDARD};
 use base64::engine::Engine;
 
 use super::base64_shared::{ENCODED_GROUP, GROUP, SUBCODE_INTERNAL_BUFFER};
-use crate::atomic_unit_carry::{AtomicUnitCarry, Tail, UnitAlignedCodec, UnitAlignedProgress};
+use crate::unit_carry::{Tail, UnitAlignedInner, UnitAlignedProgress, UnitCarry};
 use crate::{Codec, DrainCodec, DrainProgress, Error, ErrorKind, Progress};
 
 /// The inner codec of [`Base64Enc`]: it encodes whole groups.
@@ -33,7 +33,7 @@ impl<E: Engine> Base64EncInner<E> {
     }
 }
 
-impl<E: Engine> UnitAlignedCodec for Base64EncInner<E> {
+impl<E: Engine> UnitAlignedInner for Base64EncInner<E> {
     type Input = [u8];
 
     // Any bytes are valid input.
@@ -72,7 +72,7 @@ impl<E: Engine> UnitAlignedCodec for Base64EncInner<E> {
 /// padding behavior) it encodes with.
 #[derive(Clone)]
 pub struct Base64Enc<E: Engine = GeneralPurpose>(
-    AtomicUnitCarry<Base64EncInner<E>, GROUP, ENCODED_GROUP>,
+    UnitCarry<Base64EncInner<E>, GROUP, ENCODED_GROUP>,
 );
 
 /// It shows the engine's config and the number of pending bytes, but
@@ -94,7 +94,7 @@ impl<E: Engine> Base64Enc<E> {
     /// Build a [`Base64Enc`] that encodes with a caller-supplied `Engine`
     /// (e.g. `base64::engine::general_purpose::URL_SAFE_NO_PAD`).
     pub fn with_engine(engine: E) -> Self {
-        Self(AtomicUnitCarry::new(Base64EncInner { engine }))
+        Self(UnitCarry::new(Base64EncInner { engine }))
     }
 }
 

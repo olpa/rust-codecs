@@ -1,7 +1,7 @@
 //! Constants shared by [`super::base64_enc`] and [`super::base64_dec`].
 //!
 //! Base64 has atomic units: 3 bytes of data are 4 bytes of base64.
-//! Both codecs use [`AtomicUnitCarry`](crate::atomic_unit_carry) to
+//! Both codecs use [`UnitCarry`](crate::unit_carry) to
 //! accept input and output that are split at any byte.
 
 /// The stream ended where it should not have.

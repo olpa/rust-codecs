@@ -1,4 +1,4 @@
-//! Common base for codecs with atomic units.
+//! Common base for codecs with unit-aligned conversion.
 //!
 //! This module is for codec authors, not for codec users. The full
 //! description is in the source code of this module, as comments.
@@ -34,7 +34,7 @@
 //   next call.
 //
 // The internal buffers are the carry. Each codec with atomic units
-// needs one. `AtomicUnitCarry` gives a common carry, so that each
+// needs one. `UnitCarry` gives a common carry, so that each
 // codec does not solve the same problems again.
 //
 // # The shared core is a set of invariants
@@ -145,7 +145,7 @@
 // ## Terms
 //
 // - Inner codec: the part of a codec that converts whole units. It
-//   implements [`UnitAlignedCodec`].
+//   implements [`UnitAlignedInner`].
 // - Partial unit: an incomplete input unit at the end of an input.
 //   The carry keeps it until the next input completes it.
 // - Staged bytes: output that the inner codec wrote, but that did not
@@ -179,7 +179,7 @@
 // `finish` has three steps.
 //
 // 1. Write the staged bytes. Then report a pending error.
-// 2. Give the partial unit to [`UnitAlignedCodec::end`]. The
+// 2. Give the partial unit to [`UnitAlignedInner::end`]. The
 //    inner codec converts it, or fails. Then the inner codec writes its
 //    last bytes. They go into the empty staging buffer.
 // 3. Write the staged bytes.
@@ -346,7 +346,7 @@ impl<const N: usize> PartialUnit<N> {
 // Inner codec
 // ----
 
-/// How a call of a [`UnitAlignedCodec`] ended without an error.
+/// How a call of a [`UnitAlignedInner`] ended without an error.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UnitAlignedProgress {
     /// The call read all of its input and wrote `written` bytes.
@@ -357,7 +357,7 @@ pub enum UnitAlignedProgress {
 }
 
 impl UnitAlignedProgress {
-    /// The [`Progress::validated`] counterpart for [`UnitAlignedCodec`].
+    /// The [`Progress::validated`] counterpart for [`UnitAlignedInner`].
     pub fn validated(
         self,
         input_len: usize,
@@ -434,7 +434,7 @@ impl Input for str {
 }
 
 /// The bytes after the input that the inner codec can read. See
-/// [`UnitAlignedCodec::split`].
+/// [`UnitAlignedInner::split`].
 pub enum Tail<'a> {
     /// No bytes are left.
     Empty,
@@ -446,13 +446,14 @@ pub enum Tail<'a> {
     Invalid(&'a [u8]),
 }
 
-/// A codec that gets and gives whole units only.
+/// The inner part of a [`UnitCarry`]. It gets and gives whole units
+/// only.
 ///
 /// The inner codec does not need to accept any split. The carry calls
 /// it only with whole input units, and gives it an output with room
-/// for the next output unit, or the staging buffer. [`AtomicUnitCarry`]
+/// for the next output unit, or the staging buffer. [`UnitCarry`]
 /// makes it a [`Codec`](crate::Codec).
-pub trait UnitAlignedCodec {
+pub trait UnitAlignedInner {
     /// What the inner codec reads.
     type Input: Input + ?Sized + 'static;
 
@@ -488,7 +489,7 @@ pub trait UnitAlignedCodec {
 
 /// Split `bytes` into the longest valid UTF-8 prefix, and what comes
 /// after it. An inner codec with UTF-8 input can use it as
-/// [`UnitAlignedCodec::split`].
+/// [`UnitAlignedInner::split`].
 pub fn split_utf8(bytes: &[u8]) -> (&str, Tail<'_>) {
     // The first chunk of `utf8_chunks` has the longest valid prefix
     // possible, then the invalid bytes after it.
@@ -518,7 +519,7 @@ pub fn split_utf8(bytes: &[u8]) -> (&str, Tail<'_>) {
 /// - `staged` must be empty.
 /// - The counts of the result are relative to `src`, and `written`
 ///   counts the staged bytes.
-fn step_into_staged<C: UnitAlignedCodec, const S: usize>(
+fn step_into_staged<C: UnitAlignedInner, const S: usize>(
     inner: &mut C,
     src: &C::Input,
     staged: &mut Staged<S>,
@@ -563,7 +564,7 @@ fn stage<const S: usize>(
 /// The result has the guarantees of [`Codec::process`](crate::Codec::process):
 /// `input` is fully consumed, or `output` is fully filled. Staged bytes
 /// can be left only when `output` is full.
-fn convert_into_output_and_staged<C: UnitAlignedCodec, const S: usize>(
+fn convert_into_output_and_staged<C: UnitAlignedInner, const S: usize>(
     inner: &mut C,
     input: &C::Input,
     output: &mut [u8],
@@ -698,7 +699,7 @@ fn convert_into_output_and_staged<C: UnitAlignedCodec, const S: usize>(
 /// - Between calls, a pending error has staged bytes before it, and the
 ///   phase is `Open`.
 #[derive(Debug, Clone)]
-pub struct AtomicUnitCarry<C, const P: usize, const S: usize> {
+pub struct UnitCarry<C, const P: usize, const S: usize> {
     inner: C,
     /// An incomplete unit at the end of the last input.
     in_partial_unit: PartialUnit<P>,
@@ -711,7 +712,7 @@ pub struct AtomicUnitCarry<C, const P: usize, const S: usize> {
     pending_error: Option<Error>,
 }
 
-impl<C: UnitAlignedCodec, const P: usize, const S: usize> AtomicUnitCarry<C, P, S> {
+impl<C: UnitAlignedInner, const P: usize, const S: usize> UnitCarry<C, P, S> {
     /// A carry around `inner`, with no partial unit and no staged
     /// bytes.
     pub const fn new(inner: C) -> Self {
@@ -1086,7 +1087,7 @@ impl<C: UnitAlignedCodec, const P: usize, const S: usize> AtomicUnitCarry<C, P, 
         let step = step_into_staged(&mut self.inner, unit, &mut self.out_staged);
 
         // The unit is consumed, also after an error. The carry does not
-        // undo what the inner codec did: see `AtomicUnitCarry`.
+        // undo what the inner codec did: see `UnitCarry`.
         self.in_partial_unit.len = 0;
         match step {
             Ok(UnitAlignedProgress::InputConsumed { .. }) => Ok(Some(taken)),

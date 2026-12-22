@@ -240,7 +240,7 @@ pub use stream::{stream_to_stream, DriveError, DriveErrorKind, Pump};
 mod chain;
 pub use chain::Chain;
 
-pub mod atomic_unit_carry;
+pub mod unit_carry;
 
 mod boundary_as_codec;
 pub use boundary_as_codec::BoundaryAwareCodecAsCodec;

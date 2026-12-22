@@ -86,10 +86,10 @@ Two mismatches follow:
 
 Base64 solves both with a small internal carry sized to one atomic
 unit: a partial unit of up to 3 bytes on the input side, and a staging
-buffer of 4 bytes on the output side (`AtomicUnitCarry` in
-`core/src/atomic_unit_carry.rs`).
+buffer of 4 bytes on the output side (`UnitCarry` in
+`core/src/unit_carry.rs`).
 
-`AtomicUnitCarry::process` uses them in a fixed order:
+`UnitCarry::process` uses them in a fixed order:
 
 1. drain whatever the staging buffer already holds into `output`
 2. fill the partial unit; if a full group just completed, encode it
