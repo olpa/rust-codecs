@@ -840,21 +840,20 @@ impl<A: BoundaryAwareCodec, B: Codec, S: AsMut<[u8]>> BoundaryAwareCodec for Cha
 // `BoundaryAwareCodec` is expected, so the caller keeps the chain.
 crate::forward_boundary_aware!([A: BoundaryAwareCodec, B: Codec, S: AsMut<[u8]>] Chain<A, B, S>);
 
-#[cfg(all(test, feature = "alloc", feature = "base64"))]
+#[cfg(all(test, feature = "alloc"))]
 mod tests {
     use core::convert::Infallible;
 
     use alloc::{boxed::Box, vec, vec::Vec};
 
     use super::{Chain, DrainMode};
-    use crate::base64_dec::base64_dec;
-    use crate::base64_enc::base64_enc;
     use crate::identity::{identity, Identity};
     use crate::rot13::rot13;
     use crate::sources_and_sinks::slice::{SliceSink, SliceSource};
     use crate::sources_and_sinks::vec::{encode_string, EncodeError, VecSink};
     use crate::test_support::{
-        DropEverything, EndsAtBar, FailsWithOverclaim, HoldsOutput, OneByteAtATimeSink, SplitSource,
+        DotGroupEnc, DropEverything, EndsAtBar, FailsWithOverclaim, HoldsOutput,
+        OneByteAtATimeSink, SplitSource,
     };
     use crate::{
         stream_to_stream, BoundaryAwareCodec, BoundaryAwareProgress, Codec, DrainCodec,
@@ -867,8 +866,11 @@ mod tests {
     const DISTINCT_SUBCODE: usize = 0x1234;
 
     const INPUT: &str = "Hello, World! 123";
-    // rot13(base64_enc(INPUT)): $ echo -n "Hello, World! 123" | base64 | rot13
-    const ROT13_OF_BASE64_INPUT: &str = "FTIfoT8fVSqipzkxVFNkZwZ=";
+    // DotGroupEnc(DotGroupEnc(INPUT)). The first pass gives
+    // "Hel.lo,. Wo.rld.! 1.23_.$".
+    const DOT_GROUPS_TWICE_OF_INPUT: &str = "Hel..lo.,. .Wo..rld..! .1.2.3_..$__.$";
+    // rot13(DotGroupEnc(INPUT))
+    const ROT13_OF_DOT_GROUPS_OF_INPUT: &str = "Ury.yb,. Jb.eyq.! 1.23_.$";
 
     // ----
     // Round-trip basics
@@ -885,13 +887,14 @@ mod tests {
     }
 
     #[test]
-    fn base64_round_trip_through_one_byte_staging() {
-        // Even base64's 4-byte groups fit through a 1-byte staging
-        // buffer, thanks to the internal buffer of the codec
-        let chain = Chain::new(base64_enc(), base64_dec(), vec![0u8; 1]).unwrap();
+    fn unit_codec_through_one_byte_staging() {
+        // Even 4-byte output units fit through a 1-byte staging
+        // buffer, thanks to the internal buffer of the codec. The
+        // second codec gets its 3-byte input units one byte at a time.
+        let chain = Chain::new(DotGroupEnc::new(), DotGroupEnc::new(), vec![0u8; 1]).unwrap();
         assert_eq!(
             encode_string(chain.into_plain_codec(), INPUT).unwrap(),
-            INPUT
+            DOT_GROUPS_TWICE_OF_INPUT
         );
     }
 
@@ -919,12 +922,13 @@ mod tests {
 
     #[test]
     fn finish_drains_first_through_second() {
-        // base64_enc's finish() emits padding `=`; chained into rot13,
-        // that padding must come out rot13'd too, not appended raw.
-        let chain = Chain::new(base64_enc(), rot13(), vec![0u8; 64]).unwrap();
+        // The finish() of DotGroupEnc writes the short final group and
+        // the `$`. These bytes must go through the second DotGroupEnc
+        // before it finishes, not be appended raw.
+        let chain = Chain::new(DotGroupEnc::new(), DotGroupEnc::new(), vec![0u8; 64]).unwrap();
         assert_eq!(
             encode_string(chain.into_plain_codec(), INPUT).unwrap(),
-            ROT13_OF_BASE64_INPUT
+            DOT_GROUPS_TWICE_OF_INPUT
         );
     }
 
@@ -975,11 +979,11 @@ mod tests {
     fn repeated_one_byte_output_calls_drive_to_completion() {
         // Chain state must survive un-normalized across calls: drive
         // it through a sink that only ever offers one byte at a time.
-        let chain = Chain::new(base64_enc(), rot13(), vec![0u8; 4]).unwrap();
+        let chain = Chain::new(DotGroupEnc::new(), rot13(), vec![0u8; 4]).unwrap();
         let mut input = SliceSource::new(INPUT.as_bytes());
         let mut output = OneByteAtATimeSink::new();
         stream_to_stream(&mut input, chain, &mut output).unwrap();
-        assert_eq!(output.bytes, ROT13_OF_BASE64_INPUT.as_bytes());
+        assert_eq!(output.bytes, ROT13_OF_DOT_GROUPS_OF_INPUT.as_bytes());
     }
 
     // ----
@@ -1410,8 +1414,8 @@ mod tests {
     }
 
     /// Copies the input up to the first `marker`. At the marker, it
-    /// fails with `kind` and reports the copied bytes, like
-    /// `Base64Dec` does at a corrupt group. Tests use different kinds
+    /// fails with `kind` and reports the copied bytes, like a
+    /// decoder does at a corrupt group. Tests use different kinds
     /// to tell the error of `first` from the error of `second`.
     struct FailsAtByte {
         marker: u8,
@@ -1473,7 +1477,7 @@ mod tests {
 
     /// Writes `text` in `flush` or in `finish`, then fails in the call
     /// that writes the last byte. It reports the bytes of that call,
-    /// like `Base64Dec` does at a corrupt end.
+    /// like a decoder does at a corrupt end.
     struct FailsWhileDraining {
         text: &'static [u8],
         emitted: usize,

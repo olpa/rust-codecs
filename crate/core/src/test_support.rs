@@ -333,13 +333,13 @@ impl Source for SplitSource<'_> {
 /// A `Sink` that never offers more than one byte of spare room per
 /// call, unlike `VecSink`, whose growth is capacity-driven and can
 /// jump to many bytes at once.
-#[cfg(all(feature = "alloc", any(feature = "base64", feature = "compcol")))]
+#[cfg(feature = "alloc")]
 pub(crate) struct OneByteAtATimeSink {
     pub(crate) bytes: alloc::vec::Vec<u8>,
     slot: [u8; 1],
 }
 
-#[cfg(all(feature = "alloc", any(feature = "base64", feature = "compcol")))]
+#[cfg(feature = "alloc")]
 impl OneByteAtATimeSink {
     pub(crate) fn new() -> Self {
         Self {
@@ -349,7 +349,7 @@ impl OneByteAtATimeSink {
     }
 }
 
-#[cfg(all(feature = "alloc", any(feature = "base64", feature = "compcol")))]
+#[cfg(feature = "alloc")]
 impl crate::Sink for OneByteAtATimeSink {
     type Error = core::convert::Infallible;
 
