@@ -1113,7 +1113,8 @@ impl<C: UnitAlignedInner, const P: usize, const S: usize> UnitCarry<C, P, S> {
 mod tests {
     use super::{
         error, split_utf8, Tail, UnitAlignedInner, UnitAlignedProgress, UnitCarry,
-        SUBCODE_END_TOO_LONG, SUBCODE_NO_PROGRESS, SUBCODE_PARTIAL_TOO_LONG,
+        SUBCODE_END_TOO_LONG, SUBCODE_NOT_CHAR_BOUNDARY, SUBCODE_NO_PROGRESS,
+        SUBCODE_PARTIAL_TOO_LONG,
     };
     use crate::test_support::{Collected, DotGroupEnc, DotGroupEncInner};
     use crate::{Codec, DrainCodec, DrainProgress, Error, ErrorKind, Progress};
@@ -1121,8 +1122,11 @@ mod tests {
     /// How a [`FailingDotGroupEnc`] fails.
     #[derive(Clone, Copy)]
     enum Failure {
-        /// The group with this byte is invalid input: `split` gives it as
-        /// [`Tail::Invalid`], up to and with the byte.
+        /// This byte is invalid input, and it breaks the group before it.
+        /// `split` gives the bytes of the broken group as
+        /// [`Tail::Invalid`]. If no group is broken, it gives the byte
+        /// itself. This is how the carry sees a byte that breaks a
+        /// partial unit.
         InvalidAt(u8),
         /// `step` fails at the group with this byte. The error counts the
         /// group as consumed, and counts the output before it.
@@ -1177,7 +1181,12 @@ mod tests {
                 Failure::InvalidAt(marker) => {
                     if let Some(pos) = bytes.iter().position(|&b| b == marker) {
                         let start = pos / DotGroupEnc::IN_GROUP_LEN * DotGroupEnc::IN_GROUP_LEN;
-                        return (&bytes[..start], Tail::Invalid(&bytes[start..=pos]));
+                        let invalid = if pos > start {
+                            &bytes[start..pos]
+                        } else {
+                            &bytes[pos..=pos]
+                        };
+                        return (&bytes[..start], Tail::Invalid(invalid));
                     }
                     self.inner.split(bytes)
                 }
@@ -1248,6 +1257,66 @@ mod tests {
         }
     }
 
+    /// An inner codec with UTF-8 input. Each character becomes the same
+    /// character and a `.`. For example, `aü` becomes `a.ü.`.
+    ///
+    /// If `stops_inside_chars`, `step` breaks the contract: it stops
+    /// after the first byte of a character of 2 or more bytes.
+    struct DotCharEnc {
+        stops_inside_chars: bool,
+    }
+
+    /// The longest UTF-8 character, in bytes.
+    const MAX_CHAR_LEN: usize = 4;
+    /// The longest output unit: a character and a `.`.
+    const MAX_DOT_CHAR_LEN: usize = MAX_CHAR_LEN + 1;
+
+    type DotCharCarry = UnitCarry<DotCharEnc, MAX_CHAR_LEN, MAX_DOT_CHAR_LEN>;
+
+    impl DotCharEnc {
+        /// The subcode of the error for invalid UTF-8.
+        const SUBCODE_INVALID_UTF8: usize = 1;
+
+        fn carry(stops_inside_chars: bool) -> DotCharCarry {
+            UnitCarry::new(Self { stops_inside_chars })
+        }
+    }
+
+    impl UnitAlignedInner for DotCharEnc {
+        type Input = str;
+
+        const SUBCODE_INVALID: usize = Self::SUBCODE_INVALID_UTF8;
+
+        fn split<'a>(&self, bytes: &'a [u8]) -> (&'a str, Tail<'a>) {
+            split_utf8(bytes)
+        }
+
+        fn step(&mut self, src: &str, dst: &mut [u8]) -> Result<UnitAlignedProgress, Error> {
+            let mut written = 0;
+            for (consumed, c) in src.char_indices() {
+                if self.stops_inside_chars && c.len_utf8() > 1 {
+                    return Ok(UnitAlignedProgress::NextDoesNotFit {
+                        consumed: consumed + 1,
+                        written,
+                    });
+                }
+                let len = c.len_utf8();
+                if dst.len() - written < len + 1 {
+                    return Ok(UnitAlignedProgress::NextDoesNotFit { consumed, written });
+                }
+                c.encode_utf8(&mut dst[written..]);
+                dst[written + len] = b'.';
+                written += len + 1;
+            }
+            Ok(UnitAlignedProgress::InputConsumed { written })
+        }
+
+        /// Ignore a cut-off character at the end.
+        fn end(&mut self, _partial: &[u8], _dst: &mut [u8]) -> Result<UnitAlignedProgress, Error> {
+            Ok(UnitAlignedProgress::InputConsumed { written: 0 })
+        }
+    }
+
     /// Encode `input` with [`DotGroupEnc`]. Give the input in chunks of
     /// `in_chunk` bytes, and an output of `out_chunk` bytes to each
     /// call.
@@ -1302,6 +1371,129 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Encode `input` with a [`FailingDotGroupEnc`], as
+    /// [`encode_split`] does. After an error, continue after the
+    /// consumed bytes.
+    ///
+    /// Return the output and the errors. Each error is two bytes: the
+    /// position of the error in `input`, and the subcode. Positions
+    /// and subcodes must be below 256.
+    fn encode_split_with_errors(
+        failure: Failure,
+        input: &[u8],
+        in_chunk: usize,
+        out_chunk: usize,
+    ) -> (Collected, Collected) {
+        let mut carry = FailingDotGroupEnc::carry(failure);
+        let mut collected = Collected::new();
+        let mut errors = Collected::new();
+        let record = |errors: &mut Collected, position: usize, e: Error| {
+            assert_eq!(e.kind, ErrorKind::CorruptStream);
+            errors.extend_from_slice(&[position as u8, e.codec_subcode as u8]);
+        };
+        let mut out = [0u8; 16];
+        let out = &mut out[..out_chunk];
+        let mut offset = 0;
+        for chunk in input.chunks(in_chunk) {
+            let mut pos = 0;
+            loop {
+                match carry.process(&chunk[pos..], out) {
+                    Ok(Progress::InputConsumed { written }) => {
+                        collected.extend_from_slice(&out[..written]);
+                        break;
+                    }
+                    Ok(Progress::OutputFilled { consumed }) => {
+                        collected.extend_from_slice(out);
+                        pos += consumed;
+                    }
+                    Err(e) => {
+                        collected.extend_from_slice(&out[..e.written]);
+                        pos += e.consumed;
+                        record(&mut errors, offset + pos, e);
+                    }
+                }
+            }
+            offset += chunk.len();
+        }
+        loop {
+            match carry.finish(out) {
+                Ok(DrainProgress::Done { written }) => {
+                    collected.extend_from_slice(&out[..written]);
+                    return (collected, errors);
+                }
+                Ok(DrainProgress::OutputFilled) => collected.extend_from_slice(out),
+                Err(e) => {
+                    collected.extend_from_slice(&out[..e.written]);
+                    record(&mut errors, input.len(), e);
+                }
+            }
+        }
+    }
+
+    /// Check that [`encode_split_with_errors`] gives `expected` and
+    /// `expected_errors` for each split. Each error is a position in
+    /// `input` and a subcode.
+    fn check_errors_for_any_split(
+        failure: Failure,
+        input: &[u8],
+        expected: &[u8],
+        expected_errors: &[(u8, usize)],
+    ) {
+        let mut expected_error_bytes = Collected::new();
+        for &(position, subcode) in expected_errors {
+            expected_error_bytes.extend_from_slice(&[position, subcode as u8]);
+        }
+        for in_chunk in 1..=input.len() {
+            for out_chunk in 1..=8 {
+                let (collected, errors) =
+                    encode_split_with_errors(failure, input, in_chunk, out_chunk);
+                let context = format_args!("{input:?}, in_chunk {in_chunk}, out_chunk {out_chunk}");
+                assert_eq!(collected.as_slice(), expected, "{context}");
+                assert_eq!(
+                    errors.as_slice(),
+                    expected_error_bytes.as_slice(),
+                    "{context}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn step_error_does_not_depend_on_the_splits() {
+        // The group "g#h" fails, and is consumed.
+        check_errors_for_any_split(
+            Failure::StepFailsAt(b'#'),
+            b"abcdefg#hi",
+            b"abc.def.i__.$",
+            &[(9, FailingDotGroupEnc::SUBCODE_STEP)],
+        );
+    }
+
+    #[test]
+    fn invalid_input_does_not_depend_on_the_splits() {
+        // "!" breaks the group "g": first "g" is invalid, then "!".
+        check_errors_for_any_split(
+            Failure::InvalidAt(b'!'),
+            b"abcdefg!hi",
+            b"abc.def.hi_.$",
+            &[
+                (7, FailingDotGroupEnc::SUBCODE_INVALID),
+                (8, FailingDotGroupEnc::SUBCODE_INVALID),
+            ],
+        );
+    }
+
+    #[test]
+    fn end_error_does_not_depend_on_the_splits() {
+        // `end` fails on the partial unit "g".
+        check_errors_for_any_split(
+            Failure::EndFailsOnPartial,
+            b"abcdefg",
+            b"abc.def.$",
+            &[(7, FailingDotGroupEnc::SUBCODE_END)],
+        );
     }
 
     // ----
@@ -1374,19 +1566,21 @@ mod tests {
 
     #[test]
     fn invalid_input_counts_as_consumed() {
-        // "d!" is invalid. The next call continues after it.
+        // "!" breaks the group "d". First "d" is invalid, then "!".
+        // Each call continues after the invalid bytes.
         let mut carry = FailingDotGroupEnc::carry(Failure::InvalidAt(b'!'));
         let mut out = [0u8; 8];
-        assert_eq!(
-            carry.process(b"abcd!efg", &mut out),
-            Err(error(
+        let invalid = |consumed, written| {
+            error(
                 ErrorKind::CorruptStream,
                 FailingDotGroupEnc::SUBCODE_INVALID,
-                5,
-                4
-            ))
-        );
+                consumed,
+                written,
+            )
+        };
+        assert_eq!(carry.process(b"abcd!efg", &mut out), Err(invalid(4, 4)));
         assert_eq!(&out[..4], b"abc.");
+        assert_eq!(carry.process(b"!efg", &mut out), Err(invalid(1, 0)));
 
         let progress = carry.process(b"efg", &mut out).unwrap();
         assert_eq!(progress, Progress::InputConsumed { written: 4 });
@@ -1606,6 +1800,90 @@ mod tests {
         assert_eq!(
             carry.process(b"cd", &mut out),
             Err(violation(SUBCODE_PARTIAL_TOO_LONG, 1))
+        );
+    }
+
+    // ----
+    // UTF-8 input
+    // ----
+
+    /// Encode `input` with a [`DotCharEnc`], as [`encode_split`] does.
+    fn encode_chars_split(input: &[u8], in_chunk: usize, out_chunk: usize) -> Collected {
+        let mut carry = DotCharEnc::carry(false);
+        let mut collected = Collected::new();
+        let mut out = [0u8; 16];
+        let out = &mut out[..out_chunk];
+        for chunk in input.chunks(in_chunk) {
+            let mut pos = 0;
+            loop {
+                match carry.process(&chunk[pos..], out).unwrap() {
+                    Progress::InputConsumed { written } => {
+                        collected.extend_from_slice(&out[..written]);
+                        break;
+                    }
+                    Progress::OutputFilled { consumed } => {
+                        collected.extend_from_slice(out);
+                        pos += consumed;
+                    }
+                }
+            }
+        }
+        assert_eq!(carry.finish(out), Ok(DrainProgress::Done { written: 0 }));
+        collected
+    }
+
+    #[test]
+    fn utf8_output_does_not_depend_on_the_splits() {
+        // Characters of 1 to 4 bytes.
+        let input = "aü日😀b".as_bytes();
+        let expected = "a.ü.日.😀.b.".as_bytes();
+        for in_chunk in 1..=input.len() {
+            for out_chunk in 1..=8 {
+                let collected = encode_chars_split(input, in_chunk, out_chunk);
+                assert_eq!(
+                    collected.as_slice(),
+                    expected,
+                    "in_chunk {in_chunk}, out_chunk {out_chunk}",
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn utf8_invalid_input_counts_as_consumed() {
+        let mut carry = DotCharEnc::carry(false);
+        let mut out = [0u8; 8];
+        assert_eq!(
+            carry.process(b"a\xFFb", &mut out),
+            Err(error(
+                ErrorKind::CorruptStream,
+                DotCharEnc::SUBCODE_INVALID_UTF8,
+                2,
+                2
+            ))
+        );
+        assert_eq!(&out[..2], b"a.");
+        assert_eq!(
+            carry.process(b"b", &mut out),
+            Ok(Progress::InputConsumed { written: 2 })
+        );
+        assert_eq!(&out[..2], b"b.");
+    }
+
+    #[test]
+    fn rejects_a_stop_inside_a_character() {
+        // "a." fits into the output. Then the inner codec stops inside
+        // "ü", before the output is full.
+        let mut carry = DotCharEnc::carry(true);
+        let mut out = [0u8; 8];
+        assert_eq!(
+            carry.process("aü".as_bytes(), &mut out),
+            Err(error(
+                ErrorKind::ContractViolation,
+                SUBCODE_NOT_CHAR_BOUNDARY,
+                2,
+                2
+            ))
         );
     }
 
