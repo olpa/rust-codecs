@@ -2,6 +2,7 @@
 
 use core::fmt::Debug;
 
+use crate::unit_carry::{Tail, UnitAlignedInner, UnitAlignedProgress, UnitCarry};
 use crate::{
     BoundaryAwareCodec, BoundaryAwareProgress, Codec, DrainCodec, DrainProgress, DriveErrorKind,
     Error, ErrorKind, Progress, Source,
@@ -493,5 +494,109 @@ impl embedded_io::Write for Stalls {
 
     fn flush(&mut self) -> Result<(), Self::Error> {
         Ok(())
+    }
+}
+
+/// A toy encoder with atomic units, on [`UnitCarry`]. It has the unit
+/// sizes of Base64, but the output is easy to read:
+/// - Each group of 3 input bytes becomes the same 3 bytes and a `.`.
+///   For example, `abc` becomes `abc.`.
+/// - At the end of the stream, a short group of 1 or 2 bytes gets `_`
+///   bytes to fill it up to 3 bytes, then a `.`. For example, `ab`
+///   becomes `ab_.`.
+/// - The last byte of the stream is a `$`. For example, `abcd`
+///   becomes `abc.d__.$`, and an empty input becomes `$`.
+///
+/// Any bytes are valid input.
+pub(crate) struct DotGroupEnc(
+    UnitCarry<DotGroupEncInner, { DotGroupEnc::IN_GROUP_LEN }, { DotGroupEnc::END_LEN }>,
+);
+
+impl DotGroupEnc {
+    const IN_GROUP_LEN: usize = 3;
+    const OUT_GROUP_LEN: usize = 4;
+    /// The end of the stream: the short final group and the `$`.
+    const END_LEN: usize = Self::OUT_GROUP_LEN + 1;
+
+    pub(crate) fn new() -> Self {
+        Self(UnitCarry::new(DotGroupEncInner))
+    }
+}
+
+impl DrainCodec for DotGroupEnc {
+    fn flush(&mut self, output: &mut [u8]) -> Result<DrainProgress, Error> {
+        self.0.flush(output)
+    }
+
+    fn finish(&mut self, output: &mut [u8]) -> Result<DrainProgress, Error> {
+        self.0.finish(output)
+    }
+}
+
+impl Codec for DotGroupEnc {
+    fn process(&mut self, input: &[u8], output: &mut [u8]) -> Result<Progress, Error> {
+        self.0.process(input, output)
+    }
+}
+
+/// The inner codec of [`DotGroupEnc`]: it encodes whole groups.
+struct DotGroupEncInner;
+
+impl DotGroupEncInner {
+    /// Encode `group` into the start of `dst`. `group` has 1 to 3
+    /// bytes. `dst` must have room for one output unit.
+    fn encode_group(group: &[u8], dst: &mut [u8]) {
+        let (data, dot) = dst[..DotGroupEnc::OUT_GROUP_LEN].split_at_mut(DotGroupEnc::IN_GROUP_LEN);
+        data.fill(b'_');
+        data[..group.len()].copy_from_slice(group);
+        dot[0] = b'.';
+    }
+}
+
+impl UnitAlignedInner for DotGroupEncInner {
+    type Input = [u8];
+
+    // Any bytes are valid input.
+    const SUBCODE_INVALID: usize = 0;
+
+    /// The whole groups, then the incomplete group.
+    fn split<'a>(&self, bytes: &'a [u8]) -> (&'a [u8], Tail<'a>) {
+        let whole = bytes.len() / DotGroupEnc::IN_GROUP_LEN * DotGroupEnc::IN_GROUP_LEN;
+        let (groups, rest) = bytes.split_at(whole);
+        if rest.is_empty() {
+            return (groups, Tail::Empty);
+        }
+        (groups, Tail::Incomplete(rest))
+    }
+
+    fn step(&mut self, src: &[u8], dst: &mut [u8]) -> Result<UnitAlignedProgress, Error> {
+        let groups =
+            (src.len() / DotGroupEnc::IN_GROUP_LEN).min(dst.len() / DotGroupEnc::OUT_GROUP_LEN);
+        let consumed = groups * DotGroupEnc::IN_GROUP_LEN;
+        let written = groups * DotGroupEnc::OUT_GROUP_LEN;
+        let (groups_in, _) = src[..consumed].as_chunks::<{ DotGroupEnc::IN_GROUP_LEN }>();
+        let (groups_out, _) = dst[..written].as_chunks_mut::<{ DotGroupEnc::OUT_GROUP_LEN }>();
+        for (group, out) in groups_in.iter().zip(groups_out) {
+            Self::encode_group(group, out);
+        }
+        if consumed == src.len() {
+            Ok(UnitAlignedProgress::InputConsumed { written })
+        } else {
+            Ok(UnitAlignedProgress::NextDoesNotFit { consumed, written })
+        }
+    }
+
+    /// Encode the short final group, if there is one. Then write the
+    /// `$`.
+    fn end(&mut self, partial: &[u8], dst: &mut [u8]) -> Result<UnitAlignedProgress, Error> {
+        let mut written = 0;
+        if !partial.is_empty() {
+            Self::encode_group(partial, dst);
+            written = DotGroupEnc::OUT_GROUP_LEN;
+        }
+        dst[written] = b'$';
+        Ok(UnitAlignedProgress::InputConsumed {
+            written: written + 1,
+        })
     }
 }
