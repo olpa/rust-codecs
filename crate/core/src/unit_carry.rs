@@ -441,8 +441,7 @@ pub enum Tail<'a> {
     /// The bytes are the start of an input unit. The input ends before
     /// the unit is complete.
     Incomplete(&'a [u8]),
-    /// The bytes at the start of the tail are not valid input. The
-    /// slice holds these bytes only, not the bytes after them.
+    /// The bytes at the start of the tail are not valid input.
     Invalid(&'a [u8]),
 }
 
@@ -462,10 +461,6 @@ pub trait UnitAlignedInner {
 
     /// Split `bytes` into the input that the inner codec can read, and
     /// the tail.
-    ///
-    /// The carry calls `split` also on a partial unit, after each byte
-    /// that it adds. The result can depend on the state of the inner
-    /// codec.
     fn split<'a>(&self, bytes: &'a [u8]) -> (&'a Self::Input, Tail<'a>);
 
     /// Convert `src` into `dst`. Write only whole output units.
@@ -1068,13 +1063,16 @@ impl<C: UnitAlignedInner, const P: usize, const S: usize> UnitCarry<C, P, S> {
             match self.inner.split(self.in_partial_unit.bytes()) {
                 (unit, Tail::Empty) => break unit,
                 (_, Tail::Incomplete(_)) => {}
-                (_, Tail::Invalid(_)) => {
+                (valid, Tail::Invalid(invalid)) => {
+                    // The invalid bytes count as consumed, as in
+                    // `process`. The first `earlier` bytes of the unit
+                    // came from the previous calls.
+                    let consumed = (valid.len() + invalid.len()).saturating_sub(earlier);
                     self.in_partial_unit.len = 0;
-                    // The byte that broke the unit is not consumed.
                     return Err(error(
                         ErrorKind::CorruptStream,
                         C::SUBCODE_INVALID,
-                        taken - 1,
+                        consumed,
                         0,
                     ));
                 }
@@ -1125,9 +1123,11 @@ mod tests {
         /// This byte is invalid input, and it breaks the group before it.
         /// `split` gives the bytes of the broken group as
         /// [`Tail::Invalid`]. If no group is broken, it gives the byte
-        /// itself. This is how the carry sees a byte that breaks a
-        /// partial unit.
+        /// itself.
         InvalidAt(u8),
+        /// As [`Failure::InvalidAt`], but the bytes of the broken group
+        /// include this byte.
+        InvalidGroupAt(u8),
         /// `step` fails at the group with this byte. The error counts the
         /// group as consumed, and counts the output before it.
         StepFailsAt(u8),
@@ -1190,6 +1190,13 @@ mod tests {
                     }
                     self.inner.split(bytes)
                 }
+                Failure::InvalidGroupAt(marker) => {
+                    if let Some(pos) = bytes.iter().position(|&b| b == marker) {
+                        let start = pos / DotGroupEnc::IN_GROUP_LEN * DotGroupEnc::IN_GROUP_LEN;
+                        return (&bytes[..start], Tail::Invalid(&bytes[start..=pos]));
+                    }
+                    self.inner.split(bytes)
+                }
                 Failure::NeverComplete => {
                     if bytes.is_empty() {
                         return (bytes, Tail::Empty);
@@ -1229,6 +1236,7 @@ mod tests {
                     written: 0,
                 }),
                 Failure::InvalidAt(_)
+                | Failure::InvalidGroupAt(_)
                 | Failure::EndFailsOnPartial
                 | Failure::EndTooLong
                 | Failure::NeverComplete => self.inner.step(src, dst),
@@ -1249,6 +1257,7 @@ mod tests {
                 }),
                 Failure::EndFailsOnPartial
                 | Failure::InvalidAt(_)
+                | Failure::InvalidGroupAt(_)
                 | Failure::StepFailsAt(_)
                 | Failure::Overclaims
                 | Failure::StopsEarly
@@ -1607,6 +1616,34 @@ mod tests {
         assert_eq!(carry.process(b"!cd", &mut out), Err(invalid(0)));
         assert_eq!(carry.process(b"!cd", &mut out), Err(invalid(1)));
         assert_eq!(carry.in_partial_unit_len(), 0);
+    }
+
+    #[test]
+    fn invalid_byte_after_a_partial_unit_is_consumed_if_in_the_invalid_bytes() {
+        // The partial unit "ab" and "!" make the invalid bytes "ab!".
+        // The partial unit is dropped, and "!" is consumed.
+        let mut carry = FailingDotGroupEnc::carry(Failure::InvalidGroupAt(b'!'));
+        let mut out = [0u8; 8];
+        let progress = carry.process(b"ab", &mut out).unwrap();
+        assert_eq!(progress, Progress::InputConsumed { written: 0 });
+        assert_eq!(
+            carry.process(b"!cd", &mut out),
+            Err(error(
+                ErrorKind::CorruptStream,
+                FailingDotGroupEnc::SUBCODE_INVALID,
+                1,
+                0,
+            ))
+        );
+        assert_eq!(carry.in_partial_unit_len(), 0);
+
+        // The next call starts after "!".
+        let progress = carry.process(b"cd", &mut out).unwrap();
+        assert_eq!(progress, Progress::InputConsumed { written: 0 });
+        assert_eq!(carry.in_partial_unit_len(), 2);
+        let progress = carry.finish(&mut out).unwrap();
+        assert_eq!(progress, DrainProgress::Done { written: 5 });
+        assert_eq!(&out[..5], b"cd_.$");
     }
 
     #[test]
