@@ -781,18 +781,66 @@ impl<C: UnitAlignedInner, const P: usize, const S: usize> UnitCarry<C, P, S> {
 
     /// Convert `input` into `output`.
     ///
+    /// For performance, `process` is not one pass over `input`, but a
+    /// loop over windows. A window is about as long as the free room in
+    /// `output`, or the rest of `input`, if that is shorter. For each
+    /// window:
+    ///
     /// 1. Write the staged bytes. Then report a pending error.
     /// 2. Complete the partial unit and convert it into the staging
     ///    buffer. Then write the staged bytes.
-    /// 3. Convert the rest of `input`. The output that does not fit goes
-    ///    into the staging buffer.
-    /// 4. Keep an incomplete unit at the end of `input` as the partial
-    ///    unit, or fail on invalid input.
+    /// 3. Convert the rest of the window. The output that does not fit
+    ///    goes into the staging buffer.
+    /// 4. Keep an incomplete unit at the end of the window as the
+    ///    partial unit, or fail on invalid input.
+    ///
+    /// The call ends when `output` is full, when all of `input` is
+    /// consumed, or on an error.
     ///
     /// After the call, the carry can keep bytes for the next calls: the
     /// partial unit, and the staged bytes that did not fit into
     /// `output`.
     pub fn process(&mut self, input: &[u8], output: &mut [u8]) -> Result<Progress, Error> {
+        let mut in_pos: usize = 0;
+        let mut out_pos = 0;
+        loop {
+            let window = (output.len() - out_pos).saturating_add(2 * P);
+            let window_end = input.len().min(in_pos.saturating_add(window));
+            match self.process_window(&input[in_pos..window_end], &mut output[out_pos..]) {
+                Ok(Progress::InputConsumed { written }) => {
+                    out_pos += written;
+                    in_pos = window_end;
+                }
+                Ok(Progress::OutputFilled { consumed }) => {
+                    return Ok(Progress::OutputFilled {
+                        consumed: in_pos + consumed,
+                    });
+                }
+                Err(e) => return Err(shift_error(e, in_pos, out_pos)),
+            }
+            if in_pos == input.len() {
+                return Ok(Progress::InputConsumed { written: out_pos });
+            }
+            // Do not take more input into the partial unit or the
+            // staging buffer.
+            if out_pos == output.len() {
+                return Ok(Progress::OutputFilled { consumed: in_pos });
+            }
+        }
+    }
+
+    /// Convert one window of the input into `output`: steps 1–4 of
+    /// [`Self::process`].
+    ///
+    /// A window is at most as long as the free room in `output`, plus
+    /// two input units of `P` bytes. The two units are the unit that goes into the
+    /// staging buffer, and the unit after it. Thus an error after the
+    /// staged bytes comes in the same window.
+    ///
+    /// A window can end inside a unit. Then the carry keeps the start of
+    /// the unit as the partial unit, and the next window completes it,
+    /// as for any split.
+    fn process_window(&mut self, input: &[u8], output: &mut [u8]) -> Result<Progress, Error> {
         self.phase.check_open()?;
 
         //
