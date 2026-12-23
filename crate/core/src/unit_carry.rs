@@ -58,10 +58,12 @@
 // 4. **The codec decides what a partial unit at the end means.** At
 //    the end of the stream, no more input can complete the unit. Only
 //    the codec knows if this is an error or a valid short unit.
-// 5. **The conversion code cannot break the contract silently.** If
-//    the conversion code reports wrong counts, or makes no progress,
-//    the carry reports [`ErrorKind::ContractViolation`]. It does not
-//    panic, and it does not write wrong data.
+// 5. **The carry catches the main contract violations.** If the
+//    conversion code reports more bytes than the buffers hold, or
+//    makes no progress, the carry reports
+//    [`ErrorKind::ContractViolation`]. It does not panic. The carry
+//    does not catch all violations: the conversion code must still
+//    report correct counts.
 //
 // # What makes a common base difficult
 //
