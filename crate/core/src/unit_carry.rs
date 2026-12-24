@@ -235,6 +235,10 @@ pub const SUBCODE_NOT_CHAR_BOUNDARY: usize = 0x103;
 pub const SUBCODE_END_TOO_LONG: usize = 0x104;
 /// An incomplete unit does not fit into the partial unit buffer.
 pub const SUBCODE_PARTIAL_TOO_LONG: usize = 0x105;
+/// `split` gave a complete unit at the start of a partial unit. See
+/// "A unit that can be the start of a longer unit" in
+/// `CREATING-CODECS.md`.
+pub const SUBCODE_PREFIX_UNIT: usize = 0x106;
 
 pub(crate) fn error(
     kind: ErrorKind,
@@ -1112,12 +1116,24 @@ impl<C: UnitAlignedInner, const P: usize, const S: usize> UnitCarry<C, P, S> {
             taken += 1;
             match self.inner.split(self.in_partial_unit.bytes()) {
                 (unit, Tail::Empty) => break unit,
+                // `split` gives a complete unit at the start of the partial
+                // unit. See "A unit that can be the start of a longer unit"
+                // in `CREATING-CODECS.md`.
+                (valid, Tail::Incomplete(_) | Tail::Invalid(_)) if !valid.is_empty() => {
+                    self.in_partial_unit.len = 0;
+                    return Err(error(
+                        ErrorKind::ContractViolation,
+                        SUBCODE_PREFIX_UNIT,
+                        taken,
+                        0,
+                    ));
+                }
                 (_, Tail::Incomplete(_)) => {}
-                (valid, Tail::Invalid(invalid)) => {
+                (_, Tail::Invalid(invalid)) => {
                     // The invalid bytes count as consumed, as in
                     // `process`. The first `earlier` bytes of the unit
                     // came from the previous calls.
-                    let consumed = (valid.len() + invalid.len()).saturating_sub(earlier);
+                    let consumed = invalid.len().saturating_sub(earlier);
                     self.in_partial_unit.len = 0;
                     return Err(error(
                         ErrorKind::CorruptStream,
@@ -1162,7 +1178,7 @@ mod tests {
     use super::{
         error, split_utf8, Tail, UnitAlignedInner, UnitAlignedProgress, UnitCarry,
         SUBCODE_END_TOO_LONG, SUBCODE_NOT_CHAR_BOUNDARY, SUBCODE_NO_PROGRESS,
-        SUBCODE_PARTIAL_TOO_LONG,
+        SUBCODE_PARTIAL_TOO_LONG, SUBCODE_PREFIX_UNIT,
     };
     use crate::test_support::{Collected, DotGroupEnc, DotGroupEncInner};
     use crate::{Codec, DrainCodec, DrainProgress, Error, ErrorKind, Progress};
@@ -1192,6 +1208,10 @@ mod tests {
         EndTooLong,
         /// `split` never finds a complete unit.
         NeverComplete,
+        /// `split` waits after a complete unit. This byte is a unit. At
+        /// the end of the bytes, `split` gives it as incomplete. If more
+        /// bytes come after it, `split` gives it as a complete unit.
+        PrefixAt(u8),
     }
 
     /// A [`FailingDotGroupEnc`] in a carry with the buffer sizes of
@@ -1253,6 +1273,15 @@ mod tests {
                     }
                     (&bytes[..0], Tail::Incomplete(bytes))
                 }
+                Failure::PrefixAt(marker) => {
+                    if bytes.first() != Some(&marker) {
+                        return self.inner.split(bytes);
+                    }
+                    if bytes.len() == 1 {
+                        return (&bytes[..0], Tail::Incomplete(bytes));
+                    }
+                    (&bytes[..1], Tail::Incomplete(&bytes[1..]))
+                }
                 Failure::StepFailsAt(_)
                 | Failure::EndFailsOnPartial
                 | Failure::Overclaims
@@ -1289,7 +1318,8 @@ mod tests {
                 | Failure::InvalidGroupAt(_)
                 | Failure::EndFailsOnPartial
                 | Failure::EndTooLong
-                | Failure::NeverComplete => self.inner.step(src, dst),
+                | Failure::NeverComplete
+                | Failure::PrefixAt(_) => self.inner.step(src, dst),
             }
         }
 
@@ -1311,7 +1341,8 @@ mod tests {
                 | Failure::StepFailsAt(_)
                 | Failure::Overclaims
                 | Failure::StopsEarly
-                | Failure::NeverComplete => self.inner.end(partial, dst),
+                | Failure::NeverComplete
+                | Failure::PrefixAt(_) => self.inner.end(partial, dst),
             }
         }
     }
@@ -1887,6 +1918,22 @@ mod tests {
         assert_eq!(
             carry.process(b"cd", &mut out),
             Err(violation(SUBCODE_PARTIAL_TOO_LONG, 1))
+        );
+    }
+
+    #[test]
+    fn rejects_a_complete_unit_in_a_partial_unit() {
+        // `split` gives "#" at the end of the input as incomplete. After
+        // "x", `split` gives "#" as a complete unit.
+        let mut out = [0u8; 8];
+        let mut carry = FailingDotGroupEnc::carry(Failure::PrefixAt(b'#'));
+        assert_eq!(
+            carry.process(b"#", &mut out),
+            Ok(Progress::InputConsumed { written: 0 })
+        );
+        assert_eq!(
+            carry.process(b"x", &mut out),
+            Err(violation(SUBCODE_PREFIX_UNIT, 1))
         );
     }
 
