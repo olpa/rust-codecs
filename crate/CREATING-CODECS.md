@@ -93,11 +93,29 @@ buffer of 4 bytes on the output side (`UnitCarry` in
 
 1. drain whatever the staging buffer already holds into `output`
 2. fill the partial unit; if a full group just completed, encode it
-3. transform the rest of the input directly
+   into the staging buffer
+3. transform the rest of the input directly; keep a group that does
+   not fit, or an incomplete group, as the partial unit
 
 The general rule: a codec with an atomic transform unit needs a carry
 buffer. This makes every input or output buffer size legal, even a
 1-byte input or output slice.
+
+### A unit that can be the start of a longer unit
+
+In some formats, a complete unit can also be the start of a longer
+unit. Examples:
+
+- JSON strings that accept lone surrogates: `\uD83D\uDE00` is one
+  character (an emoji). A lone `\uD83D` becomes U+FFFD.
+- HTML entities: `&not` is "¬", but `&notin;` is "∉".
+
+If the input ends after such a unit, `UnitAlignedInner::step` cannot
+decide. It gives the unit as the tail, and `UnitCarry` keeps it as the
+partial unit. Then `UnitAlignedInner::consume_partial_unit` gets the
+next bytes, one at a time. When it can decide, it converts the short
+unit and reports `PartialProgress::Done` with the length of the short
+unit. `UnitCarry` keeps the rest as the start of the next unit.
 
 ## `finish` is not always a no-op
 

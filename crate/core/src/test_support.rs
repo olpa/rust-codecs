@@ -2,7 +2,7 @@
 
 use core::fmt::Debug;
 
-use crate::unit_carry::{Tail, UnitAlignedInner, UnitAlignedProgress, UnitCarry};
+use crate::unit_carry::{PartialProgress, StepProgress, UnitAlignedInner, UnitCarry};
 use crate::{
     BoundaryAwareCodec, BoundaryAwareProgress, Codec, DrainCodec, DrainProgress, DriveErrorKind,
     Error, ErrorKind, Progress, Source,
@@ -554,49 +554,49 @@ impl DotGroupEncInner {
 }
 
 impl UnitAlignedInner for DotGroupEncInner {
-    type Input = [u8];
-
-    // Any bytes are valid input.
-    const SUBCODE_INVALID: usize = 0;
-
-    /// The whole groups, then the incomplete group.
-    fn split<'a>(&self, bytes: &'a [u8]) -> (&'a [u8], Tail<'a>) {
-        let whole = bytes.len() / DotGroupEnc::IN_GROUP_LEN * DotGroupEnc::IN_GROUP_LEN;
-        let (groups, rest) = bytes.split_at(whole);
-        if rest.is_empty() {
-            return (groups, Tail::Empty);
-        }
-        (groups, Tail::Incomplete(rest))
-    }
-
-    fn step(&mut self, src: &[u8], dst: &mut [u8]) -> Result<UnitAlignedProgress, Error> {
-        let groups =
-            (src.len() / DotGroupEnc::IN_GROUP_LEN).min(dst.len() / DotGroupEnc::OUT_GROUP_LEN);
+    /// Encode the whole groups that fit. The tail is the group that
+    /// does not fit, or the incomplete group at the end.
+    fn step(&mut self, input: &[u8], output: &mut [u8]) -> Result<StepProgress, Error> {
+        let groups = (input.len() / DotGroupEnc::IN_GROUP_LEN)
+            .min(output.len() / DotGroupEnc::OUT_GROUP_LEN);
         let consumed = groups * DotGroupEnc::IN_GROUP_LEN;
         let written = groups * DotGroupEnc::OUT_GROUP_LEN;
-        let (groups_in, _) = src[..consumed].as_chunks::<{ DotGroupEnc::IN_GROUP_LEN }>();
-        let (groups_out, _) = dst[..written].as_chunks_mut::<{ DotGroupEnc::OUT_GROUP_LEN }>();
+        let (groups_in, _) = input[..consumed].as_chunks::<{ DotGroupEnc::IN_GROUP_LEN }>();
+        let (groups_out, _) = output[..written].as_chunks_mut::<{ DotGroupEnc::OUT_GROUP_LEN }>();
         for (group, out) in groups_in.iter().zip(groups_out) {
             Self::encode_group(group, out);
         }
-        if consumed == src.len() {
-            Ok(UnitAlignedProgress::InputConsumed { written })
-        } else {
-            Ok(UnitAlignedProgress::NextDoesNotFit { consumed, written })
+        Ok(StepProgress {
+            consumed,
+            written,
+            tail: (input.len() - consumed).min(DotGroupEnc::IN_GROUP_LEN),
+        })
+    }
+
+    fn consume_partial_unit(
+        &mut self,
+        partial: &[u8],
+        output: &mut [u8],
+    ) -> Result<PartialProgress, Error> {
+        if partial.len() < DotGroupEnc::IN_GROUP_LEN {
+            return Ok(PartialProgress::NeedMore);
         }
+        Self::encode_group(&partial[..DotGroupEnc::IN_GROUP_LEN], output);
+        Ok(PartialProgress::Done {
+            consumed: DotGroupEnc::IN_GROUP_LEN,
+            written: DotGroupEnc::OUT_GROUP_LEN,
+        })
     }
 
     /// Encode the short final group, if there is one. Then write the
     /// `$`.
-    fn end(&mut self, partial: &[u8], dst: &mut [u8]) -> Result<UnitAlignedProgress, Error> {
+    fn end(&mut self, partial: &[u8], output: &mut [u8]) -> Result<usize, Error> {
         let mut written = 0;
         if !partial.is_empty() {
-            Self::encode_group(partial, dst);
+            Self::encode_group(partial, output);
             written = DotGroupEnc::OUT_GROUP_LEN;
         }
-        dst[written] = b'$';
-        Ok(UnitAlignedProgress::InputConsumed {
-            written: written + 1,
-        })
+        output[written] = b'$';
+        Ok(written + 1)
     }
 }

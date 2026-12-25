@@ -27,7 +27,9 @@
 
 use json_escape::explicit::escape_str;
 
-use crate::unit_carry::{split_utf8, Tail, UnitAlignedInner, UnitAlignedProgress, UnitCarry};
+use crate::unit_carry::{
+    utf8_start, PartialProgress, StepProgress, UnitAlignedInner, UnitCarry, Utf8Start,
+};
 use crate::{Codec, DrainCodec, DrainProgress, Error, ErrorKind, Progress};
 
 /// The input is not valid UTF-8.
@@ -50,39 +52,29 @@ const MAX_ESCAPE_LEN: usize = 6;
 #[derive(Debug, Clone)]
 struct JsonEncInner;
 
-impl UnitAlignedInner for JsonEncInner {
-    type Input = str;
-
-    const SUBCODE_INVALID: usize = SUBCODE_INVALID_UTF8;
-
-    fn split<'a>(&self, bytes: &'a [u8]) -> (&'a str, Tail<'a>) {
-        split_utf8(bytes)
-    }
-
-    fn step(&mut self, src: &str, dst: &mut [u8]) -> Result<UnitAlignedProgress, Error> {
-        // Scan only the input that can fit into `dst`: each input byte
-        // makes one or more output bytes. Otherwise, each call with a
-        // small output scans the full remaining input for the next
-        // escape, and the total time is quadratic.
-        let window = &src[..src.ceil_char_boundary(dst.len().min(src.len()))];
-
+impl JsonEncInner {
+    /// Escape `text` into `output`, while the output fits. The tail is
+    /// the character that does not fit.
+    fn escape(text: &str, output: &mut [u8]) -> StepProgress {
         let mut consumed = 0;
         let mut written = 0;
-        for chunk in escape_str(window) {
+        for chunk in escape_str(text) {
             //
             // Write the literal part, at least up to a character boundary
             //
             let literal = chunk.literal();
-            let room = dst.len() - written;
+            let room = output.len() - written;
             if literal.len() > room {
                 let n = literal.floor_char_boundary(room);
-                dst[written..written + n].copy_from_slice(&literal.as_bytes()[..n]);
-                return Ok(UnitAlignedProgress::NextDoesNotFit {
+                output[written..written + n].copy_from_slice(&literal.as_bytes()[..n]);
+                let next = literal[n..].chars().next().map_or(0, char::len_utf8);
+                return StepProgress {
                     consumed: consumed + n,
                     written: written + n,
-                });
+                    tail: next,
+                };
             }
-            dst[written..written + literal.len()].copy_from_slice(literal.as_bytes());
+            output[written..written + literal.len()].copy_from_slice(literal.as_bytes());
             consumed += literal.len();
             written += literal.len();
 
@@ -92,27 +84,73 @@ impl UnitAlignedInner for JsonEncInner {
             let Some(escaped) = chunk.escaped() else {
                 continue;
             };
-            if escaped.len() > dst.len() - written {
-                return Ok(UnitAlignedProgress::NextDoesNotFit { consumed, written });
-            }
-            dst[written..written + escaped.len()].copy_from_slice(escaped.as_bytes());
-            written += escaped.len();
             // `json_escape` escapes only ASCII characters: one byte.
+            if escaped.len() > output.len() - written {
+                return StepProgress {
+                    consumed,
+                    written,
+                    tail: 1,
+                };
+            }
+            output[written..written + escaped.len()].copy_from_slice(escaped.as_bytes());
+            written += escaped.len();
             consumed += 1;
         }
+        StepProgress {
+            consumed,
+            written,
+            tail: 0,
+        }
+    }
 
-        // The window is converted. If input is left, `dst` is full: the
-        // window has at least `dst.len()` bytes.
-        if consumed == src.len() {
-            Ok(UnitAlignedProgress::InputConsumed { written })
-        } else {
-            Ok(UnitAlignedProgress::NextDoesNotFit { consumed, written })
+    fn invalid(consumed: usize) -> Error {
+        Error {
+            kind: ErrorKind::CorruptStream,
+            codec_subcode: SUBCODE_INVALID_UTF8,
+            consumed,
+            written: 0,
+        }
+    }
+}
+
+impl UnitAlignedInner for JsonEncInner {
+    fn step(&mut self, input: &[u8], output: &mut [u8]) -> Result<StepProgress, Error> {
+        // Check only the input that can fit into `output`: each input
+        // byte makes one or more output bytes.
+        match utf8_start(input, output.len()) {
+            Utf8Start::Text(text) => Ok(Self::escape(text, output)),
+            Utf8Start::Incomplete => Ok(StepProgress {
+                consumed: 0,
+                written: 0,
+                tail: input.len(),
+            }),
+            Utf8Start::Invalid(n) => Err(Self::invalid(n)),
+        }
+    }
+
+    /// Escape one character.
+    fn consume_partial_unit(
+        &mut self,
+        partial: &[u8],
+        output: &mut [u8],
+    ) -> Result<PartialProgress, Error> {
+        match utf8_start(partial, MAX_UTF8_CHAR_LEN) {
+            Utf8Start::Text(text) => {
+                let first = text.chars().next().map_or(0, char::len_utf8);
+                let progress = Self::escape(&text[..first], output);
+                Ok(PartialProgress::Done {
+                    consumed: progress.consumed,
+                    written: progress.written,
+                })
+            }
+            Utf8Start::Incomplete => Ok(PartialProgress::NeedMore),
+            Utf8Start::Invalid(n) => Err(Self::invalid(n)),
         }
     }
 
     /// Fail on an incomplete character. JSON escaping has no last
     /// bytes.
-    fn end(&mut self, partial: &[u8], _dst: &mut [u8]) -> Result<UnitAlignedProgress, Error> {
+    fn end(&mut self, partial: &[u8], _output: &mut [u8]) -> Result<usize, Error> {
         if !partial.is_empty() {
             return Err(Error {
                 kind: ErrorKind::CorruptStream,
@@ -121,7 +159,7 @@ impl UnitAlignedInner for JsonEncInner {
                 written: 0,
             });
         }
-        Ok(UnitAlignedProgress::InputConsumed { written: 0 })
+        Ok(0)
     }
 }
 

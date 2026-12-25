@@ -45,7 +45,9 @@ use ::encoding_rs::{CoderResult, Decoder, DecoderResult, Encoder, EncoderResult,
 
 #[cfg(test)]
 use crate::unit_carry::error;
-use crate::unit_carry::{split_utf8, Tail, UnitAlignedInner, UnitAlignedProgress, UnitCarry};
+use crate::unit_carry::{
+    utf8_start, PartialProgress, StepProgress, UnitAlignedInner, UnitCarry, Utf8Start,
+};
 use crate::{Codec, DrainCodec, DrainProgress, Error, ErrorKind, Progress};
 
 // The adapters are codecs with atomic units. An input unit is the byte
@@ -57,8 +59,9 @@ use crate::{Codec, DrainCodec, DrainProgress, Error, ErrorKind, Progress};
 //
 // - The encoder adapter keeps an incomplete UTF-8 character as the
 //   partial unit of the carry.
-// - The decoder adapter keeps no partial unit. The `encoding_rs`
-//   decoder keeps it itself.
+// - The `encoding_rs` decoder keeps its partial unit itself. The
+//   carry keeps one byte for the decoder adapter only when the next
+//   output of the decoder does not fit into the output.
 
 // ----
 // Error modes and subcodes
@@ -119,6 +122,25 @@ const MAX_UTF8_CHAR_LEN: usize = 4;
 /// The carry of an adapter.
 type Carry<C> = UnitCarry<C, MAX_UTF8_CHAR_LEN, STAGING_LEN>;
 
+/// The result of one call of an `encoding_rs` decoder or encoder.
+struct Coded {
+    read: usize,
+    written: usize,
+    /// The next output does not fit into the rest of the output.
+    output_full: bool,
+}
+
+/// The final output of the inner codec did not fit into the staging
+/// buffer. This is a bug: [`STAGING_LEN`] is too small.
+fn final_output_too_long() -> Error {
+    Error {
+        kind: ErrorKind::ContractViolation,
+        codec_subcode: 0,
+        consumed: 0,
+        written: 0,
+    }
+}
+
 // ----
 // Decoder
 // ----
@@ -133,33 +155,35 @@ struct ToUtf8Inner {
 
 impl ToUtf8Inner {
     /// Call the decoder once. `last` marks the end of the stream.
-    fn decode(
-        &mut self,
-        src: &[u8],
-        dst: &mut [u8],
-        last: bool,
-    ) -> Result<UnitAlignedProgress, Error> {
+    fn decode(&mut self, src: &[u8], dst: &mut [u8], last: bool) -> Result<Coded, Error> {
         match self.mode {
             ErrorMode::Replace => {
                 let (result, read, written, replaced) = self.decoder.decode_to_utf8(src, dst, last);
                 self.had_replacements |= replaced;
-                match result {
-                    CoderResult::InputEmpty => Ok(UnitAlignedProgress::InputConsumed { written }),
-                    CoderResult::OutputFull => Ok(UnitAlignedProgress::NextDoesNotFit {
-                        consumed: read,
-                        written,
-                    }),
-                }
+                let output_full = match result {
+                    CoderResult::InputEmpty => false,
+                    CoderResult::OutputFull => true,
+                };
+                Ok(Coded {
+                    read,
+                    written,
+                    output_full,
+                })
             }
             ErrorMode::Fatal => {
                 let (result, read, written) = self
                     .decoder
                     .decode_to_utf8_without_replacement(src, dst, last);
                 match result {
-                    DecoderResult::InputEmpty => Ok(UnitAlignedProgress::InputConsumed { written }),
-                    DecoderResult::OutputFull => Ok(UnitAlignedProgress::NextDoesNotFit {
-                        consumed: read,
+                    DecoderResult::InputEmpty => Ok(Coded {
+                        read,
                         written,
+                        output_full: false,
+                    }),
+                    DecoderResult::OutputFull => Ok(Coded {
+                        read,
+                        written,
+                        output_full: true,
                     }),
                     DecoderResult::Malformed(_, _) => Err(Error {
                         kind: ErrorKind::CorruptStream,
@@ -174,25 +198,40 @@ impl ToUtf8Inner {
 }
 
 impl UnitAlignedInner for ToUtf8Inner {
-    type Input = [u8];
-
-    // `split` gives no `Invalid` tail. The decoder reports malformed
-    // input itself.
-    const SUBCODE_INVALID: usize = SUBCODE_MALFORMED;
-
-    /// A decoder reads any bytes. It keeps a partial unit itself.
-    fn split<'a>(&self, bytes: &'a [u8]) -> (&'a [u8], Tail<'a>) {
-        (bytes, Tail::Empty)
+    /// The decoder reads any bytes, and keeps its partial unit itself.
+    /// Thus it does not know where its units end. When its next output
+    /// does not fit, the tail is one byte.
+    fn step(&mut self, input: &[u8], output: &mut [u8]) -> Result<StepProgress, Error> {
+        let coded = self.decode(input, output, false)?;
+        let tail = usize::from(coded.output_full && coded.read < input.len());
+        Ok(StepProgress {
+            consumed: coded.read,
+            written: coded.written,
+            tail,
+        })
     }
 
-    fn step(&mut self, src: &[u8], dst: &mut [u8]) -> Result<UnitAlignedProgress, Error> {
-        self.decode(src, dst, false)
+    /// `partial` is one byte.
+    fn consume_partial_unit(
+        &mut self,
+        partial: &[u8],
+        output: &mut [u8],
+    ) -> Result<PartialProgress, Error> {
+        let coded = self.decode(partial, output, false)?;
+        Ok(PartialProgress::Done {
+            consumed: coded.read,
+            written: coded.written,
+        })
     }
 
-    /// The carry keeps no partial unit for a decoder, so `partial` is
+    /// The carry keeps no partial unit at the end, so `partial` is
     /// empty. The decoder fails on its own partial unit.
-    fn end(&mut self, partial: &[u8], dst: &mut [u8]) -> Result<UnitAlignedProgress, Error> {
-        self.decode(partial, dst, true)
+    fn end(&mut self, partial: &[u8], output: &mut [u8]) -> Result<usize, Error> {
+        let coded = self.decode(partial, output, true)?;
+        if coded.output_full {
+            return Err(final_output_too_long());
+        }
+        Ok(coded.written)
     }
 }
 
@@ -323,34 +362,36 @@ struct FromUtf8Inner {
 
 impl FromUtf8Inner {
     /// Call the encoder once. `last` marks the end of the stream.
-    fn encode(
-        &mut self,
-        src: &str,
-        dst: &mut [u8],
-        last: bool,
-    ) -> Result<UnitAlignedProgress, Error> {
+    fn encode(&mut self, src: &str, dst: &mut [u8], last: bool) -> Result<Coded, Error> {
         match self.mode {
             ErrorMode::Replace => {
                 let (result, read, written, replaced) =
                     self.encoder.encode_from_utf8(src, dst, last);
                 self.had_unmappables |= replaced;
-                match result {
-                    CoderResult::InputEmpty => Ok(UnitAlignedProgress::InputConsumed { written }),
-                    CoderResult::OutputFull => Ok(UnitAlignedProgress::NextDoesNotFit {
-                        consumed: read,
-                        written,
-                    }),
-                }
+                let output_full = match result {
+                    CoderResult::InputEmpty => false,
+                    CoderResult::OutputFull => true,
+                };
+                Ok(Coded {
+                    read,
+                    written,
+                    output_full,
+                })
             }
             ErrorMode::Fatal => {
                 let (result, read, written) = self
                     .encoder
                     .encode_from_utf8_without_replacement(src, dst, last);
                 match result {
-                    EncoderResult::InputEmpty => Ok(UnitAlignedProgress::InputConsumed { written }),
-                    EncoderResult::OutputFull => Ok(UnitAlignedProgress::NextDoesNotFit {
-                        consumed: read,
+                    EncoderResult::InputEmpty => Ok(Coded {
+                        read,
                         written,
+                        output_full: false,
+                    }),
+                    EncoderResult::OutputFull => Ok(Coded {
+                        read,
+                        written,
+                        output_full: true,
                     }),
                     EncoderResult::Unmappable(c) => {
                         self.unmappable = Some(c);
@@ -367,22 +408,69 @@ impl FromUtf8Inner {
     }
 }
 
+impl FromUtf8Inner {
+    fn invalid(consumed: usize) -> Error {
+        Error {
+            kind: ErrorKind::CorruptStream,
+            codec_subcode: SUBCODE_INVALID_UTF8,
+            consumed,
+            written: 0,
+        }
+    }
+}
+
 impl UnitAlignedInner for FromUtf8Inner {
-    type Input = str;
-
-    const SUBCODE_INVALID: usize = SUBCODE_INVALID_UTF8;
-
-    fn split<'a>(&self, bytes: &'a [u8]) -> (&'a str, Tail<'a>) {
-        split_utf8(bytes)
+    /// Encode the valid UTF-8 text at the start of `input`. The tail is
+    /// the character that does not fit, or a character that `input`
+    /// cuts off.
+    fn step(&mut self, input: &[u8], output: &mut [u8]) -> Result<StepProgress, Error> {
+        // Check only about as much input as `output` can take.
+        match utf8_start(input, output.len()) {
+            Utf8Start::Text(text) => {
+                let coded = self.encode(text, output, false)?;
+                let tail = if coded.output_full {
+                    text[coded.read..].chars().next().map_or(0, char::len_utf8)
+                } else {
+                    0
+                };
+                Ok(StepProgress {
+                    consumed: coded.read,
+                    written: coded.written,
+                    tail,
+                })
+            }
+            Utf8Start::Incomplete => Ok(StepProgress {
+                consumed: 0,
+                written: 0,
+                tail: input.len(),
+            }),
+            Utf8Start::Invalid(n) => Err(Self::invalid(n)),
+        }
     }
 
-    fn step(&mut self, src: &str, dst: &mut [u8]) -> Result<UnitAlignedProgress, Error> {
-        self.encode(src, dst, false)
+    /// Encode one character.
+    fn consume_partial_unit(
+        &mut self,
+        partial: &[u8],
+        output: &mut [u8],
+    ) -> Result<PartialProgress, Error> {
+        match utf8_start(partial, MAX_UTF8_CHAR_LEN) {
+            Utf8Start::Text(text) => {
+                let first = text.chars().next().map_or(0, char::len_utf8);
+                let coded = self.encode(&text[..first], output, false)?;
+                Ok(PartialProgress::Done {
+                    consumed: coded.read,
+                    written: coded.written,
+                })
+            }
+            Utf8Start::Incomplete => Ok(PartialProgress::NeedMore),
+            Utf8Start::Invalid(n) => Err(Self::invalid(n)),
+        }
     }
 
     /// Fail on an incomplete character, and do not call the encoder.
     /// The next `finish` call ends the stream of the encoder.
-    fn end(&mut self, partial: &[u8], dst: &mut [u8]) -> Result<UnitAlignedProgress, Error> {
+    fn end(&mut self, partial: &[u8], output: &mut [u8]) -> Result<usize, Error> {
         if !partial.is_empty() {
             return Err(Error {
                 kind: ErrorKind::CorruptStream,
@@ -391,7 +479,11 @@ impl UnitAlignedInner for FromUtf8Inner {
                 written: 0,
             });
         }
-        self.encode("", dst, true)
+        let coded = self.encode("", output, true)?;
+        if coded.output_full {
+            return Err(final_output_too_long());
+        }
+        Ok(coded.written)
     }
 }
 

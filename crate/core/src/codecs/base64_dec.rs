@@ -15,11 +15,8 @@ use base64::engine::general_purpose::{GeneralPurpose, STANDARD};
 use base64::engine::Engine;
 
 use super::base64_shared::{ENCODED_GROUP, GROUP, SUBCODE_UNEXPECTED_END};
-use crate::unit_carry::{Tail, UnitAlignedInner, UnitAlignedProgress, UnitCarry};
+use crate::unit_carry::{PartialProgress, StepProgress, UnitAlignedInner, UnitCarry};
 use crate::{Codec, DrainCodec, DrainProgress, Error, ErrorKind, Progress};
-
-/// The padding byte of base64.
-const PAD: u8 = b'=';
 
 /// The inner codec of [`Base64Dec`]: it decodes whole groups.
 #[derive(Clone)]
@@ -67,35 +64,11 @@ impl<E: Engine> Base64DecInner<E> {
 }
 
 impl<E: Engine> UnitAlignedInner for Base64DecInner<E> {
-    type Input = [u8];
-
-    // `split` gives no `Invalid` tail. `step` finds corrupt groups.
-    const SUBCODE_INVALID: usize = 0;
-
-    /// The whole groups, then the incomplete group.
+    /// Decode the whole groups that fit. The tail is the group that
+    /// does not fit, or the incomplete group at the end.
     ///
-    /// A group with padding ends the data. If bytes come after such a
-    /// group, or after the end of the data, all bytes go to `step`. It
-    /// reports the bytes after the end as an error.
-    fn split<'a>(&self, bytes: &'a [u8]) -> (&'a [u8], Tail<'a>) {
-        if self.done {
-            return (bytes, Tail::Empty);
-        }
-        if let Some(pad) = bytes.iter().position(|&b| b == PAD) {
-            let padded_group_end = (pad / ENCODED_GROUP + 1) * ENCODED_GROUP;
-            if bytes.len() > padded_group_end {
-                return (bytes, Tail::Empty);
-            }
-        }
-        let whole = bytes.len() / ENCODED_GROUP * ENCODED_GROUP;
-        let (groups, rest) = bytes.split_at(whole);
-        if rest.is_empty() {
-            return (groups, Tail::Empty);
-        }
-        (groups, Tail::Incomplete(rest))
-    }
-
-    fn step(&mut self, src: &[u8], dst: &mut [u8]) -> Result<UnitAlignedProgress, Error> {
+    /// A group with padding ends the data. Input after it is an error.
+    fn step(&mut self, input: &[u8], output: &mut [u8]) -> Result<StepProgress, Error> {
         if self.done {
             return Err(Error {
                 kind: ErrorKind::CorruptStream,
@@ -106,11 +79,11 @@ impl<E: Engine> UnitAlignedInner for Base64DecInner<E> {
         }
 
         //
-        // Decode as many whole groups as fit into `dst`
+        // Decode as many whole groups as fit into `output`
         //
-        let groups = (src.len() / ENCODED_GROUP).min(dst.len() / GROUP);
-        let block = &src[..groups * ENCODED_GROUP];
-        let block_dst = &mut dst[..groups * GROUP];
+        let groups = (input.len() / ENCODED_GROUP).min(output.len() / GROUP);
+        let block = &input[..groups * ENCODED_GROUP];
+        let block_dst = &mut output[..groups * GROUP];
         // Decode all groups as one block first. If the block is corrupt,
         // or has padding before its end, decode it again group by group:
         // the error must come at the corrupt group, after the output of
@@ -128,10 +101,7 @@ impl<E: Engine> UnitAlignedInner for Base64DecInner<E> {
         //
         // Report why the step stopped
         //
-        if consumed == src.len() {
-            return Ok(UnitAlignedProgress::InputConsumed { written });
-        }
-        if self.done {
+        if self.done && consumed < input.len() {
             // Input after the group with padding.
             return Err(Error {
                 kind: ErrorKind::CorruptStream,
@@ -140,27 +110,61 @@ impl<E: Engine> UnitAlignedInner for Base64DecInner<E> {
                 written,
             });
         }
-        Ok(UnitAlignedProgress::NextDoesNotFit { consumed, written })
+        Ok(StepProgress {
+            consumed,
+            written,
+            tail: (input.len() - consumed).min(ENCODED_GROUP),
+        })
+    }
+
+    /// Decode one group. A corrupt group is not consumed: the error
+    /// counts 0 bytes, as in `step`.
+    fn consume_partial_unit(
+        &mut self,
+        partial: &[u8],
+        output: &mut [u8],
+    ) -> Result<PartialProgress, Error> {
+        let corrupt = Error {
+            kind: ErrorKind::CorruptStream,
+            codec_subcode: 0,
+            consumed: 0,
+            written: 0,
+        };
+        if self.done {
+            return Err(corrupt);
+        }
+        if partial.len() < ENCODED_GROUP {
+            return Ok(PartialProgress::NeedMore);
+        }
+        let Ok(written) = self.engine.decode_slice(&partial[..ENCODED_GROUP], output) else {
+            return Err(corrupt);
+        };
+        if written < GROUP {
+            self.done = true;
+        }
+        Ok(PartialProgress::Done {
+            consumed: ENCODED_GROUP,
+            written,
+        })
     }
 
     /// Decode the short final group. It is valid only for an engine
     /// that does not require padding.
-    fn end(&mut self, partial: &[u8], dst: &mut [u8]) -> Result<UnitAlignedProgress, Error> {
+    fn end(&mut self, partial: &[u8], output: &mut [u8]) -> Result<usize, Error> {
         if partial.is_empty() {
-            return Ok(UnitAlignedProgress::InputConsumed { written: 0 });
+            return Ok(0);
         }
-        match self.engine.decode_slice(partial, dst) {
-            Ok(written) => Ok(UnitAlignedProgress::InputConsumed { written }),
+        self.engine.decode_slice(partial, output).map_err(|_| {
             // The stream ended before the group is complete. The error
             // of the `base64` crate depends on the length of the group,
             // so do not look at it.
-            Err(_) => Err(Error {
+            Error {
                 kind: ErrorKind::CorruptStream,
                 codec_subcode: SUBCODE_UNEXPECTED_END,
                 consumed: 0,
                 written: 0,
-            }),
-        }
+            }
+        })
     }
 }
 

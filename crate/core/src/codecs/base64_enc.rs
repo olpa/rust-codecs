@@ -11,7 +11,7 @@ use base64::engine::general_purpose::{GeneralPurpose, STANDARD};
 use base64::engine::Engine;
 
 use super::base64_shared::{ENCODED_GROUP, GROUP, SUBCODE_INTERNAL_BUFFER};
-use crate::unit_carry::{Tail, UnitAlignedInner, UnitAlignedProgress, UnitCarry};
+use crate::unit_carry::{PartialProgress, StepProgress, UnitAlignedInner, UnitCarry};
 use crate::{Codec, DrainCodec, DrainProgress, Error, ErrorKind, Progress};
 
 /// The inner codec of [`Base64Enc`]: it encodes whole groups.
@@ -34,37 +34,38 @@ impl<E: Engine> Base64EncInner<E> {
 }
 
 impl<E: Engine> UnitAlignedInner for Base64EncInner<E> {
-    type Input = [u8];
-
-    // Any bytes are valid input.
-    const SUBCODE_INVALID: usize = 0;
-
-    /// The whole groups, then the incomplete group.
-    fn split<'a>(&self, bytes: &'a [u8]) -> (&'a [u8], Tail<'a>) {
-        let whole = bytes.len() / GROUP * GROUP;
-        let (groups, rest) = bytes.split_at(whole);
-        if rest.is_empty() {
-            return (groups, Tail::Empty);
-        }
-        (groups, Tail::Incomplete(rest))
+    /// Encode the whole groups that fit. The tail is the group that
+    /// does not fit, or the incomplete group at the end.
+    fn step(&mut self, input: &[u8], output: &mut [u8]) -> Result<StepProgress, Error> {
+        let groups = (input.len() / GROUP).min(output.len() / ENCODED_GROUP);
+        let consumed = groups * GROUP;
+        let written = self.encode(&input[..consumed], &mut output[..groups * ENCODED_GROUP])?;
+        Ok(StepProgress {
+            consumed,
+            written,
+            tail: (input.len() - consumed).min(GROUP),
+        })
     }
 
-    fn step(&mut self, src: &[u8], dst: &mut [u8]) -> Result<UnitAlignedProgress, Error> {
-        let groups = (src.len() / GROUP).min(dst.len() / ENCODED_GROUP);
-        let consumed = groups * GROUP;
-        let written = self.encode(&src[..consumed], &mut dst[..groups * ENCODED_GROUP])?;
-        if consumed == src.len() {
-            Ok(UnitAlignedProgress::InputConsumed { written })
-        } else {
-            Ok(UnitAlignedProgress::NextDoesNotFit { consumed, written })
+    fn consume_partial_unit(
+        &mut self,
+        partial: &[u8],
+        output: &mut [u8],
+    ) -> Result<PartialProgress, Error> {
+        if partial.len() < GROUP {
+            return Ok(PartialProgress::NeedMore);
         }
+        let written = self.encode(&partial[..GROUP], output)?;
+        Ok(PartialProgress::Done {
+            consumed: GROUP,
+            written,
+        })
     }
 
     /// Encode the short final group. The engine adds the padding, if
     /// its config asks for padding.
-    fn end(&mut self, partial: &[u8], dst: &mut [u8]) -> Result<UnitAlignedProgress, Error> {
-        let written = self.encode(partial, dst)?;
-        Ok(UnitAlignedProgress::InputConsumed { written })
+    fn end(&mut self, partial: &[u8], output: &mut [u8]) -> Result<usize, Error> {
+        self.encode(partial, output)
     }
 }
 
