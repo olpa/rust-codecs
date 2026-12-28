@@ -753,6 +753,10 @@ impl<C: UnitAlignedInner, const P: usize, const S: usize> UnitCodecBase<C, P, S>
                         staged_this_call = staged_this_call.min(self.in_staged.len());
                     }
                     SlowStep::Failed => {
+                        // The error is pending. The top of the loop
+                        // reports it, after the staged output from
+                        // before it.
+                        //
                         // The bytes after the error that came from
                         // `input` go back to the caller.
                         let back = staged_this_call.min(self.in_staged.len());
@@ -801,6 +805,12 @@ impl<C: UnitAlignedInner, const P: usize, const S: usize> UnitCodecBase<C, P, S>
                     Err(violation) => self.fail(violation),
                 },
             }
+
+            // The loop ends:
+            // - The staged output is eventually written.
+            // - The staged input is eventually converted by the slow path.
+            // - The fast path makes progress if `step` makes progress. It
+            //   must: otherwise the base reports `SUBCODE_NO_PROGRESS`.
         }
     }
 
