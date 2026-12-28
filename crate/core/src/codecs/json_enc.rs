@@ -27,8 +27,8 @@
 
 use json_escape::explicit::escape_str;
 
-use crate::unit_carry::{
-    utf8_start, PartialProgress, StepProgress, UnitAlignedInner, UnitCarry, Utf8Start,
+use crate::unit_codec_base::{
+    utf8_start, StagedProgress, StepProgress, UnitAlignedInner, UnitCodecBase, Utf8Start,
 };
 use crate::{Codec, DrainCodec, DrainProgress, Error, ErrorKind, Progress};
 
@@ -39,7 +39,7 @@ pub const SUBCODE_INCOMPLETE_UTF8: usize = 2;
 
 // The codec has atomic units. An input unit is one UTF-8 character. An
 // output unit is the character itself, or its escape sequence, such as
-// `\n` or `\u0001`. The codec uses `UnitCarry` to accept input
+// `\n` or `\u0001`. The codec uses `UnitCodecBase` to accept input
 // and output that are split at any byte.
 
 /// The longest UTF-8 character, in bytes.
@@ -129,21 +129,17 @@ impl UnitAlignedInner for JsonEncInner {
     }
 
     /// Escape one character.
-    fn consume_partial_unit(
-        &mut self,
-        partial: &[u8],
-        output: &mut [u8],
-    ) -> Result<PartialProgress, Error> {
-        match utf8_start(partial, MAX_UTF8_CHAR_LEN) {
+    fn step_staged(&mut self, staged: &[u8], output: &mut [u8]) -> Result<StagedProgress, Error> {
+        match utf8_start(staged, MAX_UTF8_CHAR_LEN) {
             Utf8Start::Text(text) => {
                 let first = text.chars().next().map_or(0, char::len_utf8);
                 let progress = Self::escape(&text[..first], output);
-                Ok(PartialProgress::Done {
+                Ok(StagedProgress::Done {
                     consumed: progress.consumed,
                     written: progress.written,
                 })
             }
-            Utf8Start::Incomplete => Ok(PartialProgress::NeedMore),
+            Utf8Start::Incomplete => Ok(StagedProgress::NeedMore),
             Utf8Start::Invalid(n) => Err(Self::invalid(n)),
         }
     }
@@ -165,11 +161,11 @@ impl UnitAlignedInner for JsonEncInner {
 
 /// Escapes UTF-8 text into JSON string content.
 #[derive(Debug, Clone)]
-pub struct JsonEnc(UnitCarry<JsonEncInner, MAX_UTF8_CHAR_LEN, MAX_ESCAPE_LEN>);
+pub struct JsonEnc(UnitCodecBase<JsonEncInner, MAX_UTF8_CHAR_LEN, MAX_ESCAPE_LEN>);
 
 impl Default for JsonEnc {
     fn default() -> Self {
-        Self(UnitCarry::new(JsonEncInner))
+        Self(UnitCodecBase::new(JsonEncInner))
     }
 }
 

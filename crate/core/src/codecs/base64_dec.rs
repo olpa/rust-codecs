@@ -15,7 +15,7 @@ use base64::engine::general_purpose::{GeneralPurpose, STANDARD};
 use base64::engine::Engine;
 
 use super::base64_shared::{ENCODED_GROUP, GROUP, SUBCODE_UNEXPECTED_END};
-use crate::unit_carry::{PartialProgress, StepProgress, UnitAlignedInner, UnitCarry};
+use crate::unit_codec_base::{StagedProgress, StepProgress, UnitAlignedInner, UnitCodecBase};
 use crate::{Codec, DrainCodec, DrainProgress, Error, ErrorKind, Progress};
 
 /// The inner codec of [`Base64Dec`]: it decodes whole groups.
@@ -119,11 +119,7 @@ impl<E: Engine> UnitAlignedInner for Base64DecInner<E> {
 
     /// Decode one group. A corrupt group is not consumed: the error
     /// counts 0 bytes, as in `step`.
-    fn consume_partial_unit(
-        &mut self,
-        partial: &[u8],
-        output: &mut [u8],
-    ) -> Result<PartialProgress, Error> {
+    fn step_staged(&mut self, staged: &[u8], output: &mut [u8]) -> Result<StagedProgress, Error> {
         let corrupt = Error {
             kind: ErrorKind::CorruptStream,
             codec_subcode: 0,
@@ -133,16 +129,16 @@ impl<E: Engine> UnitAlignedInner for Base64DecInner<E> {
         if self.done {
             return Err(corrupt);
         }
-        if partial.len() < ENCODED_GROUP {
-            return Ok(PartialProgress::NeedMore);
+        if staged.len() < ENCODED_GROUP {
+            return Ok(StagedProgress::NeedMore);
         }
-        let Ok(written) = self.engine.decode_slice(&partial[..ENCODED_GROUP], output) else {
+        let Ok(written) = self.engine.decode_slice(&staged[..ENCODED_GROUP], output) else {
             return Err(corrupt);
         };
         if written < GROUP {
             self.done = true;
         }
-        Ok(PartialProgress::Done {
+        Ok(StagedProgress::Done {
             consumed: ENCODED_GROUP,
             written,
         })
@@ -172,7 +168,7 @@ impl<E: Engine> UnitAlignedInner for Base64DecInner<E> {
 /// padding behavior) it decodes with.
 #[derive(Clone)]
 pub struct Base64Dec<E: Engine = GeneralPurpose>(
-    UnitCarry<Base64DecInner<E>, ENCODED_GROUP, GROUP>,
+    UnitCodecBase<Base64DecInner<E>, ENCODED_GROUP, GROUP>,
 );
 
 /// It shows the engine's config and the number of pending bytes, but
@@ -185,7 +181,7 @@ where
         let inner = self.0.get_ref();
         f.debug_struct("Base64Dec")
             .field("config", inner.engine.config())
-            .field("pending_input", &self.0.in_partial_unit_len())
+            .field("pending_input", &self.0.in_staged_len())
             .field("pending_output", &self.0.out_staged_len())
             .field("done", &inner.done)
             .finish_non_exhaustive()
@@ -199,7 +195,7 @@ impl<E: Engine> Base64Dec<E> {
     /// The decoder ignores ASCII whitespace. Do not use an alphabet
     /// that contains a space.
     pub fn with_engine(engine: E) -> Self {
-        Self(UnitCarry::new(Base64DecInner {
+        Self(UnitCodecBase::new(Base64DecInner {
             engine,
             done: false,
         }))
@@ -223,7 +219,7 @@ impl<E: Engine> DrainCodec for Base64Dec<E> {
 
 impl<E: Engine> Codec for Base64Dec<E> {
     /// Split `input` into runs without whitespace, and decode each run
-    /// with the carry. The whitespace bytes count as consumed.
+    /// with the base. The whitespace bytes count as consumed.
     fn process(&mut self, input: &[u8], output: &mut [u8]) -> Result<Progress, Error> {
         let mut in_pos = 0;
         let mut out_pos = 0;
@@ -243,7 +239,7 @@ impl<E: Engine> Codec for Base64Dec<E> {
                 .iter()
                 .position(u8::is_ascii_whitespace)
                 .map_or(scan_end, |len| in_pos + len);
-            // Call the carry also for an empty run. It writes the
+            // Call the base also for an empty run. It writes the
             // pending output.
             match self
                 .0

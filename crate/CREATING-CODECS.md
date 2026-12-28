@@ -67,7 +67,7 @@ about. Moving some of that complexity to the codec side keeps the
 driver simple. This helps the crate, and it helps anyone who writes
 their own driver.
 
-## A codec that cannot finish an atomic unit mid-buffer: the carry buffer
+## A codec that cannot finish an atomic unit mid-buffer: staging buffers
 
 Base64 shows why the contract above is not always easy to meet. Base64
 turns 3-byte groups of input into 4-byte groups of output. It can only
@@ -84,21 +84,22 @@ Two mismatches follow:
   write a partial group either. It must render the group somewhere
   else, pass as much as fits, and keep the rest for the next call.
 
-Base64 solves both with a small internal carry sized to one atomic
-unit: a partial unit of up to 3 bytes on the input side, and a staging
-buffer of 4 bytes on the output side (`UnitCarry` in
-`core/src/unit_carry.rs`).
+Base64 solves both with small internal buffers sized to one atomic
+unit: a staging buffer of 3 bytes on the input side, and one of 4
+bytes on the output side (`UnitCodecBase` in
+`core/src/unit_codec_base.rs`).
 
-`UnitCarry::process` uses them in a fixed order:
+`UnitCodecBase::process` uses them in a fixed order:
 
-1. drain whatever the staging buffer already holds into `output`
-2. fill the partial unit; if a full group just completed, encode it
-   into the staging buffer
+1. drain whatever the output staging buffer already holds into
+   `output`
+2. complete the staged input; if a full group just completed, encode
+   it into the output staging buffer
 3. transform the rest of the input directly; keep a group that does
-   not fit, or an incomplete group, as the partial unit
+   not fit, or an incomplete group, as staged input
 
-The general rule: a codec with an atomic transform unit needs a carry
-buffer. This makes every input or output buffer size legal, even a
+The general rule: a codec with an atomic transform unit needs staging
+buffers. This makes every input or output buffer size legal, even a
 1-byte input or output slice.
 
 ### A unit that can be the start of a longer unit
@@ -111,11 +112,10 @@ unit. Examples:
 - HTML entities: `&not` is "¬", but `&notin;` is "∉".
 
 If the input ends after such a unit, `UnitAlignedInner::step` cannot
-decide. It gives the unit as the tail, and `UnitCarry` keeps it as the
-partial unit. Then `UnitAlignedInner::consume_partial_unit` gets the
-next bytes, one at a time. When it can decide, it converts the short
-unit and reports `PartialProgress::Done` with the length of the short
-unit. `UnitCarry` keeps the rest as the start of the next unit.
+decide. It gives the unit as the tail, and `UnitCodecBase` keeps it as
+staged input. Then `UnitAlignedInner::step_staged` gets the next
+bytes, one at a time. When it can decide, it converts the short unit
+and reports `StagedProgress::Done` with the length of the short unit. `UnitCodecBase` keeps the rest as the start of the next unit.
 
 ## `finish` is not always a no-op
 
@@ -126,7 +126,7 @@ Base64 is the counter-example: `finish` writes the format's padding.
 
 Only whole 3-byte groups pass through `Base64Enc::process`. A stream
 whose length is not a multiple of 3 always ends with 1 or 2 bytes
-still in the partial unit when the caller signals end-of-input. No more
+still in the staged input when the caller signals end-of-input. No more
 input follows to complete that group. The base64 format defines what
 to do: pad the short group with `=` bytes. This keeps the decoded
 length correct.
@@ -140,8 +140,8 @@ rules, `finish` is not optional.
 holds internally. The codec decides how much to write. The stream does
 not end.
 
-Base64 again: `Base64Enc::flush` writes what the staging buffer holds.
-A partial group in the partial unit stays. Only `finish` can encode it,
+Base64 again: `Base64Enc::flush` writes what the output staging buffer
+holds. A partial group in the staged input stays. Only `finish` can encode it,
 because the encoding needs padding.
 
 ## Boundary-aware codecs

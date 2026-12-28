@@ -33,8 +33,8 @@
 //   an internal buffer, write what fits, and keep the rest for the
 //   next call.
 //
-// The internal buffers are the carry. Each codec with atomic units
-// needs one. `UnitCarry` gives a common carry, so that each
+// Each codec with atomic units needs such buffers, and the rules
+// around them. `UnitCodecBase` gives a common base, so that each
 // codec does not solve the same problems again.
 //
 // # The shared core is a set of invariants
@@ -54,14 +54,14 @@
 //    full first, a later call reports the error.
 // 3. **An error moves the stream forward.** The counts of an error
 //    are exact. The next call continues after the consumed bytes.
-//    The carry does not undo what the codec already did.
+//    The base does not undo what the codec already did.
 // 4. **The codec decides what a partial unit at the end means.** At
 //    the end of the stream, no more input can complete the unit. Only
 //    the codec knows if this is an error or a valid short unit.
-// 5. **The carry catches the main contract violations.** If the
+// 5. **The base catches the main contract violations.** If the
 //    conversion code reports more bytes than the buffers hold, or
-//    makes no progress, the carry reports
-//    [`ErrorKind::ContractViolation`]. It does not panic. The carry
+//    makes no progress, the base reports
+//    [`ErrorKind::ContractViolation`]. It does not panic. The base
 //    does not catch all violations: the conversion code must still
 //    report correct counts.
 //
@@ -82,14 +82,14 @@
 //
 // There are two possibilities:
 //
-// - The carry keeps the partial unit. Then the carry must know where
+// - The base keeps the partial unit. Then the base must know where
 //   a unit ends. It asks the codec to look at the bytes and to tell
 //   if they are a complete unit. This works when the bytes alone
 //   define the unit, as in UTF-8 and Base64.
 // - The codec keeps the partial unit. This is necessary when a unit
 //   depends on the state of the codec, as in ISO-2022-JP, where
 //   escape sequences change the meaning of the next bytes. Then the
-//   codec reads all input, and the carry keeps no input bytes.
+//   codec reads all input, and the base keeps no input bytes.
 //
 // The base must support both, or choose one. If it chooses the
 // second, each codec must keep its partial unit itself again.
@@ -117,9 +117,9 @@
 // must support both, but it must not make the simple case (plain
 // bytes) difficult.
 //
-// ## The size of the output carry
+// ## The size of the output staging buffer
 //
-// The output carry must hold the largest output of one conversion
+// The output staging buffer must hold the largest output of one conversion
 // step. This is not always the size of one unit. For Base64, it is 3
 // or 4 bytes. For a character encoder that writes a numeric character
 // reference, it can be more than 10 bytes, and an escape sequence can
@@ -140,19 +140,20 @@
 //
 // The base must be simple for the second author, and complete for
 // the first one. If the base is hard to use for a simple codec,
-// authors write their own carries again, and the problems come back.
+// authors write their own buffer logic again, and the problems come back.
 //
-// # How the carry works
+// # How the base works
 //
 // ## Terms
 //
 // - Inner codec: the part of a codec that knows the format. It
 //   implements [`UnitAlignedInner`].
-// - Partial unit: input bytes that the carry keeps, because the inner
-//   codec cannot convert them yet. Usually, it is an incomplete unit
-//   at the end of an input.
+// - Staged input: input bytes that the base keeps, because the inner
+//   codec did not convert them yet. It can be an incomplete unit, a
+//   unit that did not fit into the output, or the bytes after a unit
+//   or after an error.
 // - Staged bytes: output that the inner codec wrote, but that did not
-//   fit into the output of the caller. The carry keeps them in the
+//   fit into the output of the caller. The base keeps them in the
 //   staging buffer.
 //
 // ## Fast path and slow path
@@ -161,35 +162,38 @@
 //   the input directly into the output. It stops at the first unit
 //   that it cannot convert, and gives the bytes of this unit as the
 //   tail.
-// - Slow path: the carry keeps the tail as the partial unit.
-//   [`UnitAlignedInner::consume_partial_unit`] converts it into the
-//   staging buffer, one unit for each call. If the partial unit is
-//   incomplete, the carry adds input bytes, one for each call.
+// - Slow path: the base keeps the tail as staged input.
+//   [`UnitAlignedInner::step_staged`] converts it into the staging
+//   buffer, one unit for each call. If the staged input is an
+//   incomplete unit, the base adds input bytes, one for each call.
 //
 // ```text
-// input --> step ------------------------------------------------> output
-//            |                                                       ^
-//            +-- tail --> partial unit --> consume_partial_unit --> staging
+// input --> step ---------------------------------------> output
+//            |                                              ^
+//            +-- tail --> staged input --> step_staged --> staging
 // ```
 //
 // `process` runs one loop. Each pass of the loop:
 //
 // 1. Write the staged bytes. Then report a pending error.
-// 2. If there is a partial unit, call `consume_partial_unit`. If it
-//    needs more bytes, add the next input byte.
-// 3. Otherwise, call `step`. Keep its tail as the partial unit.
+// 2. If there is staged input, call `step_staged`. If it needs more
+//    bytes, add the next input byte.
+// 3. Otherwise, call `step`. Keep its tail as staged input.
 //
-// Thus `step` runs only when the partial unit and the staging buffer
+// Thus `step` runs only when the staged input and the staging buffer
 // are empty. The loop ends when the input is consumed, when the output
-// is full, or on an error. The carry never takes new input when the
+// is full, or on an error. The base never takes new input when the
 // output is full.
 //
 // `finish` has three steps.
 //
-// 1. Write the staged bytes. Then report a pending error.
-// 2. Give the partial unit to [`UnitAlignedInner::end`]. The inner
-//    codec converts it, or fails. Then the inner codec writes its last
-//    bytes. They go into the empty staging buffer.
+// 1. Run the loop of `process` without input: write the staged bytes,
+//    report a pending error, and call `step_staged`. Stop when the
+//    staged input is empty, or when `step_staged` needs more bytes.
+// 2. Give the rest of the staged input to [`UnitAlignedInner::end`].
+//    It is an incomplete unit, or empty. The inner codec converts it,
+//    or fails. Then the inner codec writes its last bytes. They go
+//    into the empty staging buffer.
 // 3. Write the staged bytes.
 //
 // ## A unit that can be the start of a longer unit
@@ -202,18 +206,18 @@
 //
 // In the slow path, the inner codec decides when it sees enough bytes.
 // If `\uD83D\uD8` comes, it converts the lone `\uD83D` and reports
-// `Done` with 6 consumed bytes. The carry keeps the rest, `\uD8`, as
-// the partial unit, and the slow path continues.
+// `Done` with 6 consumed bytes. The base keeps the rest, `\uD8`, as
+// staged input, and the slow path continues.
 //
 // ## Errors in the slow path
 //
-// An error of `consume_partial_unit` can cover only a part of the
-// partial unit. In UTF-8, `E6 41` is an invalid `E6`, then a valid
+// An error of `step_staged` can cover only a part of the staged
+// input. In UTF-8, `E6 41` is an invalid `E6`, then a valid
 // `A`. The inner codec knows that `E6` is invalid only after it sees
-// `41`. The carry gives the bytes after the error back to the input,
+// `41`. The base gives the bytes after the error back to the input,
 // if they came from the current input. Thus the next call starts with
 // `41`, as without the split. Bytes from earlier calls stay in the
-// partial unit.
+// staged input.
 //
 // ## Example
 //
@@ -221,23 +225,23 @@
 // in Shift_JIS. "a" is 61, "b" is 62.
 //
 // ```text
-// Call  Input     Output size  Written  Result               Partial  Staged
-// 1     61 E6     2            61       InputConsumed { 1 }  E6       -
-// 2     97 A5 62  1            93       OutputFilled { 2 }   -        FA
-// 3     62        2            FA 62    InputConsumed { 2 }  -        -
+// Call  Input     Output size  Written  Result               Staged in  Staged out
+// 1     61 E6     2            61       InputConsumed { 1 }  E6         -
+// 2     97 A5 62  1            93       OutputFilled { 2 }   -          FA
+// 3     62        2            FA 62    InputConsumed { 2 }  -          -
 // ```
 //
 // Call 1 converts "a". Then `step` gives E6 as the tail: the first
-// byte of "日". Call 2 adds 97 and A5 to the partial unit, one byte at
-// a time. Then `consume_partial_unit` converts "日" into the staging
+// byte of "日". Call 2 adds 97 and A5 to the staged input, one byte at
+// a time. Then `step_staged` converts "日" into the staging
 // buffer. One byte fits into the output. The output is full, so "b" is
 // not consumed. Call 3 gets "b" again. It first writes the staged FA,
 // then converts "b".
 //
-// # Errors of the carry
+// # Errors of the base
 //
-// The carry checks what the inner codec reports. If a check fails, the
-// carry reports [`ErrorKind::ContractViolation`] with one of these
+// The base checks what the inner codec reports. If a check fails, the
+// base reports [`ErrorKind::ContractViolation`] with one of these
 // subcodes:
 //
 // - [`Error::SUBCODE_BYTE_COUNT_CLAIM`]: the inner codec reported more
@@ -246,7 +250,7 @@
 //   this module.
 //
 // An inner codec must not report `ContractViolation` with a subcode from
-// 0x101 to 0x1FF. The carry reserves this range.
+// 0x101 to 0x1FF. The base reserves this range.
 
 use crate::step::FinishPhase;
 use crate::{DrainProgress, Error, ErrorKind, Progress};
@@ -256,13 +260,13 @@ use crate::{DrainProgress, Error, ErrorKind, Progress};
 // ----
 
 /// The inner codec made no progress. `step` reported 0 for all its
-/// counts, or `consume_partial_unit` reported `Done` with 0 consumed
+/// counts, or `step_staged` reported `Done` with 0 consumed
 /// bytes.
 pub const SUBCODE_NO_PROGRESS: usize = 0x101;
-/// The partial unit does not fit into its buffer. The tail of `step` is
-/// longer than the buffer, or `consume_partial_unit` needs more bytes
+/// A unit does not fit into the buffer of the staged input. The tail of
+/// `step` is longer than the buffer, or `step_staged` needs more bytes
 /// when the buffer is full.
-pub const SUBCODE_PARTIAL_TOO_LONG: usize = 0x105;
+pub const SUBCODE_UNIT_TOO_LONG: usize = 0x105;
 
 pub(crate) fn error(
     kind: ErrorKind,
@@ -282,10 +286,15 @@ pub(crate) fn error(
 // Staging buffer
 // ----
 
-/// The staging buffer: bytes from the inner codec that wait for room in
-/// `output`. The bytes `buf[pos..end]` are still to write.
+/// A staging buffer: bytes that the base keeps between two steps. The
+/// bytes `buf[pos..end]` are staged.
 ///
-/// `N` must hold the largest output of one unit.
+/// The base has two of them:
+///
+/// - The staged input: input bytes that the inner codec did not convert
+///   yet. `N` must hold the longest input unit.
+/// - The staged output: bytes from the inner codec that wait for room
+///   in `output`. `N` must hold the largest output of one unit.
 #[derive(Debug, Clone)]
 struct Staged<const N: usize> {
     buf: [u8; N],
@@ -310,6 +319,15 @@ impl<const N: usize> Staged<N> {
         self.end - self.pos
     }
 
+    fn bytes(&self) -> &[u8] {
+        &self.buf[self.pos..self.end]
+    }
+
+    fn clear(&mut self) {
+        self.pos = 0;
+        self.end = 0;
+    }
+
     /// Mark the first `written` bytes of `buf` as staged. At most `N`
     /// bytes.
     fn set(&mut self, written: usize) {
@@ -317,10 +335,37 @@ impl<const N: usize> Staged<N> {
         self.end = written;
     }
 
+    /// Replace the staged bytes with `bytes`. At most `N` bytes.
+    fn set_bytes(&mut self, bytes: &[u8]) {
+        self.buf[..bytes.len()].copy_from_slice(bytes);
+        self.set(bytes.len());
+    }
+
+    /// Add a byte at the end. There must be fewer than `N` bytes.
+    fn push(&mut self, byte: u8) {
+        if self.end == N {
+            self.buf.copy_within(self.pos..self.end, 0);
+            self.end -= self.pos;
+            self.pos = 0;
+        }
+        self.buf[self.end] = byte;
+        self.end += 1;
+    }
+
+    /// Remove the first `n` bytes. At most `len` bytes.
+    fn drop_front(&mut self, n: usize) {
+        self.pos += n;
+    }
+
+    /// Remove the last `n` bytes. At most `len` bytes.
+    fn drop_back(&mut self, n: usize) {
+        self.end -= n;
+    }
+
     /// Copy the staged bytes to the start of `out`. Return `Done` if all
     /// bytes fit, or `OutputFilled` if bytes are left.
     fn drain(&mut self, out: &mut [u8]) -> DrainProgress {
-        let written = (self.end - self.pos).min(out.len());
+        let written = self.len().min(out.len());
         out[..written].copy_from_slice(&self.buf[self.pos..self.pos + written]);
         self.pos += written;
         if self.is_empty() {
@@ -328,50 +373,6 @@ impl<const N: usize> Staged<N> {
         } else {
             DrainProgress::OutputFilled
         }
-    }
-}
-
-// ----
-// Partial input unit
-// ----
-
-/// The input bytes that the inner codec cannot convert yet.
-///
-/// `N` must hold the longest input unit.
-#[derive(Debug, Clone)]
-struct PartialUnit<const N: usize> {
-    buf: [u8; N],
-    len: usize,
-}
-
-impl<const N: usize> PartialUnit<N> {
-    const fn new() -> Self {
-        Self {
-            buf: [0; N],
-            len: 0,
-        }
-    }
-
-    fn bytes(&self) -> &[u8] {
-        &self.buf[..self.len]
-    }
-
-    /// Replace the bytes with `bytes`. At most `N` bytes.
-    fn set(&mut self, bytes: &[u8]) {
-        self.buf[..bytes.len()].copy_from_slice(bytes);
-        self.len = bytes.len();
-    }
-
-    /// Add a byte. The unit must have fewer than `N` bytes.
-    fn push(&mut self, byte: u8) {
-        self.buf[self.len] = byte;
-        self.len += 1;
-    }
-
-    /// Remove the first `n` bytes. At most `len` bytes.
-    fn drop_front(&mut self, n: usize) {
-        self.buf.copy_within(n..self.len, 0);
-        self.len -= n;
     }
 }
 
@@ -391,24 +392,24 @@ pub struct StepProgress {
     pub tail: usize,
 }
 
-/// How a call of [`UnitAlignedInner::consume_partial_unit`] ended
+/// How a call of [`UnitAlignedInner::step_staged`] ended
 /// without an error.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PartialProgress {
-    /// The partial unit is the start of a unit. The inner codec cannot
+pub enum StagedProgress {
+    /// The staged input is the start of a unit. The inner codec cannot
     /// decide yet.
     NeedMore,
-    /// The call converted the first `consumed` bytes of the partial
-    /// unit, and wrote `written` bytes.
+    /// The call converted the first `consumed` bytes of the staged
+    /// input, and wrote `written` bytes.
     Done { consumed: usize, written: usize },
 }
 
-/// The inner part of a [`UnitCarry`]. It knows the format.
+/// The inner part of a [`UnitCodecBase`]. It knows the format.
 ///
-/// The inner codec does not need to accept any split. The carry gives
+/// The inner codec does not need to accept any split. The base gives
 /// it the units that do not fit into the input or the output one at a
 /// time, and gives it the staging buffer for their output.
-/// [`UnitCarry`] makes it a [`Codec`](crate::Codec).
+/// [`UnitCodecBase`] makes it a [`Codec`](crate::Codec).
 pub trait UnitAlignedInner {
     /// Convert whole units from `input` into `output`. This is the fast
     /// path.
@@ -427,7 +428,7 @@ pub trait UnitAlignedInner {
     /// Rules:
     ///
     /// - You can stop before the end of `input`, also when `output` has
-    ///   room. The carry then calls `step` again. For example, you can
+    ///   room. The base then calls `step` again. For example, you can
     ///   check only a part of `input` in one call.
     /// - Do not report 0 for all counts.
     /// - The work of a call is in proportion to `consumed`. Do not scan
@@ -436,36 +437,34 @@ pub trait UnitAlignedInner {
     /// - You can report bad input with an [`Error`]. Write the output
     ///   from before the error first. The counts of the error are
     ///   exact. As an alternative, give the bad bytes as the tail, and
-    ///   report them in `consume_partial_unit`.
+    ///   report them in `step_staged`.
     ///
-    /// If `output` is full after the call, the carry does not take the
+    /// If `output` is full after the call, the base does not take the
     /// tail. The next call gives these bytes to `step` again.
     fn step(&mut self, input: &[u8], output: &mut [u8]) -> Result<StepProgress, Error>;
 
-    /// Convert at most one unit from the start of `partial` into
+    /// Convert at most one unit from the start of `staged` into
     /// `output`. This is the slow path.
     ///
-    /// `partial` is not empty. `output` is the empty staging buffer.
+    /// `staged` is the staged input. It is not empty. `output` is the
+    /// empty staging buffer.
     ///
-    /// - [`PartialProgress::NeedMore`]: `partial` is the start of a
-    ///   unit, and you cannot decide yet. The carry adds a byte, and
+    /// - [`StagedProgress::NeedMore`]: `staged` is the start of a
+    ///   unit, and you cannot decide yet. The base adds a byte, and
     ///   calls again.
-    /// - [`PartialProgress::Done`]: you converted the first `consumed`
-    ///   bytes, at least 1. The carry keeps the rest, and calls again.
+    /// - [`StagedProgress::Done`]: you converted the first `consumed`
+    ///   bytes, at least 1. The base keeps the rest, and calls again.
     ///   This is how you handle a unit that can be the start of a
     ///   longer unit.
     /// - An [`Error`]: its `consumed` bytes are bad. The bytes after
     ///   them are not part of the error. Its `written` bytes are the
     ///   output from before the error.
-    fn consume_partial_unit(
-        &mut self,
-        partial: &[u8],
-        output: &mut [u8],
-    ) -> Result<PartialProgress, Error>;
+    fn step_staged(&mut self, staged: &[u8], output: &mut [u8]) -> Result<StagedProgress, Error>;
 
-    /// End the stream. `partial` is the partial unit: no more input
-    /// can complete it. It can be empty. `output` is the empty staging
-    /// buffer.
+    /// End the stream. `partial` is the rest of the staged input: an
+    /// incomplete unit, for which `step_staged` reported `NeedMore`. No
+    /// more input can complete it. It can be empty. `output` is the
+    /// empty staging buffer.
     ///
     /// Convert the partial unit, or fail. Then write the last bytes of
     /// the stream, if the format has them. All output must fit into
@@ -518,38 +517,38 @@ pub fn utf8_start(bytes: &[u8], max: usize) -> Utf8Start<'_> {
 }
 
 // ----
-// Carry
+// Base
 // ----
 
-/// The carry of a codec with atomic units. It makes a codec of whole
+/// The base of a codec with atomic units. It makes a codec of whole
 /// units into a codec that accepts any split.
 ///
 /// - `C`: the inner codec.
-/// - `P`: the size of the partial unit buffer. It must hold the
+/// - `P`: the size of the buffer of the staged input. It must hold the
 ///   longest input unit.
 /// - `S`: the size of the staging buffer. It must hold the largest
 ///   output of one unit, and the output of [`UnitAlignedInner::end`].
 ///
 /// # Invariants
 ///
-/// - The carry calls `step` only when the partial unit and the staging
+/// - The base calls `step` only when the staged input and the staging
 ///   buffer are empty.
-/// - The carry calls `consume_partial_unit` and `end` only when the
+/// - The base calls `step_staged` and `end` only when the
 ///   staging buffer is empty.
 /// - After a call that reported `InputConsumed` or `Done`, the staging
 ///   buffer is empty.
 /// - The phase becomes `Finishing` exactly when the inner codec has
-///   ended its stream. After that, the carry does not call the
+///   ended its stream. After that, the base does not call the
 ///   inner codec again.
-/// - An error moves the stream forward. The carry does not undo what
+/// - An error moves the stream forward. The base does not undo what
 ///   the inner codec did: the staged bytes stay.
 /// - Between calls, a pending error has staged bytes before it, and the
 ///   phase is `Open`.
 #[derive(Debug, Clone)]
-pub struct UnitCarry<C, const P: usize, const S: usize> {
+pub struct UnitCodecBase<C, const P: usize, const S: usize> {
     inner: C,
     /// Input bytes that the inner codec cannot convert yet.
-    in_partial_unit: PartialUnit<P>,
+    in_staged: Staged<P>,
     /// Bytes that wait for room in `output`.
     out_staged: Staged<S>,
     /// `Open` until the inner codec ends its stream, then `Finishing`
@@ -560,9 +559,9 @@ pub struct UnitCarry<C, const P: usize, const S: usize> {
     pending_error: Option<Error>,
 }
 
-/// How [`UnitCarry::convert_partial_unit`] ended.
+/// How [`UnitCodecBase::convert_staged`] ended.
 enum SlowStep {
-    /// The partial unit needs one more input byte.
+    /// The staged input needs one more input byte.
     NeedMore,
     /// A unit is converted into the staging buffer.
     Converted,
@@ -570,13 +569,13 @@ enum SlowStep {
     Failed,
 }
 
-impl<C: UnitAlignedInner, const P: usize, const S: usize> UnitCarry<C, P, S> {
-    /// A carry around `inner`, with no partial unit and no staged
+impl<C: UnitAlignedInner, const P: usize, const S: usize> UnitCodecBase<C, P, S> {
+    /// A base around `inner`, with no staged input and no staged
     /// bytes.
     pub const fn new(inner: C) -> Self {
         Self {
             inner,
-            in_partial_unit: PartialUnit::new(),
+            in_staged: Staged::new(),
             out_staged: Staged::new(),
             phase: FinishPhase::Open,
             pending_error: None,
@@ -590,22 +589,22 @@ impl<C: UnitAlignedInner, const P: usize, const S: usize> UnitCarry<C, P, S> {
 
     /// The inner codec, to change its settings or flags.
     ///
-    /// Do not convert through it. The carry state (the partial unit,
+    /// Do not convert through it. The state of the base (the staged input,
     /// the staged bytes, the phase) then becomes wrong, and no check
     /// finds it.
     pub fn get_mut(&mut self) -> &mut C {
         &mut self.inner
     }
 
-    /// The inner codec, by value. The partial unit and the staged bytes
+    /// The inner codec, by value. The staged input and the staged bytes
     /// are lost.
     pub fn into_inner(self) -> C {
         self.inner
     }
 
-    /// The number of bytes in the partial unit.
-    pub fn in_partial_unit_len(&self) -> usize {
-        self.in_partial_unit.len
+    /// The number of bytes of staged input.
+    pub fn in_staged_len(&self) -> usize {
+        self.in_staged.len()
     }
 
     /// The number of staged bytes.
@@ -613,17 +612,17 @@ impl<C: UnitAlignedInner, const P: usize, const S: usize> UnitCarry<C, P, S> {
         self.out_staged.len()
     }
 
-    /// Keep a contract violation as the pending error. The partial unit
+    /// Keep a contract violation as the pending error. The staged input
     /// is lost.
     fn violation(&mut self, subcode: usize) {
         self.fail(error(ErrorKind::ContractViolation, subcode, 0, 0));
     }
 
     /// Keep `e` as the pending error. If `e` is a contract violation,
-    /// the partial unit is lost.
+    /// the staged input is lost.
     fn fail(&mut self, e: Error) {
         if e.kind == ErrorKind::ContractViolation {
-            self.in_partial_unit.len = 0;
+            self.in_staged.clear();
         }
         self.pending_error = Some(e);
     }
@@ -633,23 +632,23 @@ impl<C: UnitAlignedInner, const P: usize, const S: usize> UnitCarry<C, P, S> {
     /// The call runs a loop. Each pass of the loop:
     ///
     /// 1. Write the staged bytes. Then report a pending error.
-    /// 2. If there is a partial unit, convert one unit of it into the
-    ///    staging buffer. If the partial unit needs more bytes, add the
+    /// 2. If there is staged input, convert one unit of it into the
+    ///    staging buffer. If the staged input needs more bytes, add the
     ///    next input byte.
     /// 3. Otherwise, convert the input into the output. Keep the tail
-    ///    as the partial unit.
+    ///    as staged input.
     ///
     /// The call ends when `output` is full, when all of `input` is
     /// consumed, or on an error.
     ///
-    /// After the call, the carry can keep bytes for the next calls: the
-    /// partial unit, and the staged bytes that did not fit into
+    /// After the call, the base can keep bytes for the next calls: the
+    /// staged input, and the staged bytes that did not fit into
     /// `output`.
     pub fn process(&mut self, input: &[u8], output: &mut [u8]) -> Result<Progress, Error> {
         self.phase.check_open()?;
         let mut in_pos = 0;
         let mut out_pos = 0;
-        // The number of bytes at the end of the partial unit that this
+        // The number of bytes at the end of the staged input that this
         // call took from `input`. Only these bytes can go back to
         // `input`.
         let mut from_input = 0;
@@ -673,13 +672,13 @@ impl<C: UnitAlignedInner, const P: usize, const S: usize> UnitCarry<C, P, S> {
             }
 
             //
-            // Slow path: convert the partial unit
+            // Slow path: convert the staged input
             //
-            if self.in_partial_unit.len > 0 {
-                match self.convert_partial_unit() {
+            if !self.in_staged.is_empty() {
+                match self.convert_staged() {
                     SlowStep::NeedMore => {
-                        if self.in_partial_unit.len == P {
-                            self.violation(SUBCODE_PARTIAL_TOO_LONG);
+                        if self.in_staged.len() == P {
+                            self.violation(SUBCODE_UNIT_TOO_LONG);
                             continue;
                         }
                         if in_pos == input.len() {
@@ -688,18 +687,18 @@ impl<C: UnitAlignedInner, const P: usize, const S: usize> UnitCarry<C, P, S> {
                         if out_pos == output.len() {
                             return Ok(Progress::OutputFilled { consumed: in_pos });
                         }
-                        self.in_partial_unit.push(input[in_pos]);
+                        self.in_staged.push(input[in_pos]);
                         in_pos += 1;
                         from_input += 1;
                     }
                     SlowStep::Converted => {
-                        from_input = from_input.min(self.in_partial_unit.len);
+                        from_input = from_input.min(self.in_staged.len());
                     }
                     SlowStep::Failed => {
                         // The bytes after the error that came from
                         // `input` go back to `input`.
-                        let back = from_input.min(self.in_partial_unit.len);
-                        self.in_partial_unit.len -= back;
+                        let back = from_input.min(self.in_staged.len());
+                        self.in_staged.drop_back(back);
                         in_pos -= back;
                         from_input -= back;
                     }
@@ -739,11 +738,11 @@ impl<C: UnitAlignedInner, const P: usize, const S: usize> UnitCarry<C, P, S> {
                     // next call gives these bytes to `step` again.
                     if progress.tail > 0 && out_pos < output.len() {
                         if progress.tail > P {
-                            self.violation(SUBCODE_PARTIAL_TOO_LONG);
+                            self.violation(SUBCODE_UNIT_TOO_LONG);
                             continue;
                         }
-                        self.in_partial_unit
-                            .set(&input[in_pos..in_pos + progress.tail]);
+                        self.in_staged
+                            .set_bytes(&input[in_pos..in_pos + progress.tail]);
                         in_pos += progress.tail;
                         from_input = progress.tail;
                     }
@@ -760,28 +759,28 @@ impl<C: UnitAlignedInner, const P: usize, const S: usize> UnitCarry<C, P, S> {
         }
     }
 
-    /// Give the partial unit to the inner codec, and check its answer.
+    /// Give the staged input to the inner codec, and check its answer.
     /// The staging buffer must be empty.
     ///
     /// - `NeedMore`: nothing changes.
-    /// - `Converted`: the converted bytes are removed from the partial
-    ///   unit, and the output is staged.
+    /// - `Converted`: the converted bytes are removed from the staged
+    ///   input, and the output is staged.
     /// - `Failed`: an error is pending. For an error of the inner codec,
-    ///   the bad bytes are removed from the partial unit, and the
+    ///   the bad bytes are removed from the staged input, and the
     ///   output from before the error is staged.
-    fn convert_partial_unit(&mut self) -> SlowStep {
+    fn convert_staged(&mut self) -> SlowStep {
         debug_assert!(
             self.out_staged.is_empty(),
-            "convert_partial_unit: `out_staged` should be empty"
+            "convert_staged: `out_staged` should be empty"
         );
-        let partial_len = self.in_partial_unit.len;
+        let staged_len = self.in_staged.len();
         let result = self
             .inner
-            .consume_partial_unit(self.in_partial_unit.bytes(), &mut self.out_staged.buf);
+            .step_staged(self.in_staged.bytes(), &mut self.out_staged.buf);
         match result {
-            Ok(PartialProgress::NeedMore) => SlowStep::NeedMore,
-            Ok(PartialProgress::Done { consumed, written }) => {
-                if consumed > partial_len || written > S {
+            Ok(StagedProgress::NeedMore) => SlowStep::NeedMore,
+            Ok(StagedProgress::Done { consumed, written }) => {
+                if consumed > staged_len || written > S {
                     self.violation(Error::SUBCODE_BYTE_COUNT_CLAIM);
                     return SlowStep::Failed;
                 }
@@ -789,14 +788,14 @@ impl<C: UnitAlignedInner, const P: usize, const S: usize> UnitCarry<C, P, S> {
                     self.violation(SUBCODE_NO_PROGRESS);
                     return SlowStep::Failed;
                 }
-                self.in_partial_unit.drop_front(consumed);
+                self.in_staged.drop_front(consumed);
                 self.out_staged.set(written);
                 SlowStep::Converted
             }
             Err(e) => {
-                match e.validated(partial_len, S) {
+                match e.validated(staged_len, S) {
                     Ok(e) => {
-                        self.in_partial_unit.drop_front(e.consumed);
+                        self.in_staged.drop_front(e.consumed);
                         self.out_staged.set(e.written);
                         self.fail(e);
                     }
@@ -825,13 +824,15 @@ impl<C: UnitAlignedInner, const P: usize, const S: usize> UnitCarry<C, P, S> {
 
     /// End the stream.
     ///
-    /// 1. Write the staged bytes. Then report a pending error.
+    /// 1. Run a loop: write the staged bytes, then report a pending
+    ///    error. Convert the staged input into the staging buffer, until
+    ///    it is empty or the inner codec needs more bytes.
     /// 2. End the stream of the inner codec into the staging buffer. Then
     ///    write the staged bytes.
     ///
     /// The phase becomes `Finishing` exactly when the inner codec has
     /// ended its stream. Before that, step 1 or an error in step 2 can
-    /// end the call, and the carry stays open, as after `flush`. After
+    /// end the call, and the base stays open, as after `flush`. After
     /// that, `finish` only writes the staged bytes.
     ///
     /// When `output` becomes full, the staged bytes stay for the next
@@ -843,22 +844,38 @@ impl<C: UnitAlignedInner, const P: usize, const S: usize> UnitCarry<C, P, S> {
 
         let mut written = 0;
         if self.phase.is_open() {
-            //
-            // Write the staged bytes, then report a pending error
-            //
-            if !self.out_staged.is_empty() {
-                let DrainProgress::Done { written: drained } = self.out_staged.drain(output) else {
-                    // `output` is full, and staged bytes are left.
-                    return Ok(DrainProgress::OutputFilled);
-                };
-                written = drained;
-            }
-            if let Some(e) = self.pending_error.take() {
-                return Err(Error {
-                    consumed: 0,
-                    written,
-                    ..e
-                });
+            loop {
+                //
+                // Write the staged bytes, then report a pending error
+                //
+                if !self.out_staged.is_empty() {
+                    let DrainProgress::Done { written: drained } =
+                        self.out_staged.drain(&mut output[written..])
+                    else {
+                        // `output` is full, and staged bytes are left.
+                        return Ok(DrainProgress::OutputFilled);
+                    };
+                    written += drained;
+                }
+                if let Some(e) = self.pending_error.take() {
+                    return Err(Error {
+                        consumed: 0,
+                        written,
+                        ..e
+                    });
+                }
+
+                //
+                // Slow path: convert the staged input, until the inner
+                // codec needs more bytes
+                //
+                if self.in_staged.is_empty() {
+                    break;
+                }
+                match self.convert_staged() {
+                    SlowStep::NeedMore => break,
+                    SlowStep::Converted | SlowStep::Failed => {}
+                }
             }
 
             //
@@ -900,25 +917,25 @@ impl<C: UnitAlignedInner, const P: usize, const S: usize> UnitCarry<C, P, S> {
         Ok(DrainProgress::Done { written })
     }
 
-    /// Give the partial unit to the inner codec, and end the stream of
-    /// the inner codec into the staging buffer. The staging buffer must
-    /// be empty.
+    /// Give the rest of the staged input to the inner codec, and end the
+    /// stream of the inner codec into the staging buffer. The staging
+    /// buffer must be empty.
     ///
-    /// The partial unit is consumed, also after an error: no more input
+    /// The staged input is consumed, also after an error: no more input
     /// can complete it. On success, the phase becomes `Finishing`.
     /// After an error, the output from before the error is staged, and
     /// the phase stays `Open`. The next `finish` call tries again with
-    /// no partial unit.
+    /// no staged input.
     fn end_inner_stream(&mut self) -> Result<(), Error> {
         debug_assert!(
             self.out_staged.is_empty(),
             "end_inner_stream: `out_staged` should be empty"
         );
-        let partial_len = self.in_partial_unit.len;
+        let partial_len = self.in_staged.len();
         let result = self
             .inner
-            .end(self.in_partial_unit.bytes(), &mut self.out_staged.buf);
-        self.in_partial_unit.len = 0;
+            .end(self.in_staged.bytes(), &mut self.out_staged.buf);
+        self.in_staged.clear();
         match result {
             Ok(written) => {
                 if written > S {
@@ -945,8 +962,8 @@ impl<C: UnitAlignedInner, const P: usize, const S: usize> UnitCarry<C, P, S> {
 #[cfg(test)]
 mod tests {
     use super::{
-        error, utf8_start, PartialProgress, StepProgress, UnitAlignedInner, UnitCarry, Utf8Start,
-        SUBCODE_NO_PROGRESS, SUBCODE_PARTIAL_TOO_LONG,
+        error, utf8_start, StagedProgress, StepProgress, UnitAlignedInner, UnitCodecBase,
+        Utf8Start, SUBCODE_NO_PROGRESS, SUBCODE_UNIT_TOO_LONG,
     };
     use crate::test_support::{Collected, DotGroupEnc, DotGroupEncInner};
     use crate::{Codec, DrainCodec, DrainProgress, Error, ErrorKind, Progress};
@@ -970,24 +987,24 @@ mod tests {
         WritesThenFailsAt(u8),
         /// `end` fails if there is a partial unit.
         EndFailsOnPartial,
-        /// `step` and `consume_partial_unit` report more bytes than they
+        /// `step` and `step_staged` report more bytes than they
         /// got. `step` does it only for input of a group or more.
         Overclaims,
-        /// `step` converts nothing, and `consume_partial_unit` reports
+        /// `step` converts nothing, and `step_staged` reports
         /// `Done` with 0 bytes. `step` does it only for input of a group
         /// or more.
         StopsEarly,
         /// `end` reports more bytes than its output holds.
         EndOverclaims,
         /// `step` gives all input as the tail, and
-        /// `consume_partial_unit` always needs more bytes.
+        /// `step_staged` always needs more bytes.
         NeverComplete,
     }
 
-    /// A [`FailingDotGroupEnc`] in a carry with the buffer sizes of
+    /// A [`FailingDotGroupEnc`] in a base with the buffer sizes of
     /// [`DotGroupEnc`].
-    type FailingCarry =
-        UnitCarry<FailingDotGroupEnc, { DotGroupEnc::IN_GROUP_LEN }, { DotGroupEnc::END_LEN }>;
+    type FailingBase =
+        UnitCodecBase<FailingDotGroupEnc, { DotGroupEnc::IN_GROUP_LEN }, { DotGroupEnc::END_LEN }>;
 
     /// The length of an input group of [`DotGroupEnc`].
     const GROUP: usize = DotGroupEnc::IN_GROUP_LEN;
@@ -1009,9 +1026,9 @@ mod tests {
         /// The subcode of the error of [`Failure::EndFailsOnPartial`].
         const SUBCODE_END: usize = 3;
 
-        /// A carry around a new `FailingDotGroupEnc`.
-        fn carry(failure: Failure) -> FailingCarry {
-            UnitCarry::new(Self {
+        /// A base around a new `FailingDotGroupEnc`.
+        fn base(failure: Failure) -> FailingBase {
+            UnitCodecBase::new(Self {
                 inner: DotGroupEncInner,
                 failure,
             })
@@ -1092,31 +1109,29 @@ mod tests {
             }
         }
 
-        fn consume_partial_unit(
+        fn step_staged(
             &mut self,
-            partial: &[u8],
+            staged: &[u8],
             output: &mut [u8],
-        ) -> Result<PartialProgress, Error> {
+        ) -> Result<StagedProgress, Error> {
             match self.failure {
-                Failure::InvalidAt(marker) => match partial.iter().position(|&b| b == marker) {
+                Failure::InvalidAt(marker) => match staged.iter().position(|&b| b == marker) {
                     Some(0) => Err(Self::invalid(1)),
                     Some(pos) => Err(Self::invalid(pos)),
-                    None => self.inner.consume_partial_unit(partial, output),
+                    None => self.inner.step_staged(staged, output),
                 },
-                Failure::InvalidGroupAt(marker) => {
-                    match partial.iter().position(|&b| b == marker) {
-                        Some(pos) => Err(Self::invalid(pos + 1)),
-                        None => self.inner.consume_partial_unit(partial, output),
-                    }
-                }
+                Failure::InvalidGroupAt(marker) => match staged.iter().position(|&b| b == marker) {
+                    Some(pos) => Err(Self::invalid(pos + 1)),
+                    None => self.inner.step_staged(staged, output),
+                },
                 Failure::StepFailsAt(marker) | Failure::WritesThenFailsAt(marker)
-                    if partial.len() >= GROUP && partial[..GROUP].contains(&marker) =>
+                    if staged.len() >= GROUP && staged[..GROUP].contains(&marker) =>
                 {
                     let written = match self.failure {
                         Failure::WritesThenFailsAt(_) => {
-                            match self.inner.consume_partial_unit(partial, output)? {
-                                PartialProgress::Done { written, .. } => written,
-                                PartialProgress::NeedMore => unreachable!(),
+                            match self.inner.step_staged(staged, output)? {
+                                StagedProgress::Done { written, .. } => written,
+                                StagedProgress::NeedMore => unreachable!(),
                             }
                         }
                         Failure::StepFailsAt(_)
@@ -1135,21 +1150,21 @@ mod tests {
                         written,
                     ))
                 }
-                Failure::Overclaims if partial.len() >= GROUP => Ok(PartialProgress::Done {
-                    consumed: partial.len() + 1,
+                Failure::Overclaims if staged.len() >= GROUP => Ok(StagedProgress::Done {
+                    consumed: staged.len() + 1,
                     written: 0,
                 }),
-                Failure::StopsEarly if partial.len() >= GROUP => Ok(PartialProgress::Done {
+                Failure::StopsEarly if staged.len() >= GROUP => Ok(StagedProgress::Done {
                     consumed: 0,
                     written: 0,
                 }),
-                Failure::NeverComplete => Ok(PartialProgress::NeedMore),
+                Failure::NeverComplete => Ok(StagedProgress::NeedMore),
                 Failure::StepFailsAt(_)
                 | Failure::WritesThenFailsAt(_)
                 | Failure::Overclaims
                 | Failure::StopsEarly
                 | Failure::EndFailsOnPartial
-                | Failure::EndOverclaims => self.inner.consume_partial_unit(partial, output),
+                | Failure::EndOverclaims => self.inner.step_staged(staged, output),
             }
         }
 
@@ -1172,32 +1187,35 @@ mod tests {
     }
 
     /// An inner codec with a unit that can be the start of a longer
-    /// unit, as a lone surrogate in JSON:
+    /// unit, as a lone surrogate in JSON. Each unit becomes `W` bytes:
     ///
     /// - `HL` becomes `*`.
     /// - `H` without `L` after it becomes `?`.
     /// - `!` is invalid. `step` gives it as the tail.
     /// - Other bytes stay the same.
-    struct PairEnc;
+    ///
+    /// For example, with `W` = 2, `aHL` becomes `aa**`.
+    struct PairEnc<const W: usize>;
 
     /// The longest input unit: `HL`.
     const PAIR_LEN: usize = 2;
 
-    type PairCarry = UnitCarry<PairEnc, PAIR_LEN, 1>;
+    /// The subcode of the error for `!`.
+    const PAIR_SUBCODE_INVALID: usize = 1;
 
-    impl PairEnc {
-        const SUBCODE_INVALID: usize = 1;
+    type PairBase<const W: usize> = UnitCodecBase<PairEnc<W>, PAIR_LEN, W>;
 
-        fn carry() -> PairCarry {
-            UnitCarry::new(PairEnc)
+    impl<const W: usize> PairEnc<W> {
+        fn base() -> PairBase<W> {
+            UnitCodecBase::new(PairEnc)
         }
 
         /// Classify the unit at the start of `bytes`. `bytes` is not
-        /// empty. Return the length and the output of the unit, `None`
-        /// if more bytes can change the unit, or an error.
+        /// empty. Return the length and the output byte of the unit,
+        /// `None` if more bytes can change the unit, or an error.
         fn classify(bytes: &[u8], at_end: bool) -> Result<Option<(usize, u8)>, Error> {
             match bytes[0] {
-                b'!' => Err(error(ErrorKind::CorruptStream, Self::SUBCODE_INVALID, 1, 0)),
+                b'!' => Err(error(ErrorKind::CorruptStream, PAIR_SUBCODE_INVALID, 1, 0)),
                 b'H' => match bytes.get(1) {
                     Some(b'L') => Ok(Some((2, b'*'))),
                     Some(_) => Ok(Some((1, b'?'))),
@@ -1209,11 +1227,11 @@ mod tests {
         }
     }
 
-    impl UnitAlignedInner for PairEnc {
+    impl<const W: usize> UnitAlignedInner for PairEnc<W> {
         fn step(&mut self, input: &[u8], output: &mut [u8]) -> Result<StepProgress, Error> {
             let mut consumed = 0;
             let mut written = 0;
-            while consumed < input.len() && written < output.len() {
+            while consumed < input.len() {
                 let tail = move |tail| StepProgress {
                     consumed,
                     written,
@@ -1221,9 +1239,12 @@ mod tests {
                 };
                 match Self::classify(&input[consumed..], false) {
                     Ok(Some((len, out))) => {
-                        output[written] = out;
+                        if output.len() - written < W {
+                            return Ok(tail(len));
+                        }
+                        output[written..written + W].fill(out);
                         consumed += len;
-                        written += 1;
+                        written += W;
                     }
                     Ok(None) => return Ok(tail(input.len() - consumed)),
                     Err(_) => return Ok(tail(1)),
@@ -1236,35 +1257,32 @@ mod tests {
             })
         }
 
-        fn consume_partial_unit(
+        fn step_staged(
             &mut self,
-            partial: &[u8],
+            staged: &[u8],
             output: &mut [u8],
-        ) -> Result<PartialProgress, Error> {
-            match Self::classify(partial, false)? {
+        ) -> Result<StagedProgress, Error> {
+            match Self::classify(staged, false)? {
                 Some((consumed, out)) => {
-                    output[0] = out;
-                    Ok(PartialProgress::Done {
+                    output[..W].fill(out);
+                    Ok(StagedProgress::Done {
                         consumed,
-                        written: 1,
+                        written: W,
                     })
                 }
-                None => Ok(PartialProgress::NeedMore),
+                None => Ok(StagedProgress::NeedMore),
             }
         }
 
-        /// The partial unit is a lone `H`, or empty.
+        /// The partial unit is a lone `H`, or empty: the base gives
+        /// only the bytes for which the slow path needs more.
         fn end(&mut self, partial: &[u8], output: &mut [u8]) -> Result<usize, Error> {
             if partial.is_empty() {
                 return Ok(0);
             }
-            match Self::classify(partial, true)? {
-                Some((_, out)) => {
-                    output[0] = out;
-                    Ok(1)
-                }
-                None => unreachable!(),
-            }
+            assert_eq!(partial, b"H", "`end` must get only a lone `H`");
+            output[..W].fill(b'?');
+            Ok(W)
         }
     }
 
@@ -1278,14 +1296,14 @@ mod tests {
     /// The longest output unit: a character and a `.`.
     const MAX_DOT_CHAR_LEN: usize = MAX_CHAR_LEN + 1;
 
-    type DotCharCarry = UnitCarry<DotCharEnc, MAX_CHAR_LEN, MAX_DOT_CHAR_LEN>;
+    type DotCharBase = UnitCodecBase<DotCharEnc, MAX_CHAR_LEN, MAX_DOT_CHAR_LEN>;
 
     impl DotCharEnc {
         /// The subcode of the error for invalid UTF-8.
         const SUBCODE_INVALID_UTF8: usize = 1;
 
-        fn carry() -> DotCharCarry {
-            UnitCarry::new(Self)
+        fn base() -> DotCharBase {
+            UnitCodecBase::new(Self)
         }
 
         fn invalid(consumed: usize) -> Error {
@@ -1336,21 +1354,21 @@ mod tests {
             }
         }
 
-        fn consume_partial_unit(
+        fn step_staged(
             &mut self,
-            partial: &[u8],
+            staged: &[u8],
             output: &mut [u8],
-        ) -> Result<PartialProgress, Error> {
-            match utf8_start(partial, MAX_CHAR_LEN) {
+        ) -> Result<StagedProgress, Error> {
+            match utf8_start(staged, MAX_CHAR_LEN) {
                 Utf8Start::Text(text) => {
                     let first = text.chars().next().map_or(0, char::len_utf8);
                     let progress = Self::convert(&text[..first], output);
-                    Ok(PartialProgress::Done {
+                    Ok(StagedProgress::Done {
                         consumed: progress.consumed,
                         written: progress.written,
                     })
                 }
-                Utf8Start::Incomplete => Ok(PartialProgress::NeedMore),
+                Utf8Start::Incomplete => Ok(StagedProgress::NeedMore),
                 Utf8Start::Invalid(n) => Err(Self::invalid(n)),
             }
         }
@@ -1361,7 +1379,7 @@ mod tests {
         }
     }
 
-    /// Convert `input` with `carry`. Give the input in chunks of
+    /// Convert `input` with `base`. Give the input in chunks of
     /// `in_chunk` bytes, and an output of `out_chunk` bytes to each
     /// call. After an error, continue after the consumed bytes.
     ///
@@ -1369,7 +1387,7 @@ mod tests {
     /// position of the error in `input`, and the subcode. Positions
     /// and subcodes must be below 256.
     fn convert_split<C: UnitAlignedInner, const P: usize, const S: usize>(
-        mut carry: UnitCarry<C, P, S>,
+        mut base: UnitCodecBase<C, P, S>,
         input: &[u8],
         in_chunk: usize,
         out_chunk: usize,
@@ -1386,7 +1404,7 @@ mod tests {
         for chunk in input.chunks(in_chunk) {
             let mut pos = 0;
             loop {
-                match carry.process(&chunk[pos..], out) {
+                match base.process(&chunk[pos..], out) {
                     Ok(Progress::InputConsumed { written }) => {
                         collected.extend_from_slice(&out[..written]);
                         break;
@@ -1405,7 +1423,7 @@ mod tests {
             offset += chunk.len();
         }
         loop {
-            match carry.finish(out) {
+            match base.finish(out) {
                 Ok(DrainProgress::Done { written }) => {
                     collected.extend_from_slice(&out[..written]);
                     return (collected, errors);
@@ -1421,10 +1439,10 @@ mod tests {
 
     /// Check that [`convert_split`] gives `expected` and
     /// `expected_errors` for each split. Each error is a position in
-    /// `input` and a subcode. `new_carry` makes a new carry for each
+    /// `input` and a subcode. `new_base` makes a new base for each
     /// split.
     fn check_any_split<C: UnitAlignedInner, const P: usize, const S: usize>(
-        new_carry: impl Fn() -> UnitCarry<C, P, S>,
+        new_base: impl Fn() -> UnitCodecBase<C, P, S>,
         input: &[u8],
         expected: &[u8],
         expected_errors: &[(u8, usize)],
@@ -1435,7 +1453,7 @@ mod tests {
         }
         for in_chunk in 1..=input.len() {
             for out_chunk in 1..=8 {
-                let (collected, errors) = convert_split(new_carry(), input, in_chunk, out_chunk);
+                let (collected, errors) = convert_split(new_base(), input, in_chunk, out_chunk);
                 let context = format_args!("{input:?}, in_chunk {in_chunk}, out_chunk {out_chunk}");
                 assert_eq!(collected.as_slice(), expected, "{context}");
                 assert_eq!(
@@ -1456,7 +1474,7 @@ mod tests {
         // The 1-byte outputs also make `finish` write its 5 bytes over
         // several calls.
         check_any_split(
-            || UnitCarry::<_, GROUP, { DotGroupEnc::END_LEN }>::new(DotGroupEncInner),
+            || UnitCodecBase::<_, GROUP, { DotGroupEnc::END_LEN }>::new(DotGroupEncInner),
             b"Hello, World!",
             b"Hel.lo,. Wo.rld.!__.$",
             &[],
@@ -1467,7 +1485,7 @@ mod tests {
     fn step_error_does_not_depend_on_the_splits() {
         // The group "g#h" fails, and is consumed.
         check_any_split(
-            || FailingDotGroupEnc::carry(Failure::StepFailsAt(b'#')),
+            || FailingDotGroupEnc::base(Failure::StepFailsAt(b'#')),
             b"abcdefg#hi",
             b"abc.def.i__.$",
             &[(9, FailingDotGroupEnc::SUBCODE_STEP)],
@@ -1478,7 +1496,7 @@ mod tests {
     fn error_after_output_does_not_depend_on_the_splits() {
         // The group "g#h" is written, then fails.
         check_any_split(
-            || FailingDotGroupEnc::carry(Failure::WritesThenFailsAt(b'#')),
+            || FailingDotGroupEnc::base(Failure::WritesThenFailsAt(b'#')),
             b"abcdefg#hi",
             b"abc.def.g#h.i__.$",
             &[(9, FailingDotGroupEnc::SUBCODE_STEP)],
@@ -1489,7 +1507,7 @@ mod tests {
     fn invalid_input_does_not_depend_on_the_splits() {
         // "!" breaks the group "g": first "g" is invalid, then "!".
         check_any_split(
-            || FailingDotGroupEnc::carry(Failure::InvalidAt(b'!')),
+            || FailingDotGroupEnc::base(Failure::InvalidAt(b'!')),
             b"abcdefg!hi",
             b"abc.def.hi_.$",
             &[
@@ -1503,7 +1521,7 @@ mod tests {
     fn end_error_does_not_depend_on_the_splits() {
         // `end` fails on the partial unit "g".
         check_any_split(
-            || FailingDotGroupEnc::carry(Failure::EndFailsOnPartial),
+            || FailingDotGroupEnc::base(Failure::EndFailsOnPartial),
             b"abcdefg",
             b"abc.def.$",
             &[(7, FailingDotGroupEnc::SUBCODE_END)],
@@ -1516,16 +1534,48 @@ mod tests {
         // "H!" is a lone "H", then the invalid "!". The last "H" is a
         // lone "H" at the end of the stream.
         check_any_split(
-            PairEnc::carry,
+            PairEnc::<1>::base,
             b"aHLbHHLH!cH",
             b"a*b?*?c?",
-            &[(9, PairEnc::SUBCODE_INVALID)],
+            &[(9, PAIR_SUBCODE_INVALID)],
         );
     }
 
     #[test]
     fn many_prefix_units_do_not_depend_on_the_splits() {
-        check_any_split(PairEnc::carry, b"HHHHHL", b"????*", &[]);
+        check_any_split(PairEnc::<1>::base, b"HHHHHL", b"????*", &[]);
+    }
+
+    #[test]
+    fn wide_prefix_units_do_not_depend_on_the_splits() {
+        // Each unit becomes 2 bytes. A 1-byte output then takes only a
+        // part of the staged unit.
+        check_any_split(
+            PairEnc::<2>::base,
+            b"aHLbHHLH!cH",
+            b"aa**bb??**??cc??",
+            &[(9, PAIR_SUBCODE_INVALID)],
+        );
+        check_any_split(PairEnc::<2>::base, b"HHHHHL", b"????????**", &[]);
+    }
+
+    #[test]
+    fn finish_converts_the_staged_input_before_the_end() {
+        // "HX" is a lone "H", then "X". The 1-byte output takes only
+        // "?" of "??", so "X" stays as staged input. `finish` must
+        // convert "X" itself, and give `end` only what is left.
+        let mut base = PairEnc::<2>::base();
+        let mut out = [0u8; 8];
+        let progress = base.process(b"H", &mut out).unwrap();
+        assert_eq!(progress, Progress::InputConsumed { written: 0 });
+        let progress = base.process(b"X", &mut out[..1]).unwrap();
+        assert_eq!(progress, Progress::OutputFilled { consumed: 1 });
+        assert_eq!(&out[..1], b"?");
+        assert_eq!(base.in_staged_len(), 1);
+
+        let progress = base.finish(&mut out).unwrap();
+        assert_eq!(progress, DrainProgress::Done { written: 3 });
+        assert_eq!(&out[..3], b"?XX");
     }
 
     // ----
@@ -1534,7 +1584,7 @@ mod tests {
 
     #[test]
     fn flush_writes_the_staged_bytes() {
-        // A 1-byte output takes only "a" of "abc.". The carry stages
+        // A 1-byte output takes only "a" of "abc.". The base stages
         // "bc.".
         let mut enc = DotGroupEnc::new();
         let mut out = [0u8; 3];
@@ -1563,7 +1613,7 @@ mod tests {
 
     #[test]
     fn finish_after_output_filled_does_not_need_the_rest_of_the_input() {
-        // The 4-byte output takes "abc.". The carry does not consume
+        // The 4-byte output takes "abc.". The base does not consume
         // "def", and keeps no state for it.
         let mut enc = DotGroupEnc::new();
         let mut out = [0u8; 4];
@@ -1600,7 +1650,7 @@ mod tests {
     fn invalid_input_counts_as_consumed() {
         // "!" breaks the group "d". First "d" is invalid, then "!".
         // Each call continues after the invalid bytes.
-        let mut carry = FailingDotGroupEnc::carry(Failure::InvalidAt(b'!'));
+        let mut base = FailingDotGroupEnc::base(Failure::InvalidAt(b'!'));
         let mut out = [0u8; 8];
         let invalid = |consumed, written| {
             error(
@@ -1610,11 +1660,11 @@ mod tests {
                 written,
             )
         };
-        assert_eq!(carry.process(b"abcd!efg", &mut out), Err(invalid(4, 4)));
+        assert_eq!(base.process(b"abcd!efg", &mut out), Err(invalid(4, 4)));
         assert_eq!(&out[..4], b"abc.");
-        assert_eq!(carry.process(b"!efg", &mut out), Err(invalid(1, 0)));
+        assert_eq!(base.process(b"!efg", &mut out), Err(invalid(1, 0)));
 
-        let progress = carry.process(b"efg", &mut out).unwrap();
+        let progress = base.process(b"efg", &mut out).unwrap();
         assert_eq!(progress, Progress::InputConsumed { written: 4 });
         assert_eq!(&out[..4], b"efg.");
     }
@@ -1625,7 +1675,7 @@ mod tests {
         // covers "ab". "!" goes back to the input: the error does not
         // count it as consumed. The next call gets "!" again and
         // consumes it.
-        let mut carry = FailingDotGroupEnc::carry(Failure::InvalidAt(b'!'));
+        let mut base = FailingDotGroupEnc::base(Failure::InvalidAt(b'!'));
         let mut out = [0u8; 8];
         let invalid = |consumed| {
             error(
@@ -1635,24 +1685,24 @@ mod tests {
                 0,
             )
         };
-        let progress = carry.process(b"ab", &mut out).unwrap();
+        let progress = base.process(b"ab", &mut out).unwrap();
         assert_eq!(progress, Progress::InputConsumed { written: 0 });
-        assert_eq!(carry.process(b"!cd", &mut out), Err(invalid(0)));
-        assert_eq!(carry.in_partial_unit_len(), 0);
-        assert_eq!(carry.process(b"!cd", &mut out), Err(invalid(1)));
-        assert_eq!(carry.in_partial_unit_len(), 0);
+        assert_eq!(base.process(b"!cd", &mut out), Err(invalid(0)));
+        assert_eq!(base.in_staged_len(), 0);
+        assert_eq!(base.process(b"!cd", &mut out), Err(invalid(1)));
+        assert_eq!(base.in_staged_len(), 0);
     }
 
     #[test]
     fn byte_after_a_partial_unit_is_consumed_if_in_the_invalid_bytes() {
         // The partial unit "ab" and "!" make the invalid bytes "ab!".
         // The partial unit is dropped, and "!" is consumed.
-        let mut carry = FailingDotGroupEnc::carry(Failure::InvalidGroupAt(b'!'));
+        let mut base = FailingDotGroupEnc::base(Failure::InvalidGroupAt(b'!'));
         let mut out = [0u8; 8];
-        let progress = carry.process(b"ab", &mut out).unwrap();
+        let progress = base.process(b"ab", &mut out).unwrap();
         assert_eq!(progress, Progress::InputConsumed { written: 0 });
         assert_eq!(
-            carry.process(b"!cd", &mut out),
+            base.process(b"!cd", &mut out),
             Err(error(
                 ErrorKind::CorruptStream,
                 FailingDotGroupEnc::SUBCODE_INVALID,
@@ -1660,13 +1710,13 @@ mod tests {
                 0,
             ))
         );
-        assert_eq!(carry.in_partial_unit_len(), 0);
+        assert_eq!(base.in_staged_len(), 0);
 
         // The next call starts after "!".
-        let progress = carry.process(b"cd", &mut out).unwrap();
+        let progress = base.process(b"cd", &mut out).unwrap();
         assert_eq!(progress, Progress::InputConsumed { written: 0 });
-        assert_eq!(carry.in_partial_unit_len(), 2);
-        let progress = carry.finish(&mut out).unwrap();
+        assert_eq!(base.in_staged_len(), 2);
+        let progress = base.finish(&mut out).unwrap();
         assert_eq!(progress, DrainProgress::Done { written: 5 });
         assert_eq!(&out[..5], b"cd_.$");
     }
@@ -1675,10 +1725,10 @@ mod tests {
     fn step_error_counts_the_output_before_it() {
         // The group "de#" fails. The error counts it as consumed, and
         // the output "abc." before it as written.
-        let mut carry = FailingDotGroupEnc::carry(Failure::StepFailsAt(b'#'));
+        let mut base = FailingDotGroupEnc::base(Failure::StepFailsAt(b'#'));
         let mut out = [0u8; 8];
         assert_eq!(
-            carry.process(b"abcde#gh", &mut out),
+            base.process(b"abcde#gh", &mut out),
             Err(error(
                 ErrorKind::CorruptStream,
                 FailingDotGroupEnc::SUBCODE_STEP,
@@ -1688,10 +1738,10 @@ mod tests {
         );
         assert_eq!(&out[..4], b"abc.");
 
-        let progress = carry.process(b"gh", &mut out).unwrap();
+        let progress = base.process(b"gh", &mut out).unwrap();
         assert_eq!(progress, Progress::InputConsumed { written: 0 });
         assert_eq!(
-            carry.finish(&mut out),
+            base.finish(&mut out),
             Ok(DrainProgress::Done { written: 5 })
         );
         assert_eq!(&out[..5], b"gh_.$");
@@ -1701,12 +1751,12 @@ mod tests {
     fn error_in_a_completed_partial_unit_counts_only_the_new_bytes() {
         // "ab" comes in the first call, "#" completes the unit in the
         // second call. The error counts only "#" as consumed.
-        let mut carry = FailingDotGroupEnc::carry(Failure::StepFailsAt(b'#'));
+        let mut base = FailingDotGroupEnc::base(Failure::StepFailsAt(b'#'));
         let mut out = [0u8; 8];
-        let progress = carry.process(b"ab", &mut out).unwrap();
+        let progress = base.process(b"ab", &mut out).unwrap();
         assert_eq!(progress, Progress::InputConsumed { written: 0 });
         assert_eq!(
-            carry.process(b"#cd", &mut out),
+            base.process(b"#cd", &mut out),
             Err(error(
                 ErrorKind::CorruptStream,
                 FailingDotGroupEnc::SUBCODE_STEP,
@@ -1716,20 +1766,20 @@ mod tests {
         );
     }
 
-    /// A carry with a pending error after the staged bytes "#c.". The
+    /// A base with a pending error after the staged bytes "#c.". The
     /// call before wrote "a".
-    fn carry_with_a_pending_error() -> FailingCarry {
+    fn base_with_a_pending_error() -> FailingBase {
         // The group "a#c" is written into the staging buffer, then it
         // fails. Only "a" fits into the 1-byte output.
-        let mut carry = FailingDotGroupEnc::carry(Failure::WritesThenFailsAt(b'#'));
+        let mut base = FailingDotGroupEnc::base(Failure::WritesThenFailsAt(b'#'));
         let mut out = [0u8; 1];
-        let progress = carry.process(b"a#c", &mut out).unwrap();
+        let progress = base.process(b"a#c", &mut out).unwrap();
         assert_eq!(progress, Progress::OutputFilled { consumed: 3 });
         assert_eq!(out[0], b'a');
-        carry
+        base
     }
 
-    /// The pending error of [`carry_with_a_pending_error`], after the
+    /// The pending error of [`base_with_a_pending_error`], after the
     /// call writes "#c.".
     const PENDING: Error = Error {
         kind: ErrorKind::CorruptStream,
@@ -1740,30 +1790,30 @@ mod tests {
 
     #[test]
     fn process_reports_a_pending_error_after_the_staged_bytes() {
-        let mut carry = carry_with_a_pending_error();
+        let mut base = base_with_a_pending_error();
         let mut out = [0u8; 8];
-        assert_eq!(carry.process(&[], &mut out), Err(PENDING));
+        assert_eq!(base.process(&[], &mut out), Err(PENDING));
         assert_eq!(&out[..3], b"#c.");
     }
 
     #[test]
     fn flush_reports_a_pending_error_after_the_staged_bytes() {
-        let mut carry = carry_with_a_pending_error();
+        let mut base = base_with_a_pending_error();
         let mut out = [0u8; 8];
-        assert_eq!(carry.flush(&mut out), Err(PENDING));
+        assert_eq!(base.flush(&mut out), Err(PENDING));
         assert_eq!(&out[..3], b"#c.");
     }
 
     #[test]
     fn finish_reports_a_pending_error_after_the_staged_bytes() {
-        let mut carry = carry_with_a_pending_error();
+        let mut base = base_with_a_pending_error();
         let mut out = [0u8; 8];
-        assert_eq!(carry.finish(&mut out), Err(PENDING));
+        assert_eq!(base.finish(&mut out), Err(PENDING));
         assert_eq!(&out[..3], b"#c.");
 
         // The stream is still open. The next `finish` ends it.
         assert_eq!(
-            carry.finish(&mut out),
+            base.finish(&mut out),
             Ok(DrainProgress::Done { written: 1 })
         );
         assert_eq!(out[0], b'$');
@@ -1773,12 +1823,12 @@ mod tests {
     fn end_error_drops_the_partial_unit() {
         // `end` fails on the partial unit "d". The next `finish` has no
         // partial unit, and ends the stream.
-        let mut carry = FailingDotGroupEnc::carry(Failure::EndFailsOnPartial);
+        let mut base = FailingDotGroupEnc::base(Failure::EndFailsOnPartial);
         let mut out = [0u8; 8];
-        let progress = carry.process(b"abcd", &mut out).unwrap();
+        let progress = base.process(b"abcd", &mut out).unwrap();
         assert_eq!(progress, Progress::InputConsumed { written: 4 });
         assert_eq!(
-            carry.finish(&mut out),
+            base.finish(&mut out),
             Err(error(
                 ErrorKind::CorruptStream,
                 FailingDotGroupEnc::SUBCODE_END,
@@ -1787,7 +1837,7 @@ mod tests {
             ))
         );
         assert_eq!(
-            carry.finish(&mut out),
+            base.finish(&mut out),
             Ok(DrainProgress::Done { written: 1 })
         );
         assert_eq!(out[0], b'$');
@@ -1805,86 +1855,86 @@ mod tests {
     fn rejects_an_overclaim() {
         let mut out = [0u8; 8];
 
-        let mut carry = FailingDotGroupEnc::carry(Failure::Overclaims);
+        let mut base = FailingDotGroupEnc::base(Failure::Overclaims);
         assert_eq!(
-            carry.process(b"abc", &mut out),
+            base.process(b"abc", &mut out),
             Err(violation(Error::SUBCODE_BYTE_COUNT_CLAIM, 0))
         );
 
         // In a completed partial unit.
-        let mut carry = FailingDotGroupEnc::carry(Failure::Overclaims);
+        let mut base = FailingDotGroupEnc::base(Failure::Overclaims);
         assert_eq!(
-            carry.process(b"ab", &mut out),
+            base.process(b"ab", &mut out),
             Ok(Progress::InputConsumed { written: 0 })
         );
         assert_eq!(
-            carry.process(b"c", &mut out),
+            base.process(b"c", &mut out),
             Err(violation(Error::SUBCODE_BYTE_COUNT_CLAIM, 1))
         );
-        assert_eq!(carry.in_partial_unit_len(), 0);
+        assert_eq!(base.in_staged_len(), 0);
     }
 
     #[test]
     fn rejects_no_progress() {
         let mut out = [0u8; 8];
 
-        let mut carry = FailingDotGroupEnc::carry(Failure::StopsEarly);
+        let mut base = FailingDotGroupEnc::base(Failure::StopsEarly);
         assert_eq!(
-            carry.process(b"abc", &mut out),
+            base.process(b"abc", &mut out),
             Err(violation(SUBCODE_NO_PROGRESS, 0))
         );
 
         // In a completed partial unit.
-        let mut carry = FailingDotGroupEnc::carry(Failure::StopsEarly);
+        let mut base = FailingDotGroupEnc::base(Failure::StopsEarly);
         assert_eq!(
-            carry.process(b"ab", &mut out),
+            base.process(b"ab", &mut out),
             Ok(Progress::InputConsumed { written: 0 })
         );
         assert_eq!(
-            carry.process(b"c", &mut out),
+            base.process(b"c", &mut out),
             Err(violation(SUBCODE_NO_PROGRESS, 1))
         );
     }
 
     #[test]
     fn rejects_an_end_overclaim() {
-        let mut carry = FailingDotGroupEnc::carry(Failure::EndOverclaims);
+        let mut base = FailingDotGroupEnc::base(Failure::EndOverclaims);
         let mut out = [0u8; 8];
         assert_eq!(
-            carry.finish(&mut out),
+            base.finish(&mut out),
             Err(violation(Error::SUBCODE_BYTE_COUNT_CLAIM, 0))
         );
     }
 
     #[test]
-    fn rejects_a_partial_unit_that_is_too_long() {
+    fn rejects_a_unit_that_is_too_long() {
         let mut out = [0u8; 8];
 
-        // The tail does not fit into the partial unit buffer.
-        let mut carry = FailingDotGroupEnc::carry(Failure::NeverComplete);
+        // The tail does not fit into the buffer of the staged input.
+        let mut base = FailingDotGroupEnc::base(Failure::NeverComplete);
         assert_eq!(
-            carry.process(b"abcd", &mut out),
-            Err(violation(SUBCODE_PARTIAL_TOO_LONG, 0))
+            base.process(b"abcd", &mut out),
+            Err(violation(SUBCODE_UNIT_TOO_LONG, 0))
         );
 
         // The tail fills the buffer, and the inner codec needs more.
-        let mut carry = FailingDotGroupEnc::carry(Failure::NeverComplete);
+        let mut base = FailingDotGroupEnc::base(Failure::NeverComplete);
         assert_eq!(
-            carry.process(b"abc", &mut out),
-            Err(violation(SUBCODE_PARTIAL_TOO_LONG, 3))
+            base.process(b"abc", &mut out),
+            Err(violation(SUBCODE_UNIT_TOO_LONG, 3))
         );
 
-        // While the carry completes a partial unit.
-        let mut carry = FailingDotGroupEnc::carry(Failure::NeverComplete);
+        // While the base completes a partial unit.
+        let mut base = FailingDotGroupEnc::base(Failure::NeverComplete);
         assert_eq!(
-            carry.process(b"ab", &mut out),
+            base.process(b"ab", &mut out),
             Ok(Progress::InputConsumed { written: 0 })
         );
         assert_eq!(
-            carry.process(b"cd", &mut out),
-            Err(violation(SUBCODE_PARTIAL_TOO_LONG, 1))
+            base.process(b"cd", &mut out),
+            Err(violation(SUBCODE_UNIT_TOO_LONG, 1))
         );
-        assert_eq!(carry.in_partial_unit_len(), 0);
+        assert_eq!(base.in_staged_len(), 0);
     }
 
     // ----
@@ -1895,7 +1945,7 @@ mod tests {
     fn utf8_output_does_not_depend_on_the_splits() {
         // Characters of 1 to 4 bytes.
         check_any_split(
-            DotCharEnc::carry,
+            DotCharEnc::base,
             "aü日😀b".as_bytes(),
             "a.ü.日.😀.b.".as_bytes(),
             &[],
@@ -1907,7 +1957,7 @@ mod tests {
         // 0xC3 starts "ü", but "x" cannot continue it. 0xFF is never
         // valid.
         check_any_split(
-            DotCharEnc::carry,
+            DotCharEnc::base,
             b"a\xC3x\xFF\xC3\xBC",
             "a.x.ü.".as_bytes(),
             &[
@@ -1919,10 +1969,10 @@ mod tests {
 
     #[test]
     fn utf8_invalid_input_counts_as_consumed() {
-        let mut carry = DotCharEnc::carry();
+        let mut base = DotCharEnc::base();
         let mut out = [0u8; 8];
         assert_eq!(
-            carry.process(b"a\xFFb", &mut out),
+            base.process(b"a\xFFb", &mut out),
             Err(Error {
                 written: 2,
                 ..DotCharEnc::invalid(2)
@@ -1930,7 +1980,7 @@ mod tests {
         );
         assert_eq!(&out[..2], b"a.");
         assert_eq!(
-            carry.process(b"b", &mut out),
+            base.process(b"b", &mut out),
             Ok(Progress::InputConsumed { written: 2 })
         );
         assert_eq!(&out[..2], b"b.");
@@ -1941,16 +1991,16 @@ mod tests {
         // 0xC3 starts "ü", but "x" cannot continue it. The error covers
         // 0xC3, which came in the first call. Thus it counts no byte of
         // the second call. The next call gets "x" again.
-        let mut carry = DotCharEnc::carry();
+        let mut base = DotCharEnc::base();
         let mut out = [0u8; 8];
         assert_eq!(
-            carry.process(b"\xC3", &mut out),
+            base.process(b"\xC3", &mut out),
             Ok(Progress::InputConsumed { written: 0 })
         );
-        assert_eq!(carry.process(b"x", &mut out), Err(DotCharEnc::invalid(0)));
-        assert_eq!(carry.in_partial_unit_len(), 0);
+        assert_eq!(base.process(b"x", &mut out), Err(DotCharEnc::invalid(0)));
+        assert_eq!(base.in_staged_len(), 0);
         assert_eq!(
-            carry.process(b"x", &mut out),
+            base.process(b"x", &mut out),
             Ok(Progress::InputConsumed { written: 2 })
         );
         assert_eq!(&out[..2], b"x.");

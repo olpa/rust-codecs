@@ -2,7 +2,7 @@
 
 use core::fmt::Debug;
 
-use crate::unit_carry::{PartialProgress, StepProgress, UnitAlignedInner, UnitCarry};
+use crate::unit_codec_base::{StagedProgress, StepProgress, UnitAlignedInner, UnitCodecBase};
 use crate::{
     BoundaryAwareCodec, BoundaryAwareProgress, Codec, DrainCodec, DrainProgress, DriveErrorKind,
     Error, ErrorKind, Progress, Source,
@@ -497,7 +497,7 @@ impl embedded_io::Write for Stalls {
     }
 }
 
-/// A toy encoder with atomic units, on [`UnitCarry`]. It has the unit
+/// A toy encoder with atomic units, on [`UnitCodecBase`]. It has the unit
 /// sizes of Base64, but the output is easy to read:
 /// - Each group of 3 input bytes becomes the same 3 bytes and a `.`.
 ///   For example, `abc` becomes `abc.`.
@@ -509,7 +509,7 @@ impl embedded_io::Write for Stalls {
 ///
 /// Any bytes are valid input.
 pub(crate) struct DotGroupEnc(
-    UnitCarry<DotGroupEncInner, { DotGroupEnc::IN_GROUP_LEN }, { DotGroupEnc::END_LEN }>,
+    UnitCodecBase<DotGroupEncInner, { DotGroupEnc::IN_GROUP_LEN }, { DotGroupEnc::END_LEN }>,
 );
 
 impl DotGroupEnc {
@@ -519,7 +519,7 @@ impl DotGroupEnc {
     pub(crate) const END_LEN: usize = Self::OUT_GROUP_LEN + 1;
 
     pub(crate) fn new() -> Self {
-        Self(UnitCarry::new(DotGroupEncInner))
+        Self(UnitCodecBase::new(DotGroupEncInner))
     }
 }
 
@@ -573,16 +573,12 @@ impl UnitAlignedInner for DotGroupEncInner {
         })
     }
 
-    fn consume_partial_unit(
-        &mut self,
-        partial: &[u8],
-        output: &mut [u8],
-    ) -> Result<PartialProgress, Error> {
-        if partial.len() < DotGroupEnc::IN_GROUP_LEN {
-            return Ok(PartialProgress::NeedMore);
+    fn step_staged(&mut self, staged: &[u8], output: &mut [u8]) -> Result<StagedProgress, Error> {
+        if staged.len() < DotGroupEnc::IN_GROUP_LEN {
+            return Ok(StagedProgress::NeedMore);
         }
-        Self::encode_group(&partial[..DotGroupEnc::IN_GROUP_LEN], output);
-        Ok(PartialProgress::Done {
+        Self::encode_group(&staged[..DotGroupEnc::IN_GROUP_LEN], output);
+        Ok(StagedProgress::Done {
             consumed: DotGroupEnc::IN_GROUP_LEN,
             written: DotGroupEnc::OUT_GROUP_LEN,
         })

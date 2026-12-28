@@ -44,9 +44,9 @@
 use ::encoding_rs::{CoderResult, Decoder, DecoderResult, Encoder, EncoderResult, Encoding};
 
 #[cfg(test)]
-use crate::unit_carry::error;
-use crate::unit_carry::{
-    utf8_start, PartialProgress, StepProgress, UnitAlignedInner, UnitCarry, Utf8Start,
+use crate::unit_codec_base::error;
+use crate::unit_codec_base::{
+    utf8_start, StagedProgress, StepProgress, UnitAlignedInner, UnitCodecBase, Utf8Start,
 };
 use crate::{Codec, DrainCodec, DrainProgress, Error, ErrorKind, Progress};
 
@@ -54,13 +54,13 @@ use crate::{Codec, DrainCodec, DrainProgress, Error, ErrorKind, Progress};
 // sequence of one character. An output unit is the bytes that the
 // `encoding_rs` decoder or encoder writes as a whole: a character, a
 // numeric character reference, or an escape sequence. The adapters use
-// `UnitCarry` to accept input and output that are split at any
-// byte. See `crate::unit_carry` for how it works.
+// `UnitCodecBase` to accept input and output that are split at any
+// byte. See `crate::unit_codec_base` for how it works.
 //
-// - The encoder adapter keeps an incomplete UTF-8 character as the
-//   partial unit of the carry.
+// - The encoder adapter keeps an incomplete UTF-8 character as staged
+//   input of the base.
 // - The `encoding_rs` decoder keeps its partial unit itself. The
-//   carry keeps one byte for the decoder adapter only when the next
+//   base keeps one byte for the decoder adapter only when the next
 //   output of the decoder does not fit into the output.
 
 // ----
@@ -100,12 +100,12 @@ pub const SUBCODE_INVALID_UTF8: usize = 3;
 pub const SUBCODE_INCOMPLETE_UTF8: usize = 4;
 
 // ----
-// Carry sizes
+// Buffer sizes
 // ----
 
 /// The size of the staging buffer.
 ///
-/// If an output unit does not fit into `output`, the carry writes it
+/// If an output unit does not fit into `output`, the base writes it
 /// into the staging buffer first. One step of the inner codec must fit
 /// into this buffer.
 ///
@@ -115,12 +115,12 @@ pub const SUBCODE_INCOMPLETE_UTF8: usize = 4;
 /// (3 bytes). That is 17 bytes. The size has room to spare.
 const STAGING_LEN: usize = 48;
 
-/// The longest UTF-8 character, in bytes. The partial unit is an
-/// incomplete UTF-8 character, so it always fits.
+/// The longest UTF-8 character, in bytes. The staged input is one UTF-8
+/// character or a part of it, so it always fits.
 const MAX_UTF8_CHAR_LEN: usize = 4;
 
-/// The carry of an adapter.
-type Carry<C> = UnitCarry<C, MAX_UTF8_CHAR_LEN, STAGING_LEN>;
+/// The base of an adapter.
+type Base<C> = UnitCodecBase<C, MAX_UTF8_CHAR_LEN, STAGING_LEN>;
 
 /// The result of one call of an `encoding_rs` decoder or encoder.
 struct Coded {
@@ -211,21 +211,17 @@ impl UnitAlignedInner for ToUtf8Inner {
         })
     }
 
-    /// `partial` is one byte.
-    fn consume_partial_unit(
-        &mut self,
-        partial: &[u8],
-        output: &mut [u8],
-    ) -> Result<PartialProgress, Error> {
-        let coded = self.decode(partial, output, false)?;
-        Ok(PartialProgress::Done {
+    /// `staged` is one byte.
+    fn step_staged(&mut self, staged: &[u8], output: &mut [u8]) -> Result<StagedProgress, Error> {
+        let coded = self.decode(staged, output, false)?;
+        Ok(StagedProgress::Done {
             consumed: coded.read,
             written: coded.written,
         })
     }
 
-    /// The carry keeps no partial unit at the end, so `partial` is
-    /// empty. The decoder fails on its own partial unit.
+    /// The slow path converts all staged input, so `partial` is empty.
+    /// The decoder fails on its own partial unit.
     fn end(&mut self, partial: &[u8], output: &mut [u8]) -> Result<usize, Error> {
         let coded = self.decode(partial, output, true)?;
         if coded.output_full {
@@ -270,12 +266,12 @@ impl UnitAlignedInner for ToUtf8Inner {
 ///   panics if a decoder is used after the end of its stream, and this
 ///   error prevents that.
 #[derive(Debug)]
-pub struct ToUtf8AsCodec(Carry<ToUtf8Inner>);
+pub struct ToUtf8AsCodec(Base<ToUtf8Inner>);
 
 impl ToUtf8AsCodec {
     /// A decoder adapter for `inner`.
     pub fn new(inner: Decoder, mode: ErrorMode) -> Self {
-        Self(Carry::new(ToUtf8Inner {
+        Self(Base::new(ToUtf8Inner {
             decoder: inner,
             mode,
             had_replacements: false,
@@ -291,7 +287,7 @@ impl ToUtf8AsCodec {
     // not add one. Each `&mut` method of `encoding_rs::Decoder` and
     // `encoding_rs::Encoder` decodes or encodes. If outside code calls
     // such a method, the state of the adapter becomes wrong: the staged
-    // bytes, the partial unit and the phase. No check finds this error.
+    // bytes, the staged input and the phase. No check finds this error.
 
     /// The inner decoder, by value. The adapter loses the output that it
     /// did not write yet.
@@ -449,21 +445,17 @@ impl UnitAlignedInner for FromUtf8Inner {
     }
 
     /// Encode one character.
-    fn consume_partial_unit(
-        &mut self,
-        partial: &[u8],
-        output: &mut [u8],
-    ) -> Result<PartialProgress, Error> {
-        match utf8_start(partial, MAX_UTF8_CHAR_LEN) {
+    fn step_staged(&mut self, staged: &[u8], output: &mut [u8]) -> Result<StagedProgress, Error> {
+        match utf8_start(staged, MAX_UTF8_CHAR_LEN) {
             Utf8Start::Text(text) => {
                 let first = text.chars().next().map_or(0, char::len_utf8);
                 let coded = self.encode(&text[..first], output, false)?;
-                Ok(PartialProgress::Done {
+                Ok(StagedProgress::Done {
                     consumed: coded.read,
                     written: coded.written,
                 })
             }
-            Utf8Start::Incomplete => Ok(PartialProgress::NeedMore),
+            Utf8Start::Incomplete => Ok(StagedProgress::NeedMore),
             Utf8Start::Invalid(n) => Err(Self::invalid(n)),
         }
     }
@@ -526,12 +518,12 @@ impl UnitAlignedInner for FromUtf8Inner {
 ///   panics if an encoder is used after the end of its stream, and this
 ///   error prevents that.
 #[derive(Debug)]
-pub struct FromUtf8AsCodec(Carry<FromUtf8Inner>);
+pub struct FromUtf8AsCodec(Base<FromUtf8Inner>);
 
 impl FromUtf8AsCodec {
     /// An encoder adapter for `inner`.
     pub fn new(inner: Encoder, mode: ErrorMode) -> Self {
-        Self(Carry::new(FromUtf8Inner {
+        Self(Base::new(FromUtf8Inner {
             encoder: inner,
             mode,
             had_unmappables: false,

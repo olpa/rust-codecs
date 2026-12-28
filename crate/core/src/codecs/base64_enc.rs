@@ -11,7 +11,7 @@ use base64::engine::general_purpose::{GeneralPurpose, STANDARD};
 use base64::engine::Engine;
 
 use super::base64_shared::{ENCODED_GROUP, GROUP, SUBCODE_INTERNAL_BUFFER};
-use crate::unit_carry::{PartialProgress, StepProgress, UnitAlignedInner, UnitCarry};
+use crate::unit_codec_base::{StagedProgress, StepProgress, UnitAlignedInner, UnitCodecBase};
 use crate::{Codec, DrainCodec, DrainProgress, Error, ErrorKind, Progress};
 
 /// The inner codec of [`Base64Enc`]: it encodes whole groups.
@@ -47,16 +47,12 @@ impl<E: Engine> UnitAlignedInner for Base64EncInner<E> {
         })
     }
 
-    fn consume_partial_unit(
-        &mut self,
-        partial: &[u8],
-        output: &mut [u8],
-    ) -> Result<PartialProgress, Error> {
-        if partial.len() < GROUP {
-            return Ok(PartialProgress::NeedMore);
+    fn step_staged(&mut self, staged: &[u8], output: &mut [u8]) -> Result<StagedProgress, Error> {
+        if staged.len() < GROUP {
+            return Ok(StagedProgress::NeedMore);
         }
-        let written = self.encode(&partial[..GROUP], output)?;
-        Ok(PartialProgress::Done {
+        let written = self.encode(&staged[..GROUP], output)?;
+        Ok(StagedProgress::Done {
             consumed: GROUP,
             written,
         })
@@ -73,7 +69,7 @@ impl<E: Engine> UnitAlignedInner for Base64EncInner<E> {
 /// padding behavior) it encodes with.
 #[derive(Clone)]
 pub struct Base64Enc<E: Engine = GeneralPurpose>(
-    UnitCarry<Base64EncInner<E>, GROUP, ENCODED_GROUP>,
+    UnitCodecBase<Base64EncInner<E>, GROUP, ENCODED_GROUP>,
 );
 
 /// It shows the engine's config and the number of pending bytes, but
@@ -85,7 +81,7 @@ where
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("Base64Enc")
             .field("config", self.0.get_ref().engine.config())
-            .field("pending_input", &self.0.in_partial_unit_len())
+            .field("pending_input", &self.0.in_staged_len())
             .field("pending_output", &self.0.out_staged_len())
             .finish_non_exhaustive()
     }
@@ -95,7 +91,7 @@ impl<E: Engine> Base64Enc<E> {
     /// Build a [`Base64Enc`] that encodes with a caller-supplied `Engine`
     /// (e.g. `base64::engine::general_purpose::URL_SAFE_NO_PAD`).
     pub fn with_engine(engine: E) -> Self {
-        Self(UnitCarry::new(Base64EncInner { engine }))
+        Self(UnitCodecBase::new(Base64EncInner { engine }))
     }
 }
 
