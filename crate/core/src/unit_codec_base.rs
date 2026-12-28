@@ -187,14 +187,14 @@
 //
 // `finish` has three steps.
 //
-// 1. Run the loop of `process` without input: write the staged bytes,
-//    report a pending error, and call `step_staged`. Stop when the
-//    staged input is empty, or when `step_staged` needs more bytes.
+// 1. Call `process` without input. It writes the staged bytes,
+//    reports a pending error, and calls `step_staged`. It stops when
+//    the staged input is empty, or when `step_staged` needs more bytes.
 // 2. Give the rest of the staged input to [`UnitAlignedInner::end`].
 //    It is an incomplete unit, or empty. The inner codec converts it,
 //    or fails. Then the inner codec writes its last bytes. They go
 //    into the empty staging buffer.
-// 3. Write the staged bytes.
+// 3. Write the staged bytes. Then report the error of `end`, if any.
 //
 // ## A unit that can be the start of a longer unit
 //
@@ -414,6 +414,51 @@ pub enum StagedProgress {
     /// The call converted the first `consumed` bytes of the staged
     /// input, and wrote `written` bytes.
     Done { consumed: usize, written: usize },
+}
+
+impl StepProgress {
+    /// Check the counts of a `step` call that got `input_len` bytes of
+    /// input and `output_len` bytes of output. `max_tail` is the size
+    /// of the buffer of the staged input. Return the subcode of the
+    /// contract violation.
+    fn check(&self, input_len: usize, output_len: usize, max_tail: usize) -> Result<(), usize> {
+        let honest = self.written <= output_len
+            && self
+                .consumed
+                .checked_add(self.tail)
+                .is_some_and(|n| n <= input_len);
+        if !honest {
+            return Err(Error::SUBCODE_BYTE_COUNT_CLAIM);
+        }
+        if self.consumed == 0 && self.written == 0 && self.tail == 0 {
+            return Err(SUBCODE_NO_PROGRESS);
+        }
+        // The base takes the tail only when the output has room.
+        if self.tail > max_tail && self.written < output_len {
+            return Err(SUBCODE_UNIT_TOO_LONG);
+        }
+        Ok(())
+    }
+}
+
+impl StagedProgress {
+    /// Check the counts of a `step_staged` call that got `staged_len`
+    /// bytes of staged input and `output_len` bytes of output. Return
+    /// the subcode of the contract violation.
+    fn check(&self, staged_len: usize, output_len: usize) -> Result<(), usize> {
+        match *self {
+            StagedProgress::NeedMore => Ok(()),
+            StagedProgress::Done { consumed, written } => {
+                if consumed > staged_len || written > output_len {
+                    Err(Error::SUBCODE_BYTE_COUNT_CLAIM)
+                } else if consumed == 0 {
+                    Err(SUBCODE_NO_PROGRESS)
+                } else {
+                    Ok(())
+                }
+            }
+        }
+    }
 }
 
 /// The inner part of a [`UnitCodecBase`]. It knows the format.
@@ -668,19 +713,18 @@ impl<C: UnitAlignedInner, const P: usize, const S: usize> UnitCodecBase<C, P, S>
             //
             // Write the staged bytes, then report a pending error
             //
-            if !self.out_staged.is_empty() {
-                let DrainProgress::Done { written } = self.out_staged.drain(&mut output[out_pos..])
-                else {
+            match self.write_staged(&mut output[out_pos..]) {
+                Ok(DrainProgress::Done { written }) => out_pos += written,
+                Ok(DrainProgress::OutputFilled) => {
                     return Ok(Progress::OutputFilled { consumed: in_pos });
-                };
-                out_pos += written;
-            }
-            if let Some(e) = self.pending_error.take() {
-                return Err(Error {
-                    consumed: in_pos,
-                    written: out_pos,
-                    ..e
-                });
+                }
+                Err(e) => {
+                    return Err(Error {
+                        consumed: in_pos,
+                        written: out_pos + e.written,
+                        ..e
+                    });
+                }
             }
 
             //
@@ -731,17 +775,8 @@ impl<C: UnitAlignedInner, const P: usize, const S: usize> UnitCodecBase<C, P, S>
             let room = output.len() - out_pos;
             match self.inner.step(rest, &mut output[out_pos..]) {
                 Ok(progress) => {
-                    let honest = progress.written <= room
-                        && progress
-                            .consumed
-                            .checked_add(progress.tail)
-                            .is_some_and(|n| n <= rest.len());
-                    if !honest {
-                        self.violation(Error::SUBCODE_BYTE_COUNT_CLAIM);
-                        continue;
-                    }
-                    if progress.consumed == 0 && progress.written == 0 && progress.tail == 0 {
-                        self.violation(SUBCODE_NO_PROGRESS);
+                    if let Err(subcode) = progress.check(rest.len(), room, P) {
+                        self.violation(subcode);
                         continue;
                     }
                     in_pos += progress.consumed;
@@ -749,10 +784,6 @@ impl<C: UnitAlignedInner, const P: usize, const S: usize> UnitCodecBase<C, P, S>
                     // When `output` is full, do not take the tail. The
                     // next call gives these bytes to `step` again.
                     if progress.tail > 0 && out_pos < output.len() {
-                        if progress.tail > P {
-                            self.violation(SUBCODE_UNIT_TOO_LONG);
-                            continue;
-                        }
                         self.in_staged
                             .copy_from(&input[in_pos..in_pos + progress.tail]);
                         in_pos += progress.tail;
@@ -790,19 +821,19 @@ impl<C: UnitAlignedInner, const P: usize, const S: usize> UnitCodecBase<C, P, S>
             .inner
             .step_staged(self.in_staged.as_slice(), &mut self.out_staged.buf);
         match result {
-            Ok(StagedProgress::NeedMore) => SlowStep::NeedMore,
-            Ok(StagedProgress::Done { consumed, written }) => {
-                if consumed > staged_len || written > S {
-                    self.violation(Error::SUBCODE_BYTE_COUNT_CLAIM);
+            Ok(progress) => {
+                if let Err(subcode) = progress.check(staged_len, S) {
+                    self.violation(subcode);
                     return SlowStep::Failed;
                 }
-                if consumed == 0 {
-                    self.violation(SUBCODE_NO_PROGRESS);
-                    return SlowStep::Failed;
+                match progress {
+                    StagedProgress::NeedMore => SlowStep::NeedMore,
+                    StagedProgress::Done { consumed, written } => {
+                        self.in_staged.drop_front(consumed);
+                        self.out_staged.commit(written);
+                        SlowStep::Converted
+                    }
                 }
-                self.in_staged.drop_front(consumed);
-                self.out_staged.commit(written);
-                SlowStep::Converted
             }
             Err(e) => {
                 match e.validated(staged_len, S) {
@@ -821,6 +852,12 @@ impl<C: UnitAlignedInner, const P: usize, const S: usize> UnitCodecBase<C, P, S>
     /// Write the staged bytes. Then report a pending error.
     pub fn flush(&mut self, output: &mut [u8]) -> Result<DrainProgress, Error> {
         self.phase.check_open()?;
+        self.write_staged(output)
+    }
+
+    /// Write the staged bytes into `output`. Then report a pending
+    /// error, with 0 consumed bytes.
+    fn write_staged(&mut self, output: &mut [u8]) -> Result<DrainProgress, Error> {
         let DrainProgress::Done { written } = self.out_staged.drain(output) else {
             return Ok(DrainProgress::OutputFilled);
         };
@@ -836,11 +873,12 @@ impl<C: UnitAlignedInner, const P: usize, const S: usize> UnitCodecBase<C, P, S>
 
     /// End the stream.
     ///
-    /// 1. Run a loop: write the staged bytes, then report a pending
-    ///    error. Convert the staged input into the staging buffer, until
+    /// 1. Call `process` without input. It writes the staged bytes,
+    ///    reports a pending error, and converts the staged input until
     ///    it is empty or the inner codec needs more bytes.
-    /// 2. End the stream of the inner codec into the staging buffer. Then
-    ///    write the staged bytes.
+    /// 2. End the stream of the inner codec into the staging buffer. An
+    ///    error becomes the pending error.
+    /// 3. Write the staged bytes. Then report a pending error.
     ///
     /// The phase becomes `Finishing` exactly when the inner codec has
     /// ended its stream. Before that, step 1 or an error in step 2 can
@@ -856,77 +894,28 @@ impl<C: UnitAlignedInner, const P: usize, const S: usize> UnitCodecBase<C, P, S>
 
         let mut written = 0;
         if self.phase.is_open() {
-            loop {
-                //
-                // Write the staged bytes, then report a pending error
-                //
-                if !self.out_staged.is_empty() {
-                    let DrainProgress::Done { written: drained } =
-                        self.out_staged.drain(&mut output[written..])
-                    else {
-                        // `output` is full, and staged bytes are left.
-                        return Ok(DrainProgress::OutputFilled);
-                    };
-                    written += drained;
-                }
-                if let Some(e) = self.pending_error.take() {
-                    return Err(Error {
-                        consumed: 0,
-                        written,
-                        ..e
-                    });
-                }
-
-                //
-                // Slow path: convert the staged input, until the inner
-                // codec needs more bytes
-                //
-                if self.in_staged.is_empty() {
-                    break;
-                }
-                match self.convert_staged() {
-                    SlowStep::NeedMore => break,
-                    SlowStep::Converted | SlowStep::Failed => {}
-                }
+            match self.process(&[], output)? {
+                Progress::OutputFilled { .. } => return Ok(DrainProgress::OutputFilled),
+                Progress::InputConsumed { written: w } => written = w,
             }
+            self.end_inner_stream();
+        }
 
-            //
-            // End the stream of the inner codec
-            //
-            if let Err(e) = self.end_inner_stream() {
-                // Write the output from before the error first.
-                let DrainProgress::Done { written: drained } =
-                    self.out_staged.drain(&mut output[written..])
-                else {
-                    self.pending_error = Some(e);
-                    return Ok(DrainProgress::OutputFilled);
-                };
-                return Err(Error {
-                    consumed: 0,
+        // After a successful end, there is no pending error, and the
+        // staged bytes are the final output.
+        match self.write_staged(&mut output[written..]) {
+            Ok(DrainProgress::Done { written: drained }) => {
+                self.phase.finish_done();
+                Ok(DrainProgress::Done {
                     written: written + drained,
-                    ..e
-                });
+                })
             }
+            Ok(DrainProgress::OutputFilled) => Ok(DrainProgress::OutputFilled),
+            Err(e) => Err(Error {
+                written: written + e.written,
+                ..e
+            }),
         }
-
-        //
-        // Write the final output
-        //
-
-        // The staged bytes are the final output of the inner codec, or
-        // what an earlier `finish` call left.
-        if !self.out_staged.is_empty() {
-            let DrainProgress::Done { written: drained } =
-                self.out_staged.drain(&mut output[written..])
-            else {
-                // `output` is full, and staged bytes are left.
-                return Ok(DrainProgress::OutputFilled);
-            };
-            written += drained;
-        }
-
-        self.phase.finish_done();
-        Ok(DrainProgress::Done { written })
     }
 
     /// Give the rest of the staged input to the inner codec, and end the
@@ -935,10 +924,10 @@ impl<C: UnitAlignedInner, const P: usize, const S: usize> UnitCodecBase<C, P, S>
     ///
     /// The staged input is consumed, also after an error: no more input
     /// can complete it. On success, the phase becomes `Finishing`.
-    /// After an error, the output from before the error is staged, and
-    /// the phase stays `Open`. The next `finish` call tries again with
-    /// no staged input.
-    fn end_inner_stream(&mut self) -> Result<(), Error> {
+    /// After an error, the output from before the error is staged, the
+    /// error is pending, and the phase stays `Open`. The next `finish`
+    /// call tries again with no staged input.
+    fn end_inner_stream(&mut self) {
         debug_assert!(
             self.out_staged.is_empty(),
             "end_inner_stream: `out_staged` should be empty"
@@ -949,24 +938,18 @@ impl<C: UnitAlignedInner, const P: usize, const S: usize> UnitCodecBase<C, P, S>
             .end(self.in_staged.as_slice(), &mut self.out_staged.buf);
         self.in_staged.clear();
         match result {
+            Ok(written) if written > S => self.violation(Error::SUBCODE_BYTE_COUNT_CLAIM),
             Ok(written) => {
-                if written > S {
-                    return Err(error(
-                        ErrorKind::ContractViolation,
-                        Error::SUBCODE_BYTE_COUNT_CLAIM,
-                        0,
-                        0,
-                    ));
-                }
                 self.out_staged.commit(written);
                 self.phase.start_finish();
-                Ok(())
             }
-            Err(e) => {
-                let e = e.validated(partial_len, S)?;
-                self.out_staged.commit(e.written);
-                Err(e)
-            }
+            Err(e) => match e.validated(partial_len, S) {
+                Ok(e) => {
+                    self.out_staged.commit(e.written);
+                    self.fail(e);
+                }
+                Err(violation) => self.fail(violation),
+            },
         }
     }
 }
