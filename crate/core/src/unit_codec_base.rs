@@ -774,6 +774,185 @@ impl<C: UnitAlignedInner, const P: usize, const S: usize> UnitCodecBase<C, P, S>
         back
     }
 
+    /// Give the staged input to the inner codec, and check its answer.
+    /// The staging buffer must be empty.
+    ///
+    /// - `NeedMore`: nothing changes.
+    /// - `Converted` and `Boundary`: the converted bytes are removed from
+    ///   the staged input, and the output is staged.
+    /// - `Failed`: an error is pending. For an error of the inner codec,
+    ///   the bad bytes are removed from the staged input, and the
+    ///   output from before the error is staged.
+    fn slow_step(&mut self) -> SlowStep {
+        debug_assert!(
+            self.out_staged.is_empty(),
+            "slow_step: `out_staged` should be empty"
+        );
+        let staged_len = self.in_staged.len();
+        let result = self
+            .inner
+            .step_staged(self.in_staged.as_slice(), &mut self.out_staged.buf);
+        match result {
+            Ok(progress) => {
+                if let Err(subcode) = progress.check(staged_len, S) {
+                    self.violation(subcode);
+                    return SlowStep::Failed;
+                }
+                match progress {
+                    StagedProgress::NeedMore => SlowStep::NeedMore,
+                    StagedProgress::Done { consumed, written } => {
+                        self.in_staged.drop_front(consumed);
+                        self.out_staged.commit(written);
+                        SlowStep::Converted
+                    }
+                    StagedProgress::Boundary { consumed, written } => {
+                        self.in_staged.drop_front(consumed);
+                        self.out_staged.commit(written);
+                        SlowStep::Boundary
+                    }
+                }
+            }
+            Err(e) => {
+                match e.validated(staged_len, S) {
+                    Ok(e) => {
+                        self.in_staged.drop_front(e.consumed);
+                        self.out_staged.commit(e.written);
+                        self.fail(e);
+                    }
+                    Err(violation) => self.fail(violation),
+                }
+                SlowStep::Failed
+            }
+        }
+    }
+
+    /// Write the staged bytes into `output`. Then report a pending
+    /// error, with 0 consumed bytes.
+    fn write_pending(&mut self, output: &mut [u8]) -> Result<DrainProgress, Error> {
+        let DrainProgress::Done { written } = self.out_staged.drain(output) else {
+            return Ok(DrainProgress::OutputFilled);
+        };
+        if let Some(e) = self.pending_error.take() {
+            return Err(Error {
+                consumed: 0,
+                written,
+                ..e
+            });
+        }
+        Ok(DrainProgress::Done { written })
+    }
+
+    /// Give the rest of the staged input to the inner codec, and end the
+    /// stream of the inner codec into the staging buffer. The staging
+    /// buffer must be empty.
+    ///
+    /// The staged input is consumed, also after an error: no more input
+    /// can complete it. On success, the phase becomes `Finishing`.
+    /// After an error, the output from before the error is staged, the
+    /// error is pending, and the phase stays `Open`. The next `finish`
+    /// call tries again with no staged input.
+    fn end_inner_stream(&mut self) {
+        debug_assert!(
+            self.out_staged.is_empty(),
+            "end_inner_stream: `out_staged` should be empty"
+        );
+        let partial_len = self.in_staged.len();
+        let result = self
+            .inner
+            .end(self.in_staged.as_slice(), &mut self.out_staged.buf);
+        self.in_staged.clear();
+        match result {
+            Ok(written) if written > S => self.violation(Error::SUBCODE_BYTE_COUNT_CLAIM),
+            Ok(written) => {
+                self.out_staged.commit(written);
+                self.phase.start_finish();
+            }
+            Err(e) => match e.validated(partial_len, S) {
+                Ok(e) => {
+                    self.out_staged.commit(e.written);
+                    self.fail(e);
+                }
+                Err(violation) => self.fail(violation),
+            },
+        }
+    }
+}
+
+impl<C: UnitAlignedInner, const P: usize, const S: usize> DrainCodec for UnitCodecBase<C, P, S> {
+    /// Write the staged bytes. Then report a pending error.
+    fn flush(&mut self, output: &mut [u8]) -> Result<DrainProgress, Error> {
+        self.phase.check_open()?;
+        self.write_pending(output)
+    }
+
+    /// End the stream.
+    ///
+    /// 1. Without a boundary: convert without input. This writes the
+    ///    staged bytes, reports a pending error, and converts the staged
+    ///    input until it is empty or the inner codec needs more bytes.
+    /// 2. Write the staged bytes. After a boundary, the output from
+    ///    before the end can still wait.
+    /// 3. End the stream of the inner codec into the staging buffer. An
+    ///    error becomes the pending error.
+    /// 4. Write the staged bytes. Then report a pending error.
+    ///
+    /// The phase becomes `Finishing` exactly when the inner codec has
+    /// ended its stream. Before that, steps 1 and 2 or an error in step
+    /// 3 can end the call, and the base stays open, as after `flush`.
+    /// After that, `finish` only writes the staged bytes.
+    ///
+    /// When `output` becomes full, the staged bytes stay for the next
+    /// call.
+    fn finish(&mut self, output: &mut [u8]) -> Result<DrainProgress, Error> {
+        if self.phase.is_finished() {
+            return Ok(DrainProgress::Done { written: 0 });
+        }
+
+        let mut written = 0;
+        if self.phase.is_open() {
+            if !self.at_boundary {
+                match self.process_bounded(&[], output)? {
+                    BoundaryAwareProgress::OutputFilled { .. } => {
+                        return Ok(DrainProgress::OutputFilled);
+                    }
+                    BoundaryAwareProgress::InputConsumed { written: w }
+                    | BoundaryAwareProgress::Boundary { written: w, .. } => written = w,
+                }
+            }
+            match self.write_pending(&mut output[written..]) {
+                Ok(DrainProgress::Done { written: drained }) => written += drained,
+                Ok(DrainProgress::OutputFilled) => return Ok(DrainProgress::OutputFilled),
+                Err(e) => {
+                    return Err(Error {
+                        written: written + e.written,
+                        ..e
+                    });
+                }
+            }
+            self.end_inner_stream();
+        }
+
+        // After a successful end, there is no pending error, and the
+        // staged bytes are the final output.
+        match self.write_pending(&mut output[written..]) {
+            Ok(DrainProgress::Done { written: drained }) => {
+                self.phase.finish_done();
+                Ok(DrainProgress::Done {
+                    written: written + drained,
+                })
+            }
+            Ok(DrainProgress::OutputFilled) => Ok(DrainProgress::OutputFilled),
+            Err(e) => Err(Error {
+                written: written + e.written,
+                ..e
+            }),
+        }
+    }
+}
+
+impl<C: UnitAlignedInner, const P: usize, const S: usize> BoundaryAwareCodec
+    for UnitCodecBase<C, P, S>
+{
     /// Convert `input` into `output`.
     ///
     /// The call runs a loop. Each pass of the loop:
@@ -791,7 +970,23 @@ impl<C: UnitAlignedInner, const P: usize, const S: usize> UnitCodecBase<C, P, S>
     /// After the call, the base can keep bytes for the next calls: the
     /// staged input, and the staged bytes that did not fit into
     /// `output`.
-    fn convert(&mut self, input: &[u8], output: &mut [u8]) -> Result<BoundaryAwareProgress, Error> {
+    ///
+    /// After a boundary, a call reports `ContractViolation` with
+    /// [`Error::SUBCODE_AFTER_BOUNDARY`].
+    fn process_bounded(
+        &mut self,
+        input: &[u8],
+        output: &mut [u8],
+    ) -> Result<BoundaryAwareProgress, Error> {
+        self.phase.check_open()?;
+        if self.at_boundary {
+            return Err(error(
+                ErrorKind::ContractViolation,
+                Error::SUBCODE_AFTER_BOUNDARY,
+                0,
+                0,
+            ));
+        }
         let mut in_pos = 0;
         let mut out_pos = 0;
         // The slow path can take bytes from `input` that come after the
@@ -938,207 +1133,6 @@ impl<C: UnitAlignedInner, const P: usize, const S: usize> UnitCodecBase<C, P, S>
             // - The fast path makes progress if `step` makes progress. It
             //   must: otherwise the base reports `SUBCODE_NO_PROGRESS`.
         }
-    }
-
-    /// Give the staged input to the inner codec, and check its answer.
-    /// The staging buffer must be empty.
-    ///
-    /// - `NeedMore`: nothing changes.
-    /// - `Converted` and `Boundary`: the converted bytes are removed from
-    ///   the staged input, and the output is staged.
-    /// - `Failed`: an error is pending. For an error of the inner codec,
-    ///   the bad bytes are removed from the staged input, and the
-    ///   output from before the error is staged.
-    fn slow_step(&mut self) -> SlowStep {
-        debug_assert!(
-            self.out_staged.is_empty(),
-            "slow_step: `out_staged` should be empty"
-        );
-        let staged_len = self.in_staged.len();
-        let result = self
-            .inner
-            .step_staged(self.in_staged.as_slice(), &mut self.out_staged.buf);
-        match result {
-            Ok(progress) => {
-                if let Err(subcode) = progress.check(staged_len, S) {
-                    self.violation(subcode);
-                    return SlowStep::Failed;
-                }
-                match progress {
-                    StagedProgress::NeedMore => SlowStep::NeedMore,
-                    StagedProgress::Done { consumed, written } => {
-                        self.in_staged.drop_front(consumed);
-                        self.out_staged.commit(written);
-                        SlowStep::Converted
-                    }
-                    StagedProgress::Boundary { consumed, written } => {
-                        self.in_staged.drop_front(consumed);
-                        self.out_staged.commit(written);
-                        SlowStep::Boundary
-                    }
-                }
-            }
-            Err(e) => {
-                match e.validated(staged_len, S) {
-                    Ok(e) => {
-                        self.in_staged.drop_front(e.consumed);
-                        self.out_staged.commit(e.written);
-                        self.fail(e);
-                    }
-                    Err(violation) => self.fail(violation),
-                }
-                SlowStep::Failed
-            }
-        }
-    }
-
-    /// Write the staged bytes into `output`. Then report a pending
-    /// error, with 0 consumed bytes.
-    fn write_pending(&mut self, output: &mut [u8]) -> Result<DrainProgress, Error> {
-        let DrainProgress::Done { written } = self.out_staged.drain(output) else {
-            return Ok(DrainProgress::OutputFilled);
-        };
-        if let Some(e) = self.pending_error.take() {
-            return Err(Error {
-                consumed: 0,
-                written,
-                ..e
-            });
-        }
-        Ok(DrainProgress::Done { written })
-    }
-
-    /// Give the rest of the staged input to the inner codec, and end the
-    /// stream of the inner codec into the staging buffer. The staging
-    /// buffer must be empty.
-    ///
-    /// The staged input is consumed, also after an error: no more input
-    /// can complete it. On success, the phase becomes `Finishing`.
-    /// After an error, the output from before the error is staged, the
-    /// error is pending, and the phase stays `Open`. The next `finish`
-    /// call tries again with no staged input.
-    fn end_inner_stream(&mut self) {
-        debug_assert!(
-            self.out_staged.is_empty(),
-            "end_inner_stream: `out_staged` should be empty"
-        );
-        let partial_len = self.in_staged.len();
-        let result = self
-            .inner
-            .end(self.in_staged.as_slice(), &mut self.out_staged.buf);
-        self.in_staged.clear();
-        match result {
-            Ok(written) if written > S => self.violation(Error::SUBCODE_BYTE_COUNT_CLAIM),
-            Ok(written) => {
-                self.out_staged.commit(written);
-                self.phase.start_finish();
-            }
-            Err(e) => match e.validated(partial_len, S) {
-                Ok(e) => {
-                    self.out_staged.commit(e.written);
-                    self.fail(e);
-                }
-                Err(violation) => self.fail(violation),
-            },
-        }
-    }
-}
-
-impl<C: UnitAlignedInner, const P: usize, const S: usize> DrainCodec for UnitCodecBase<C, P, S> {
-    /// Write the staged bytes. Then report a pending error.
-    fn flush(&mut self, output: &mut [u8]) -> Result<DrainProgress, Error> {
-        self.phase.check_open()?;
-        self.write_pending(output)
-    }
-
-    /// End the stream.
-    ///
-    /// 1. Without a boundary: convert without input. This writes the
-    ///    staged bytes, reports a pending error, and converts the staged
-    ///    input until it is empty or the inner codec needs more bytes.
-    /// 2. Write the staged bytes. After a boundary, the output from
-    ///    before the end can still wait.
-    /// 3. End the stream of the inner codec into the staging buffer. An
-    ///    error becomes the pending error.
-    /// 4. Write the staged bytes. Then report a pending error.
-    ///
-    /// The phase becomes `Finishing` exactly when the inner codec has
-    /// ended its stream. Before that, steps 1 and 2 or an error in step
-    /// 3 can end the call, and the base stays open, as after `flush`.
-    /// After that, `finish` only writes the staged bytes.
-    ///
-    /// When `output` becomes full, the staged bytes stay for the next
-    /// call.
-    fn finish(&mut self, output: &mut [u8]) -> Result<DrainProgress, Error> {
-        if self.phase.is_finished() {
-            return Ok(DrainProgress::Done { written: 0 });
-        }
-
-        let mut written = 0;
-        if self.phase.is_open() {
-            if !self.at_boundary {
-                match self.convert(&[], output)? {
-                    BoundaryAwareProgress::OutputFilled { .. } => {
-                        return Ok(DrainProgress::OutputFilled);
-                    }
-                    BoundaryAwareProgress::InputConsumed { written: w }
-                    | BoundaryAwareProgress::Boundary { written: w, .. } => written = w,
-                }
-            }
-            match self.write_pending(&mut output[written..]) {
-                Ok(DrainProgress::Done { written: drained }) => written += drained,
-                Ok(DrainProgress::OutputFilled) => return Ok(DrainProgress::OutputFilled),
-                Err(e) => {
-                    return Err(Error {
-                        written: written + e.written,
-                        ..e
-                    });
-                }
-            }
-            self.end_inner_stream();
-        }
-
-        // After a successful end, there is no pending error, and the
-        // staged bytes are the final output.
-        match self.write_pending(&mut output[written..]) {
-            Ok(DrainProgress::Done { written: drained }) => {
-                self.phase.finish_done();
-                Ok(DrainProgress::Done {
-                    written: written + drained,
-                })
-            }
-            Ok(DrainProgress::OutputFilled) => Ok(DrainProgress::OutputFilled),
-            Err(e) => Err(Error {
-                written: written + e.written,
-                ..e
-            }),
-        }
-    }
-}
-
-impl<C: UnitAlignedInner, const P: usize, const S: usize> BoundaryAwareCodec
-    for UnitCodecBase<C, P, S>
-{
-    /// Convert `input` into `output`. The module documentation
-    /// describes the loop.
-    ///
-    /// After a boundary, a call reports `ContractViolation` with
-    /// [`Error::SUBCODE_AFTER_BOUNDARY`].
-    fn process_bounded(
-        &mut self,
-        input: &[u8],
-        output: &mut [u8],
-    ) -> Result<BoundaryAwareProgress, Error> {
-        self.phase.check_open()?;
-        if self.at_boundary {
-            return Err(error(
-                ErrorKind::ContractViolation,
-                Error::SUBCODE_AFTER_BOUNDARY,
-                0,
-                0,
-            ));
-        }
-        self.convert(input, output)
     }
 }
 
