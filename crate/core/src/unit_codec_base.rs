@@ -616,7 +616,7 @@ pub struct UnitCodecBase<C, const P: usize, const S: usize> {
     pending_error: Option<Error>,
 }
 
-/// How [`UnitCodecBase::convert_staged`] ended.
+/// How [`UnitCodecBase::slow_step`] ended.
 enum SlowStep {
     /// The staged input needs one more input byte.
     NeedMore,
@@ -713,17 +713,19 @@ impl<C: UnitAlignedInner, const P: usize, const S: usize> UnitCodecBase<C, P, S>
             //
             // Write the staged bytes, then report a pending error
             //
-            match self.write_staged(&mut output[out_pos..]) {
-                Ok(DrainProgress::Done { written }) => out_pos += written,
-                Ok(DrainProgress::OutputFilled) => {
-                    return Ok(Progress::OutputFilled { consumed: in_pos });
-                }
-                Err(e) => {
-                    return Err(Error {
-                        consumed: in_pos,
-                        written: out_pos + e.written,
-                        ..e
-                    });
+            if !self.out_staged.is_empty() || self.pending_error.is_some() {
+                match self.write_pending(&mut output[out_pos..]) {
+                    Ok(DrainProgress::Done { written }) => out_pos += written,
+                    Ok(DrainProgress::OutputFilled) => {
+                        return Ok(Progress::OutputFilled { consumed: in_pos });
+                    }
+                    Err(e) => {
+                        return Err(Error {
+                            consumed: in_pos,
+                            written: out_pos + e.written,
+                            ..e
+                        });
+                    }
                 }
             }
 
@@ -731,7 +733,7 @@ impl<C: UnitAlignedInner, const P: usize, const S: usize> UnitCodecBase<C, P, S>
             // Slow path: convert the staged input
             //
             if !self.in_staged.is_empty() {
-                match self.convert_staged() {
+                match self.slow_step() {
                     SlowStep::NeedMore => {
                         if self.in_staged.len() == P {
                             self.violation(SUBCODE_UNIT_TOO_LONG);
@@ -811,10 +813,10 @@ impl<C: UnitAlignedInner, const P: usize, const S: usize> UnitCodecBase<C, P, S>
     /// - `Failed`: an error is pending. For an error of the inner codec,
     ///   the bad bytes are removed from the staged input, and the
     ///   output from before the error is staged.
-    fn convert_staged(&mut self) -> SlowStep {
+    fn slow_step(&mut self) -> SlowStep {
         debug_assert!(
             self.out_staged.is_empty(),
-            "convert_staged: `out_staged` should be empty"
+            "slow_step: `out_staged` should be empty"
         );
         let staged_len = self.in_staged.len();
         let result = self
@@ -852,12 +854,12 @@ impl<C: UnitAlignedInner, const P: usize, const S: usize> UnitCodecBase<C, P, S>
     /// Write the staged bytes. Then report a pending error.
     pub fn flush(&mut self, output: &mut [u8]) -> Result<DrainProgress, Error> {
         self.phase.check_open()?;
-        self.write_staged(output)
+        self.write_pending(output)
     }
 
     /// Write the staged bytes into `output`. Then report a pending
     /// error, with 0 consumed bytes.
-    fn write_staged(&mut self, output: &mut [u8]) -> Result<DrainProgress, Error> {
+    fn write_pending(&mut self, output: &mut [u8]) -> Result<DrainProgress, Error> {
         let DrainProgress::Done { written } = self.out_staged.drain(output) else {
             return Ok(DrainProgress::OutputFilled);
         };
@@ -903,7 +905,7 @@ impl<C: UnitAlignedInner, const P: usize, const S: usize> UnitCodecBase<C, P, S>
 
         // After a successful end, there is no pending error, and the
         // staged bytes are the final output.
-        match self.write_staged(&mut output[written..]) {
+        match self.write_pending(&mut output[written..]) {
             Ok(DrainProgress::Done { written: drained }) => {
                 self.phase.finish_done();
                 Ok(DrainProgress::Done {
