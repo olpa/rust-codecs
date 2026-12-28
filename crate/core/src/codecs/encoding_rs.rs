@@ -48,7 +48,9 @@ use crate::unit_codec_base::error;
 use crate::unit_codec_base::{
     utf8_start, StagedProgress, StepProgress, UnitAlignedInner, UnitCodecBase, Utf8Start,
 };
-use crate::{Codec, DrainCodec, DrainProgress, Error, ErrorKind, Progress};
+use crate::{
+    BoundaryAwareCodecAsCodec, Codec, DrainCodec, DrainProgress, Error, ErrorKind, Progress,
+};
 
 // The adapters are codecs with atomic units. An input unit is the byte
 // sequence of one character. An output unit is the bytes that the
@@ -120,7 +122,7 @@ const STAGING_LEN: usize = 48;
 const MAX_UTF8_CHAR_LEN: usize = 4;
 
 /// The base of an adapter.
-type Base<C> = UnitCodecBase<C, MAX_UTF8_CHAR_LEN, STAGING_LEN>;
+type Base<C> = BoundaryAwareCodecAsCodec<UnitCodecBase<C, MAX_UTF8_CHAR_LEN, STAGING_LEN>>;
 
 /// The result of one call of an `encoding_rs` decoder or encoder.
 struct Coded {
@@ -204,7 +206,7 @@ impl UnitAlignedInner for ToUtf8Inner {
     fn step(&mut self, input: &[u8], output: &mut [u8]) -> Result<StepProgress, Error> {
         let coded = self.decode(input, output, false)?;
         let deferred = usize::from(coded.output_full && coded.read < input.len());
-        Ok(StepProgress {
+        Ok(StepProgress::Converted {
             consumed: coded.read,
             written: coded.written,
             deferred,
@@ -271,16 +273,16 @@ pub struct ToUtf8AsCodec(Base<ToUtf8Inner>);
 impl ToUtf8AsCodec {
     /// A decoder adapter for `inner`.
     pub fn new(inner: Decoder, mode: ErrorMode) -> Self {
-        Self(Base::new(ToUtf8Inner {
+        Self(Base::new(UnitCodecBase::new(ToUtf8Inner {
             decoder: inner,
             mode,
             had_replacements: false,
-        }))
+        })))
     }
 
     /// The inner decoder.
     pub fn get_ref(&self) -> &Decoder {
-        &self.0.get_ref().decoder
+        &self.0.get_ref().get_ref().decoder
     }
 
     // `ToUtf8AsCodec` and `FromUtf8AsCodec` have no `get_mut` method. Do
@@ -292,30 +294,30 @@ impl ToUtf8AsCodec {
     /// The inner decoder, by value. The adapter loses the output that it
     /// did not write yet.
     pub fn into_inner(self) -> Decoder {
-        self.0.into_inner().decoder
+        self.0.into_inner().into_inner().decoder
     }
 
     /// The encoding of the decoder. BOM sniffing can change it after
     /// the first bytes of input.
     pub fn encoding(&self) -> &'static Encoding {
-        self.0.get_ref().decoder.encoding()
+        self.0.get_ref().get_ref().decoder.encoding()
     }
 
     /// The error mode.
     pub fn mode(&self) -> ErrorMode {
-        self.0.get_ref().mode
+        self.0.get_ref().get_ref().mode
     }
 
     /// Whether the decoder wrote U+FFFD for malformed input. Only in
     /// [`ErrorMode::Replace`]. The value stays until
     /// [`clear_had_replacements`](Self::clear_had_replacements).
     pub fn had_replacements(&self) -> bool {
-        self.0.get_ref().had_replacements
+        self.0.get_ref().get_ref().had_replacements
     }
 
     /// Reset [`had_replacements`](Self::had_replacements) to `false`.
     pub fn clear_had_replacements(&mut self) {
-        self.0.get_mut().had_replacements = false;
+        self.0.get_mut().get_mut().had_replacements = false;
     }
 }
 
@@ -429,13 +431,13 @@ impl UnitAlignedInner for FromUtf8Inner {
                 } else {
                     0
                 };
-                Ok(StepProgress {
+                Ok(StepProgress::Converted {
                     consumed: coded.read,
                     written: coded.written,
                     deferred,
                 })
             }
-            Utf8Start::Incomplete => Ok(StepProgress {
+            Utf8Start::Incomplete => Ok(StepProgress::Converted {
                 consumed: 0,
                 written: 0,
                 deferred: input.len(),
@@ -523,17 +525,17 @@ pub struct FromUtf8AsCodec(Base<FromUtf8Inner>);
 impl FromUtf8AsCodec {
     /// An encoder adapter for `inner`.
     pub fn new(inner: Encoder, mode: ErrorMode) -> Self {
-        Self(Base::new(FromUtf8Inner {
+        Self(Base::new(UnitCodecBase::new(FromUtf8Inner {
             encoder: inner,
             mode,
             had_unmappables: false,
             unmappable: None,
-        }))
+        })))
     }
 
     /// The inner encoder.
     pub fn get_ref(&self) -> &Encoder {
-        &self.0.get_ref().encoder
+        &self.0.get_ref().get_ref().encoder
     }
 
     // Do not add `get_mut`. See the comment in `ToUtf8AsCodec`.
@@ -541,41 +543,41 @@ impl FromUtf8AsCodec {
     /// The inner encoder, by value. The adapter loses the output that it
     /// did not write yet, and a partial character.
     pub fn into_inner(self) -> Encoder {
-        self.0.into_inner().encoder
+        self.0.into_inner().into_inner().encoder
     }
 
     /// The encoding of the encoder.
     pub fn encoding(&self) -> &'static Encoding {
-        self.0.get_ref().encoder.encoding()
+        self.0.get_ref().get_ref().encoder.encoding()
     }
 
     /// The error mode.
     pub fn mode(&self) -> ErrorMode {
-        self.0.get_ref().mode
+        self.0.get_ref().get_ref().mode
     }
 
     /// Whether the encoder wrote a numeric character reference for an
     /// unmappable character. Only in [`ErrorMode::Replace`]. The value
     /// stays until [`clear_had_unmappables`](Self::clear_had_unmappables).
     pub fn had_unmappables(&self) -> bool {
-        self.0.get_ref().had_unmappables
+        self.0.get_ref().get_ref().had_unmappables
     }
 
     /// Reset [`had_unmappables`](Self::had_unmappables) to `false`.
     pub fn clear_had_unmappables(&mut self) {
-        self.0.get_mut().had_unmappables = false;
+        self.0.get_mut().get_mut().had_unmappables = false;
     }
 
     /// The character of the last unmappable error. Only in
     /// [`ErrorMode::Fatal`]. The value stays until the next unmappable
     /// error or [`clear_unmappable`](Self::clear_unmappable).
     pub fn unmappable(&self) -> Option<char> {
-        self.0.get_ref().unmappable
+        self.0.get_ref().get_ref().unmappable
     }
 
     /// Reset [`unmappable`](Self::unmappable) to `None`.
     pub fn clear_unmappable(&mut self) {
-        self.0.get_mut().unmappable = None;
+        self.0.get_mut().get_mut().unmappable = None;
     }
 }
 

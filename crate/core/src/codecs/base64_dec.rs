@@ -16,7 +16,9 @@ use base64::engine::Engine;
 
 use super::base64_shared::{ENCODED_GROUP, GROUP, SUBCODE_UNEXPECTED_END};
 use crate::unit_codec_base::{StagedProgress, StepProgress, UnitAlignedInner, UnitCodecBase};
-use crate::{Codec, DrainCodec, DrainProgress, Error, ErrorKind, Progress};
+use crate::{
+    BoundaryAwareCodecAsCodec, Codec, DrainCodec, DrainProgress, Error, ErrorKind, Progress,
+};
 
 /// The inner codec of [`Base64Dec`]: it decodes whole groups.
 #[derive(Clone)]
@@ -110,7 +112,7 @@ impl<E: Engine> UnitAlignedInner for Base64DecInner<E> {
                 written,
             });
         }
-        Ok(StepProgress {
+        Ok(StepProgress::Converted {
             consumed,
             written,
             deferred: (input.len() - consumed).min(ENCODED_GROUP),
@@ -168,7 +170,7 @@ impl<E: Engine> UnitAlignedInner for Base64DecInner<E> {
 /// padding behavior) it decodes with.
 #[derive(Clone)]
 pub struct Base64Dec<E: Engine = GeneralPurpose>(
-    UnitCodecBase<Base64DecInner<E>, ENCODED_GROUP, GROUP>,
+    BoundaryAwareCodecAsCodec<UnitCodecBase<Base64DecInner<E>, ENCODED_GROUP, GROUP>>,
 );
 
 /// It shows the engine's config and the number of pending bytes, but
@@ -178,11 +180,11 @@ where
     E::Config: core::fmt::Debug,
 {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        let inner = self.0.get_ref();
+        let inner = self.0.get_ref().get_ref();
         f.debug_struct("Base64Dec")
             .field("config", inner.engine.config())
-            .field("pending_input", &self.0.in_staged_len())
-            .field("pending_output", &self.0.out_staged_len())
+            .field("pending_input", &self.0.get_ref().in_staged_len())
+            .field("pending_output", &self.0.get_ref().out_staged_len())
             .field("done", &inner.done)
             .finish_non_exhaustive()
     }
@@ -195,10 +197,12 @@ impl<E: Engine> Base64Dec<E> {
     /// The decoder ignores ASCII whitespace. Do not use an alphabet
     /// that contains a space.
     pub fn with_engine(engine: E) -> Self {
-        Self(UnitCodecBase::new(Base64DecInner {
-            engine,
-            done: false,
-        }))
+        Self(BoundaryAwareCodecAsCodec::new(UnitCodecBase::new(
+            Base64DecInner {
+                engine,
+                done: false,
+            },
+        )))
     }
 }
 

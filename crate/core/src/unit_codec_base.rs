@@ -172,7 +172,7 @@
 //            +-- deferred --> staged input --> step_staged --> staging
 // ```
 //
-// `process` runs one loop. Each pass of the loop:
+// `process_bounded` runs one loop. Each pass of the loop:
 //
 // 1. Write the staged bytes. Then report a pending error.
 // 2. If there is staged input, call `step_staged`. If it needs more
@@ -181,14 +181,15 @@
 //
 // Thus `step` runs only when the staged input and the staging buffer
 // are empty. The loop ends when the input is consumed, when the output
-// is full, or on an error. The base never takes new input when the
-// output is full.
+// is full, at the end of the data, or on an error. The base never takes
+// new input when the output is full.
 //
 // `finish` has three steps.
 //
-// 1. Call `process` without input. It writes the staged bytes,
-//    reports a pending error, and calls `step_staged`. It stops when
-//    the staged input is empty, or when `step_staged` needs more bytes.
+// 1. Run the loop without input, unless the data has ended. It writes
+//    the staged bytes, reports a pending error, and calls
+//    `step_staged`. It stops when the staged input is empty, or when
+//    `step_staged` needs more bytes.
 // 2. Give the rest of the staged input to [`UnitAlignedInner::end`].
 //    It is an incomplete unit, or empty. The inner codec converts it,
 //    or fails. Then the inner codec writes its last bytes. They go
@@ -216,6 +217,27 @@
 // if they came from the current input. Thus the next call starts with
 // `41`, as without the split. Bytes from earlier calls stay in the
 // staged input.
+//
+// ## The end of the data
+//
+// A format can end its data inside the stream. For example, `"` ends
+// a JSON string, and the bytes after it belong to the caller. The
+// inner codec reports the end with `Boundary`, from `step` or from
+// `step_staged`. The base gives the staged bytes after the end back to
+// the caller, as after an error, and reports
+// [`BoundaryAwareProgress::Boundary`]. The staged output from before
+// the end waits for `finish`.
+//
+// The base can give back only the bytes of the current call. Thus the
+// staged input must not keep an end for a later call:
+//
+// - `step` does not defer bytes past an end that it can see.
+// - `step_staged` does not report `NeedMore` when it can see an end.
+// - When a call returns `OutputFilled`, the base gives back the staged
+//   bytes of this call. The next call gets them again as input.
+//
+// A codec without an end in its data wraps the base in
+// [`BoundaryAwareCodecAsCodec`](crate::BoundaryAwareCodecAsCodec).
 //
 // ## Example
 //
@@ -251,7 +273,9 @@
 // 0x101 to 0x1FF. The base reserves this range.
 
 use crate::step::FinishPhase;
-use crate::{DrainProgress, Error, ErrorKind, Progress};
+use crate::{
+    BoundaryAwareCodec, BoundaryAwareProgress, DrainCodec, DrainProgress, Error, ErrorKind,
+};
 
 // ----
 // Subcodes
@@ -265,6 +289,11 @@ pub const SUBCODE_NO_PROGRESS: usize = 0x101;
 /// defers more bytes than the buffer holds, or `step_staged` needs more
 /// bytes when the buffer is full.
 pub const SUBCODE_UNIT_TOO_LONG: usize = 0x105;
+/// `step_staged` reported a boundary, and bytes from an earlier call are
+/// after the end. The base cannot give them back to the caller. `step`
+/// deferred bytes past an end, or `step_staged` reported `NeedMore`
+/// for bytes with an end.
+pub const SUBCODE_DEFERRED_PAST_BOUNDARY: usize = 0x106;
 
 pub(crate) fn error(
     kind: ErrorKind,
@@ -392,17 +421,23 @@ impl<const N: usize> Staged<N> {
 
 /// How a call of [`UnitAlignedInner::step`] ended without an error.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct StepProgress {
-    /// The number of input bytes that the call converted.
-    pub consumed: usize,
-    /// The number of bytes that the call wrote into the output.
-    pub written: usize,
-    /// The length of the unit after `consumed` that the `step` call
-    /// could not convert. The slow path converts it.
-    ///
-    /// Not the count of the rest of `input`: the bytes after this unit
-    /// stay input for the next `step` call.
-    pub deferred: usize,
+pub enum StepProgress {
+    /// The call converted the first `consumed` bytes of the input, and
+    /// wrote `written` bytes.
+    Converted {
+        consumed: usize,
+        written: usize,
+        /// The length of the unit after `consumed` that the `step` call
+        /// could not convert. The slow path converts it.
+        ///
+        /// Not the count of the rest of `input`: the bytes after this
+        /// unit stay input for the next `step` call.
+        deferred: usize,
+    },
+    /// The data of the stream ends after the first `consumed` bytes of
+    /// the input. The call wrote `written` bytes. The bytes after
+    /// `consumed` are not part of the stream.
+    Boundary { consumed: usize, written: usize },
 }
 
 /// How a call of [`UnitAlignedInner::step_staged`] ended
@@ -415,6 +450,10 @@ pub enum StagedProgress {
     /// The call converted the first `consumed` bytes of the staged
     /// input, and wrote `written` bytes.
     Done { consumed: usize, written: usize },
+    /// The data of the stream ends after the first `consumed` bytes of
+    /// the staged input. The call wrote `written` bytes. The bytes after
+    /// `consumed` are not part of the stream.
+    Boundary { consumed: usize, written: usize },
 }
 
 impl StepProgress {
@@ -423,22 +462,36 @@ impl StepProgress {
     /// of the buffer of the staged input. Return the subcode of the
     /// contract violation.
     fn check(&self, input_len: usize, output_len: usize, max_deferred: usize) -> Result<(), usize> {
-        let honest = self.written <= output_len
-            && self
-                .consumed
-                .checked_add(self.deferred)
-                .is_some_and(|n| n <= input_len);
-        if !honest {
-            return Err(Error::SUBCODE_BYTE_COUNT_CLAIM);
+        match *self {
+            StepProgress::Converted {
+                consumed,
+                written,
+                deferred,
+            } => {
+                let honest = written <= output_len
+                    && consumed
+                        .checked_add(deferred)
+                        .is_some_and(|n| n <= input_len);
+                if !honest {
+                    return Err(Error::SUBCODE_BYTE_COUNT_CLAIM);
+                }
+                if consumed == 0 && written == 0 && deferred == 0 {
+                    return Err(SUBCODE_NO_PROGRESS);
+                }
+                // The base takes the deferred bytes only when the output
+                // has room.
+                if deferred > max_deferred && written < output_len {
+                    return Err(SUBCODE_UNIT_TOO_LONG);
+                }
+                Ok(())
+            }
+            StepProgress::Boundary { consumed, written } => {
+                if consumed > input_len || written > output_len {
+                    return Err(Error::SUBCODE_BYTE_COUNT_CLAIM);
+                }
+                Ok(())
+            }
         }
-        if self.consumed == 0 && self.written == 0 && self.deferred == 0 {
-            return Err(SUBCODE_NO_PROGRESS);
-        }
-        // The base takes the deferred bytes only when the output has room.
-        if self.deferred > max_deferred && self.written < output_len {
-            return Err(SUBCODE_UNIT_TOO_LONG);
-        }
-        Ok(())
     }
 }
 
@@ -458,6 +511,13 @@ impl StagedProgress {
                     Ok(())
                 }
             }
+            StagedProgress::Boundary { consumed, written } => {
+                if consumed > staged_len || written > output_len {
+                    Err(Error::SUBCODE_BYTE_COUNT_CLAIM)
+                } else {
+                    Ok(())
+                }
+            }
         }
     }
 }
@@ -467,7 +527,7 @@ impl StagedProgress {
 /// The inner codec does not need to accept any split. The base gives
 /// it the units that do not fit into the input or the output one at a
 /// time, and gives it the staging buffer for their output.
-/// [`UnitCodecBase`] makes it a [`Codec`](crate::Codec).
+/// [`UnitCodecBase`] makes it a [`BoundaryAwareCodec`].
 pub trait UnitAlignedInner {
     /// Convert whole units from `input` into `output`. This is the fast
     /// path.
@@ -495,6 +555,10 @@ pub trait UnitAlignedInner {
     ///   from before the error first. The counts of the error are
     ///   exact. As an alternative, defer the bad bytes, and
     ///   report them in `step_staged`.
+    /// - If the data of the stream ends in `input`, report
+    ///   [`StepProgress::Boundary`]. Do not defer bytes past an end
+    ///   that you can see: the base cannot give such bytes back to the
+    ///   caller after a later boundary.
     ///
     /// If `output` is full after the call, the base does not take the
     /// deferred bytes. The next call gives these bytes to `step` again.
@@ -513,6 +577,10 @@ pub trait UnitAlignedInner {
     ///   bytes, at least 1. The base keeps the rest, and calls again.
     ///   This is how you handle a unit that can be the start of a
     ///   longer unit.
+    /// - [`StagedProgress::Boundary`]: the data of the stream ends
+    ///   after the first `consumed` bytes. The base gives the rest back
+    ///   to the caller. Do not report `NeedMore` when you can see an
+    ///   end.
     /// - An [`Error`]: its `consumed` bytes are bad. The bytes after
     ///   them are not part of the error. Its `written` bytes are the
     ///   output from before the error.
@@ -578,13 +646,17 @@ pub fn utf8_start(bytes: &[u8], max: usize) -> Utf8Start<'_> {
 // ----
 
 /// The base of a codec with atomic units. It makes a codec of whole
-/// units into a codec that accepts any split.
+/// units into a [`BoundaryAwareCodec`] that accepts any split.
 ///
 /// - `C`: the inner codec.
 /// - `P`: the size of the buffer of the staged input. It must hold the
 ///   longest input unit.
 /// - `S`: the size of the staging buffer. It must hold the largest
 ///   output of one unit, and the output of [`UnitAlignedInner::end`].
+///
+/// A codec without an in-band end wraps the base in
+/// [`BoundaryAwareCodecAsCodec`](crate::BoundaryAwareCodecAsCodec) to
+/// become a [`Codec`](crate::Codec).
 ///
 /// # Invariants
 ///
@@ -594,6 +666,8 @@ pub fn utf8_start(bytes: &[u8], max: usize) -> Utf8Start<'_> {
 ///   staging buffer is empty.
 /// - After a call that reported `InputConsumed` or `Done`, the staging
 ///   buffer is empty.
+/// - At the start of a call, the staged input has only bytes that
+///   `step` deferred or that `step_staged` answered with `NeedMore`.
 /// - The phase becomes `Finishing` exactly when the inner codec has
 ///   ended its stream. After that, the base does not call the
 ///   inner codec again.
@@ -614,6 +688,9 @@ pub struct UnitCodecBase<C, const P: usize, const S: usize> {
     /// An error that waits for the staged bytes from before it. Its
     /// counts are not used: the call that reports it sets them.
     pending_error: Option<Error>,
+    /// The inner codec reported the end of the data. After it, the
+    /// base does not convert input.
+    at_boundary: bool,
 }
 
 /// How [`UnitCodecBase::slow_step`] ended.
@@ -622,6 +699,9 @@ enum SlowStep {
     NeedMore,
     /// A unit is converted into the staging buffer.
     Converted,
+    /// The data of the stream ends. The output before the end is
+    /// staged.
+    Boundary,
     /// An error is pending.
     Failed,
 }
@@ -636,6 +716,7 @@ impl<C: UnitAlignedInner, const P: usize, const S: usize> UnitCodecBase<C, P, S>
             out_staged: Staged::new(),
             phase: FinishPhase::Open,
             pending_error: None,
+            at_boundary: false,
         }
     }
 
@@ -684,6 +765,15 @@ impl<C: UnitAlignedInner, const P: usize, const S: usize> UnitCodecBase<C, P, S>
         self.pending_error = Some(e);
     }
 
+    /// Remove the last staged bytes that this call took from its input,
+    /// at most `staged_this_call`. Return their number. The call reports
+    /// them as not consumed.
+    fn give_back(&mut self, staged_this_call: usize) -> usize {
+        let back = staged_this_call.min(self.in_staged.len());
+        self.in_staged.drop_back(back);
+        back
+    }
+
     /// Convert `input` into `output`.
     ///
     /// The call runs a loop. Each pass of the loop:
@@ -696,13 +786,12 @@ impl<C: UnitAlignedInner, const P: usize, const S: usize> UnitCodecBase<C, P, S>
     ///    deferred bytes as staged input.
     ///
     /// The call ends when `output` is full, when all of `input` is
-    /// consumed, or on an error.
+    /// consumed, at the end of the data, or on an error.
     ///
     /// After the call, the base can keep bytes for the next calls: the
     /// staged input, and the staged bytes that did not fit into
     /// `output`.
-    pub fn process(&mut self, input: &[u8], output: &mut [u8]) -> Result<Progress, Error> {
-        self.phase.check_open()?;
+    fn convert(&mut self, input: &[u8], output: &mut [u8]) -> Result<BoundaryAwareProgress, Error> {
         let mut in_pos = 0;
         let mut out_pos = 0;
         // The slow path can take bytes from `input` that come after the
@@ -717,7 +806,13 @@ impl<C: UnitAlignedInner, const P: usize, const S: usize> UnitCodecBase<C, P, S>
                 match self.write_pending(&mut output[out_pos..]) {
                     Ok(DrainProgress::Done { written }) => out_pos += written,
                     Ok(DrainProgress::OutputFilled) => {
-                        return Ok(Progress::OutputFilled { consumed: in_pos });
+                        // The next call gets the staged bytes of this
+                        // call again as input. Thus the staged input
+                        // never keeps an end for a later call.
+                        let back = self.give_back(staged_this_call);
+                        return Ok(BoundaryAwareProgress::OutputFilled {
+                            consumed: in_pos - back,
+                        });
                     }
                     Err(e) => {
                         return Err(Error {
@@ -740,10 +835,13 @@ impl<C: UnitAlignedInner, const P: usize, const S: usize> UnitCodecBase<C, P, S>
                             continue;
                         }
                         if in_pos == input.len() {
-                            return Ok(Progress::InputConsumed { written: out_pos });
+                            return Ok(BoundaryAwareProgress::InputConsumed { written: out_pos });
                         }
                         if out_pos == output.len() {
-                            return Ok(Progress::OutputFilled { consumed: in_pos });
+                            let back = self.give_back(staged_this_call);
+                            return Ok(BoundaryAwareProgress::OutputFilled {
+                                consumed: in_pos - back,
+                            });
                         }
                         self.in_staged.push(input[in_pos]);
                         in_pos += 1;
@@ -752,6 +850,20 @@ impl<C: UnitAlignedInner, const P: usize, const S: usize> UnitCodecBase<C, P, S>
                     SlowStep::Converted => {
                         staged_this_call = staged_this_call.min(self.in_staged.len());
                     }
+                    SlowStep::Boundary => {
+                        // The bytes after the end go back to the caller.
+                        // Bytes from an earlier call cannot go back.
+                        if self.in_staged.len() > staged_this_call {
+                            self.violation(SUBCODE_DEFERRED_PAST_BOUNDARY);
+                            continue;
+                        }
+                        in_pos -= self.give_back(staged_this_call);
+                        self.at_boundary = true;
+                        return Ok(BoundaryAwareProgress::Boundary {
+                            consumed: in_pos,
+                            written: out_pos,
+                        });
+                    }
                     SlowStep::Failed => {
                         // The error is pending. The top of the loop
                         // reports it, after the staged output from
@@ -759,8 +871,7 @@ impl<C: UnitAlignedInner, const P: usize, const S: usize> UnitCodecBase<C, P, S>
                         //
                         // The bytes after the error that came from
                         // `input` go back to the caller.
-                        let back = staged_this_call.min(self.in_staged.len());
-                        self.in_staged.drop_back(back);
+                        let back = self.give_back(staged_this_call);
                         in_pos -= back;
                         staged_this_call -= back;
                     }
@@ -772,10 +883,10 @@ impl<C: UnitAlignedInner, const P: usize, const S: usize> UnitCodecBase<C, P, S>
             // Fast path: convert the input into the output
             //
             if in_pos == input.len() {
-                return Ok(Progress::InputConsumed { written: out_pos });
+                return Ok(BoundaryAwareProgress::InputConsumed { written: out_pos });
             }
             if out_pos == output.len() {
-                return Ok(Progress::OutputFilled { consumed: in_pos });
+                return Ok(BoundaryAwareProgress::OutputFilled { consumed: in_pos });
             }
             let rest = &input[in_pos..];
             let room = output.len() - out_pos;
@@ -785,15 +896,30 @@ impl<C: UnitAlignedInner, const P: usize, const S: usize> UnitCodecBase<C, P, S>
                         self.violation(subcode);
                         continue;
                     }
-                    in_pos += progress.consumed;
-                    out_pos += progress.written;
-                    // When `output` is full, do not take the deferred bytes. The
-                    // next call gives these bytes to `step` again.
-                    if progress.deferred > 0 && out_pos < output.len() {
-                        self.in_staged
-                            .copy_from(&input[in_pos..in_pos + progress.deferred]);
-                        in_pos += progress.deferred;
-                        staged_this_call = progress.deferred;
+                    match progress {
+                        StepProgress::Converted {
+                            consumed,
+                            written,
+                            deferred,
+                        } => {
+                            in_pos += consumed;
+                            out_pos += written;
+                            // When `output` is full, do not take the
+                            // deferred bytes. The next call gives these
+                            // bytes to `step` again.
+                            if deferred > 0 && out_pos < output.len() {
+                                self.in_staged.copy_from(&input[in_pos..in_pos + deferred]);
+                                in_pos += deferred;
+                                staged_this_call = deferred;
+                            }
+                        }
+                        StepProgress::Boundary { consumed, written } => {
+                            self.at_boundary = true;
+                            return Ok(BoundaryAwareProgress::Boundary {
+                                consumed: in_pos + consumed,
+                                written: out_pos + written,
+                            });
+                        }
                     }
                 }
                 Err(e) => match e.validated(rest.len(), room) {
@@ -818,8 +944,8 @@ impl<C: UnitAlignedInner, const P: usize, const S: usize> UnitCodecBase<C, P, S>
     /// The staging buffer must be empty.
     ///
     /// - `NeedMore`: nothing changes.
-    /// - `Converted`: the converted bytes are removed from the staged
-    ///   input, and the output is staged.
+    /// - `Converted` and `Boundary`: the converted bytes are removed from
+    ///   the staged input, and the output is staged.
     /// - `Failed`: an error is pending. For an error of the inner codec,
     ///   the bad bytes are removed from the staged input, and the
     ///   output from before the error is staged.
@@ -845,6 +971,11 @@ impl<C: UnitAlignedInner, const P: usize, const S: usize> UnitCodecBase<C, P, S>
                         self.out_staged.commit(written);
                         SlowStep::Converted
                     }
+                    StagedProgress::Boundary { consumed, written } => {
+                        self.in_staged.drop_front(consumed);
+                        self.out_staged.commit(written);
+                        SlowStep::Boundary
+                    }
                 }
             }
             Err(e) => {
@@ -861,12 +992,6 @@ impl<C: UnitAlignedInner, const P: usize, const S: usize> UnitCodecBase<C, P, S>
         }
     }
 
-    /// Write the staged bytes. Then report a pending error.
-    pub fn flush(&mut self, output: &mut [u8]) -> Result<DrainProgress, Error> {
-        self.phase.check_open()?;
-        self.write_pending(output)
-    }
-
     /// Write the staged bytes into `output`. Then report a pending
     /// error, with 0 consumed bytes.
     fn write_pending(&mut self, output: &mut [u8]) -> Result<DrainProgress, Error> {
@@ -881,53 +1006,6 @@ impl<C: UnitAlignedInner, const P: usize, const S: usize> UnitCodecBase<C, P, S>
             });
         }
         Ok(DrainProgress::Done { written })
-    }
-
-    /// End the stream.
-    ///
-    /// 1. Call `process` without input. It writes the staged bytes,
-    ///    reports a pending error, and converts the staged input until
-    ///    it is empty or the inner codec needs more bytes.
-    /// 2. End the stream of the inner codec into the staging buffer. An
-    ///    error becomes the pending error.
-    /// 3. Write the staged bytes. Then report a pending error.
-    ///
-    /// The phase becomes `Finishing` exactly when the inner codec has
-    /// ended its stream. Before that, step 1 or an error in step 2 can
-    /// end the call, and the base stays open, as after `flush`. After
-    /// that, `finish` only writes the staged bytes.
-    ///
-    /// When `output` becomes full, the staged bytes stay for the next
-    /// call.
-    pub fn finish(&mut self, output: &mut [u8]) -> Result<DrainProgress, Error> {
-        if self.phase.is_finished() {
-            return Ok(DrainProgress::Done { written: 0 });
-        }
-
-        let mut written = 0;
-        if self.phase.is_open() {
-            match self.process(&[], output)? {
-                Progress::OutputFilled { .. } => return Ok(DrainProgress::OutputFilled),
-                Progress::InputConsumed { written: w } => written = w,
-            }
-            self.end_inner_stream();
-        }
-
-        // After a successful end, there is no pending error, and the
-        // staged bytes are the final output.
-        match self.write_pending(&mut output[written..]) {
-            Ok(DrainProgress::Done { written: drained }) => {
-                self.phase.finish_done();
-                Ok(DrainProgress::Done {
-                    written: written + drained,
-                })
-            }
-            Ok(DrainProgress::OutputFilled) => Ok(DrainProgress::OutputFilled),
-            Err(e) => Err(Error {
-                written: written + e.written,
-                ..e
-            }),
-        }
     }
 
     /// Give the rest of the staged input to the inner codec, and end the
@@ -966,14 +1044,119 @@ impl<C: UnitAlignedInner, const P: usize, const S: usize> UnitCodecBase<C, P, S>
     }
 }
 
+impl<C: UnitAlignedInner, const P: usize, const S: usize> DrainCodec for UnitCodecBase<C, P, S> {
+    /// Write the staged bytes. Then report a pending error.
+    fn flush(&mut self, output: &mut [u8]) -> Result<DrainProgress, Error> {
+        self.phase.check_open()?;
+        self.write_pending(output)
+    }
+
+    /// End the stream.
+    ///
+    /// 1. Without a boundary: convert without input. This writes the
+    ///    staged bytes, reports a pending error, and converts the staged
+    ///    input until it is empty or the inner codec needs more bytes.
+    /// 2. Write the staged bytes. After a boundary, the output from
+    ///    before the end can still wait.
+    /// 3. End the stream of the inner codec into the staging buffer. An
+    ///    error becomes the pending error.
+    /// 4. Write the staged bytes. Then report a pending error.
+    ///
+    /// The phase becomes `Finishing` exactly when the inner codec has
+    /// ended its stream. Before that, steps 1 and 2 or an error in step
+    /// 3 can end the call, and the base stays open, as after `flush`.
+    /// After that, `finish` only writes the staged bytes.
+    ///
+    /// When `output` becomes full, the staged bytes stay for the next
+    /// call.
+    fn finish(&mut self, output: &mut [u8]) -> Result<DrainProgress, Error> {
+        if self.phase.is_finished() {
+            return Ok(DrainProgress::Done { written: 0 });
+        }
+
+        let mut written = 0;
+        if self.phase.is_open() {
+            if !self.at_boundary {
+                match self.convert(&[], output)? {
+                    BoundaryAwareProgress::OutputFilled { .. } => {
+                        return Ok(DrainProgress::OutputFilled);
+                    }
+                    BoundaryAwareProgress::InputConsumed { written: w }
+                    | BoundaryAwareProgress::Boundary { written: w, .. } => written = w,
+                }
+            }
+            match self.write_pending(&mut output[written..]) {
+                Ok(DrainProgress::Done { written: drained }) => written += drained,
+                Ok(DrainProgress::OutputFilled) => return Ok(DrainProgress::OutputFilled),
+                Err(e) => {
+                    return Err(Error {
+                        written: written + e.written,
+                        ..e
+                    });
+                }
+            }
+            self.end_inner_stream();
+        }
+
+        // After a successful end, there is no pending error, and the
+        // staged bytes are the final output.
+        match self.write_pending(&mut output[written..]) {
+            Ok(DrainProgress::Done { written: drained }) => {
+                self.phase.finish_done();
+                Ok(DrainProgress::Done {
+                    written: written + drained,
+                })
+            }
+            Ok(DrainProgress::OutputFilled) => Ok(DrainProgress::OutputFilled),
+            Err(e) => Err(Error {
+                written: written + e.written,
+                ..e
+            }),
+        }
+    }
+}
+
+impl<C: UnitAlignedInner, const P: usize, const S: usize> BoundaryAwareCodec
+    for UnitCodecBase<C, P, S>
+{
+    /// Convert `input` into `output`. The module documentation
+    /// describes the loop.
+    ///
+    /// After a boundary, a call reports `ContractViolation` with
+    /// [`Error::SUBCODE_AFTER_BOUNDARY`].
+    fn process_bounded(
+        &mut self,
+        input: &[u8],
+        output: &mut [u8],
+    ) -> Result<BoundaryAwareProgress, Error> {
+        self.phase.check_open()?;
+        if self.at_boundary {
+            return Err(error(
+                ErrorKind::ContractViolation,
+                Error::SUBCODE_AFTER_BOUNDARY,
+                0,
+                0,
+            ));
+        }
+        self.convert(input, output)
+    }
+}
+
+crate::forward_boundary_aware!(
+    [C: UnitAlignedInner, const P: usize, const S: usize] UnitCodecBase<C, P, S>
+);
+
 #[cfg(test)]
 mod tests {
     use super::{
         error, utf8_start, StagedProgress, StepProgress, UnitAlignedInner, UnitCodecBase,
-        Utf8Start, SUBCODE_NO_PROGRESS, SUBCODE_UNIT_TOO_LONG,
+        Utf8Start, SUBCODE_DEFERRED_PAST_BOUNDARY, SUBCODE_NO_PROGRESS, SUBCODE_UNIT_TOO_LONG,
     };
     use crate::test_support::{Collected, DotGroupEnc, DotGroupEncInner};
-    use crate::{Codec, DrainCodec, DrainProgress, Error, ErrorKind, Progress};
+    use crate::{
+        BoundaryAwareCodec, BoundaryAwareProgress, Codec, DrainCodec, DrainProgress, Error,
+        ErrorKind, Progress,
+    };
 
     /// How a [`FailingDotGroupEnc`] fails.
     #[derive(Clone, Copy)]
@@ -1058,19 +1241,26 @@ mod tests {
                     };
                     let start = pos / GROUP * GROUP;
                     let before = self.inner.step(&input[..start], output)?;
-                    if before.consumed < start {
+                    let StepProgress::Converted {
+                        consumed, written, ..
+                    } = before
+                    else {
+                        return Ok(before);
+                    };
+                    if consumed < start {
                         return Ok(before);
                     }
-                    let written = before.written;
                     match self.failure {
-                        Failure::InvalidAt(_) | Failure::InvalidGroupAt(_) => Ok(StepProgress {
-                            consumed: start,
-                            written,
-                            deferred: pos + 1 - start,
-                        }),
+                        Failure::InvalidAt(_) | Failure::InvalidGroupAt(_) => {
+                            Ok(StepProgress::Converted {
+                                consumed: start,
+                                written,
+                                deferred: pos + 1 - start,
+                            })
+                        }
                         // The group is not complete yet.
                         Failure::StepFailsAt(_) if input.len() - start < GROUP => {
-                            Ok(StepProgress {
+                            Ok(StepProgress::Converted {
                                 consumed: start,
                                 written,
                                 deferred: input.len() - start,
@@ -1082,7 +1272,7 @@ mod tests {
                             start + GROUP,
                             written,
                         )),
-                        Failure::WritesThenFailsAt(_) => Ok(StepProgress {
+                        Failure::WritesThenFailsAt(_) => Ok(StepProgress::Converted {
                             consumed: start,
                             written,
                             deferred: GROUP.min(input.len() - start),
@@ -1094,17 +1284,17 @@ mod tests {
                         | Failure::NeverComplete => unreachable!(),
                     }
                 }
-                Failure::Overclaims if input.len() >= GROUP => Ok(StepProgress {
+                Failure::Overclaims if input.len() >= GROUP => Ok(StepProgress::Converted {
                     consumed: 0,
                     written: output.len() + 1,
                     deferred: 0,
                 }),
-                Failure::StopsEarly if input.len() >= GROUP => Ok(StepProgress {
+                Failure::StopsEarly if input.len() >= GROUP => Ok(StepProgress::Converted {
                     consumed: 0,
                     written: 0,
                     deferred: 0,
                 }),
-                Failure::NeverComplete => Ok(StepProgress {
+                Failure::NeverComplete => Ok(StepProgress::Converted {
                     consumed: 0,
                     written: 0,
                     deferred: input.len(),
@@ -1138,7 +1328,9 @@ mod tests {
                         Failure::WritesThenFailsAt(_) => {
                             match self.inner.step_staged(staged, output)? {
                                 StagedProgress::Done { written, .. } => written,
-                                StagedProgress::NeedMore => unreachable!(),
+                                StagedProgress::NeedMore | StagedProgress::Boundary { .. } => {
+                                    unreachable!()
+                                }
                             }
                         }
                         Failure::StepFailsAt(_)
@@ -1199,6 +1391,7 @@ mod tests {
     /// - `HL` becomes `*`.
     /// - `H` without `L` after it becomes `?`.
     /// - `!` is invalid. `step` defers it.
+    /// - `.` ends the data. It is not consumed.
     /// - Other bytes stay the same.
     ///
     /// For example, with `W` = 2, `aHL` becomes `aa**`.
@@ -1212,24 +1405,34 @@ mod tests {
 
     type PairBase<const W: usize> = UnitCodecBase<PairEnc<W>, PAIR_LEN, W>;
 
+    /// The unit at the start of some bytes of [`PairEnc`].
+    enum PairUnit {
+        /// The length and the output byte of the unit.
+        Out(usize, u8),
+        /// More bytes can change the unit.
+        Incomplete,
+        /// The end of the data.
+        End,
+    }
+
     impl<const W: usize> PairEnc<W> {
         fn base() -> PairBase<W> {
             UnitCodecBase::new(PairEnc)
         }
 
         /// Classify the unit at the start of `bytes`. `bytes` is not
-        /// empty. Return the length and the output byte of the unit,
-        /// `None` if more bytes can change the unit, or an error.
-        fn classify(bytes: &[u8], at_end: bool) -> Result<Option<(usize, u8)>, Error> {
+        /// empty.
+        fn classify(bytes: &[u8], at_end: bool) -> Result<PairUnit, Error> {
             match bytes[0] {
                 b'!' => Err(error(ErrorKind::CorruptStream, PAIR_SUBCODE_INVALID, 1, 0)),
+                b'.' => Ok(PairUnit::End),
                 b'H' => match bytes.get(1) {
-                    Some(b'L') => Ok(Some((2, b'*'))),
-                    Some(_) => Ok(Some((1, b'?'))),
-                    None if at_end => Ok(Some((1, b'?'))),
-                    None => Ok(None),
+                    Some(b'L') => Ok(PairUnit::Out(2, b'*')),
+                    Some(_) => Ok(PairUnit::Out(1, b'?')),
+                    None if at_end => Ok(PairUnit::Out(1, b'?')),
+                    None => Ok(PairUnit::Incomplete),
                 },
-                other => Ok(Some((1, other))),
+                other => Ok(PairUnit::Out(1, other)),
             }
         }
     }
@@ -1239,13 +1442,13 @@ mod tests {
             let mut consumed = 0;
             let mut written = 0;
             while consumed < input.len() {
-                let defer = move |deferred| StepProgress {
+                let defer = move |deferred| StepProgress::Converted {
                     consumed,
                     written,
                     deferred,
                 };
                 match Self::classify(&input[consumed..], false) {
-                    Ok(Some((len, out))) => {
+                    Ok(PairUnit::Out(len, out)) => {
                         if output.len() - written < W {
                             return Ok(defer(len));
                         }
@@ -1253,31 +1456,44 @@ mod tests {
                         consumed += len;
                         written += W;
                     }
-                    Ok(None) => return Ok(defer(input.len() - consumed)),
+                    Ok(PairUnit::Incomplete) => return Ok(defer(input.len() - consumed)),
+                    Ok(PairUnit::End) => return Ok(StepProgress::Boundary { consumed, written }),
                     Err(_) => return Ok(defer(1)),
                 }
             }
-            Ok(StepProgress {
+            Ok(StepProgress::Converted {
                 consumed,
                 written,
                 deferred: 0,
             })
         }
 
+        /// Convert one unit. If `.` follows it, report the unit and the
+        /// end in one result.
         fn step_staged(
             &mut self,
             staged: &[u8],
             output: &mut [u8],
         ) -> Result<StagedProgress, Error> {
             match Self::classify(staged, false)? {
-                Some((consumed, out)) => {
+                PairUnit::Out(consumed, out) => {
                     output[..W].fill(out);
+                    if staged.get(consumed) == Some(&b'.') {
+                        return Ok(StagedProgress::Boundary {
+                            consumed,
+                            written: W,
+                        });
+                    }
                     Ok(StagedProgress::Done {
                         consumed,
                         written: W,
                     })
                 }
-                None => Ok(StagedProgress::NeedMore),
+                PairUnit::Incomplete => Ok(StagedProgress::NeedMore),
+                PairUnit::End => Ok(StagedProgress::Boundary {
+                    consumed: 0,
+                    written: 0,
+                }),
             }
         }
 
@@ -1290,6 +1506,39 @@ mod tests {
             assert_eq!(partial, b"H", "`end` must get only a lone `H`");
             output[..W].fill(b'?');
             Ok(W)
+        }
+    }
+
+    /// An inner codec that breaks the rule for boundaries. `step` defers
+    /// up to 2 bytes. `step_staged` needs 2 bytes, and then reports the
+    /// end before them.
+    struct LateEnd;
+
+    impl UnitAlignedInner for LateEnd {
+        fn step(&mut self, input: &[u8], _output: &mut [u8]) -> Result<StepProgress, Error> {
+            Ok(StepProgress::Converted {
+                consumed: 0,
+                written: 0,
+                deferred: input.len().min(2),
+            })
+        }
+
+        fn step_staged(
+            &mut self,
+            staged: &[u8],
+            _output: &mut [u8],
+        ) -> Result<StagedProgress, Error> {
+            if staged.len() < 2 {
+                return Ok(StagedProgress::NeedMore);
+            }
+            Ok(StagedProgress::Boundary {
+                consumed: 0,
+                written: 0,
+            })
+        }
+
+        fn end(&mut self, _partial: &[u8], _output: &mut [u8]) -> Result<usize, Error> {
+            Ok(0)
         }
     }
 
@@ -1330,7 +1579,7 @@ mod tests {
             for (consumed, c) in text.char_indices() {
                 let len = c.len_utf8();
                 if output.len() - written < len + 1 {
-                    return StepProgress {
+                    return StepProgress::Converted {
                         consumed,
                         written,
                         deferred: len,
@@ -1340,7 +1589,7 @@ mod tests {
                 output[written + len] = b'.';
                 written += len + 1;
             }
-            StepProgress {
+            StepProgress::Converted {
                 consumed: text.len(),
                 written,
                 deferred: 0,
@@ -1352,7 +1601,7 @@ mod tests {
         fn step(&mut self, input: &[u8], output: &mut [u8]) -> Result<StepProgress, Error> {
             match utf8_start(input, output.len()) {
                 Utf8Start::Text(text) => Ok(Self::convert(text, output)),
-                Utf8Start::Incomplete => Ok(StepProgress {
+                Utf8Start::Incomplete => Ok(StepProgress::Converted {
                     consumed: 0,
                     written: 0,
                     deferred: input.len(),
@@ -1369,11 +1618,13 @@ mod tests {
             match utf8_start(staged, MAX_CHAR_LEN) {
                 Utf8Start::Text(text) => {
                     let first = text.chars().next().map_or(0, char::len_utf8);
-                    let progress = Self::convert(&text[..first], output);
-                    Ok(StagedProgress::Done {
-                        consumed: progress.consumed,
-                        written: progress.written,
-                    })
+                    let StepProgress::Converted {
+                        consumed, written, ..
+                    } = Self::convert(&text[..first], output)
+                    else {
+                        unreachable!()
+                    };
+                    Ok(StagedProgress::Done { consumed, written })
                 }
                 Utf8Start::Incomplete => Ok(StagedProgress::NeedMore),
                 Utf8Start::Invalid(n) => Err(Self::invalid(n)),
@@ -1388,10 +1639,12 @@ mod tests {
 
     /// Convert `input` with `base`. Give the input in chunks of
     /// `in_chunk` bytes, and an output of `out_chunk` bytes to each
-    /// call. After an error, continue after the consumed bytes.
+    /// call. After an error, continue after the consumed bytes. After a
+    /// boundary, stop giving input, and finish.
     ///
     /// Return the output and the errors. Each error is two bytes: the
-    /// position of the error in `input`, and the subcode. Positions
+    /// position of the error in `input`, and the subcode. A boundary is
+    /// recorded as an error with the subcode [`BOUNDARY`]. Positions
     /// and subcodes must be below 256.
     fn convert_split<C: UnitAlignedInner, const P: usize, const S: usize>(
         mut base: UnitCodecBase<C, P, S>,
@@ -1408,15 +1661,21 @@ mod tests {
         let mut out = [0u8; 16];
         let out = &mut out[..out_chunk];
         let mut offset = 0;
-        for chunk in input.chunks(in_chunk) {
+        'input: for chunk in input.chunks(in_chunk) {
             let mut pos = 0;
             loop {
-                match base.process(&chunk[pos..], out) {
-                    Ok(Progress::InputConsumed { written }) => {
+                match base.process_bounded(&chunk[pos..], out) {
+                    Ok(BoundaryAwareProgress::InputConsumed { written }) => {
                         collected.extend_from_slice(&out[..written]);
                         break;
                     }
-                    Ok(Progress::OutputFilled { consumed }) => {
+                    Ok(BoundaryAwareProgress::Boundary { consumed, written }) => {
+                        collected.extend_from_slice(&out[..written]);
+                        let position = offset + pos + consumed;
+                        errors.extend_from_slice(&[position as u8, BOUNDARY as u8]);
+                        break 'input;
+                    }
+                    Ok(BoundaryAwareProgress::OutputFilled { consumed }) => {
                         collected.extend_from_slice(out);
                         pos += consumed;
                     }
@@ -1448,6 +1707,9 @@ mod tests {
     /// `expected_errors` for each split. Each error is a position in
     /// `input` and a subcode. `new_base` makes a new base for each
     /// split.
+    /// The subcode that [`convert_split`] records for a boundary.
+    const BOUNDARY: usize = 0xFF;
+
     fn check_any_split<C: UnitAlignedInner, const P: usize, const S: usize>(
         new_base: impl Fn() -> UnitCodecBase<C, P, S>,
         input: &[u8],
@@ -1567,22 +1829,119 @@ mod tests {
     }
 
     #[test]
-    fn finish_converts_the_staged_input_before_the_end() {
+    fn output_filled_gives_back_the_staged_input_of_the_call() {
         // "HX" is a lone "H", then "X". The 1-byte output takes only
-        // "?" of "??", so "X" stays as staged input. `finish` must
-        // convert "X" itself, and give `end` only what is left.
+        // "?" of "??". "X" goes back to the caller: the call does not
+        // consume it.
         let mut base = PairEnc::<2>::base();
         let mut out = [0u8; 8];
-        let progress = base.process(b"H", &mut out).unwrap();
-        assert_eq!(progress, Progress::InputConsumed { written: 0 });
-        let progress = base.process(b"X", &mut out[..1]).unwrap();
-        assert_eq!(progress, Progress::OutputFilled { consumed: 1 });
+        let progress = base.process_bounded(b"H", &mut out).unwrap();
+        assert_eq!(
+            progress,
+            BoundaryAwareProgress::InputConsumed { written: 0 }
+        );
+        let progress = base.process_bounded(b"X", &mut out[..1]).unwrap();
+        assert_eq!(
+            progress,
+            BoundaryAwareProgress::OutputFilled { consumed: 0 }
+        );
         assert_eq!(&out[..1], b"?");
-        assert_eq!(base.in_staged_len(), 1);
+        assert_eq!(base.in_staged_len(), 0);
 
-        let progress = base.finish(&mut out).unwrap();
-        assert_eq!(progress, DrainProgress::Done { written: 3 });
+        let progress = base.process_bounded(b"X", &mut out).unwrap();
+        assert_eq!(
+            progress,
+            BoundaryAwareProgress::InputConsumed { written: 3 }
+        );
         assert_eq!(&out[..3], b"?XX");
+    }
+
+    // ----
+    // Boundary
+    // ----
+
+    #[test]
+    fn boundaries_do_not_depend_on_the_splits() {
+        // "." ends the data. The bytes after it are not consumed.
+        check_any_split(PairEnc::<1>::base, b"aH.x", b"a?", &[(2, BOUNDARY)]);
+        check_any_split(PairEnc::<1>::base, b"aHL.HL", b"a*", &[(3, BOUNDARY)]);
+        check_any_split(PairEnc::<1>::base, b"H.", b"?", &[(1, BOUNDARY)]);
+        check_any_split(PairEnc::<1>::base, b".a", b"", &[(0, BOUNDARY)]);
+        check_any_split(PairEnc::<2>::base, b"aH.x", b"aa??", &[(2, BOUNDARY)]);
+        check_any_split(PairEnc::<2>::base, b"aHL.HL", b"aa**", &[(3, BOUNDARY)]);
+    }
+
+    #[test]
+    fn boundary_from_the_slow_path_leaves_the_staged_output_for_finish() {
+        // "H" waits for the next byte. "." makes it a lone "H", and ends
+        // the data. "." goes back to the caller. The output "??" waits
+        // for `finish`.
+        let mut base = PairEnc::<2>::base();
+        let mut out = [0u8; 8];
+        let progress = base.process_bounded(b"H", &mut out).unwrap();
+        assert_eq!(
+            progress,
+            BoundaryAwareProgress::InputConsumed { written: 0 }
+        );
+        let progress = base.process_bounded(b".x", &mut out).unwrap();
+        assert_eq!(
+            progress,
+            BoundaryAwareProgress::Boundary {
+                consumed: 0,
+                written: 0
+            }
+        );
+        assert_eq!(base.in_staged_len(), 0);
+        assert_eq!(base.out_staged_len(), 2);
+
+        assert_eq!(base.finish(&mut out[..1]), Ok(DrainProgress::OutputFilled));
+        assert_eq!(&out[..1], b"?");
+        assert_eq!(
+            base.finish(&mut out),
+            Ok(DrainProgress::Done { written: 1 })
+        );
+        assert_eq!(&out[..1], b"?");
+    }
+
+    #[test]
+    fn process_after_a_boundary_is_a_violation() {
+        let mut base = PairEnc::<1>::base();
+        let mut out = [0u8; 8];
+        let progress = base.process_bounded(b"a.b", &mut out).unwrap();
+        assert_eq!(
+            progress,
+            BoundaryAwareProgress::Boundary {
+                consumed: 1,
+                written: 1
+            }
+        );
+        assert_eq!(
+            base.process_bounded(b".b", &mut out),
+            Err(violation(Error::SUBCODE_AFTER_BOUNDARY, 0))
+        );
+        assert_eq!(base.flush(&mut out), Ok(DrainProgress::Done { written: 0 }));
+        assert_eq!(
+            base.finish(&mut out),
+            Ok(DrainProgress::Done { written: 0 })
+        );
+    }
+
+    #[test]
+    fn rejects_bytes_deferred_past_a_boundary() {
+        // "a" is staged by the first call. The end comes before it, but
+        // the base cannot give "a" back.
+        let mut base = UnitCodecBase::<LateEnd, 2, 1>::new(LateEnd);
+        let mut out = [0u8; 8];
+        let progress = base.process_bounded(b"a", &mut out).unwrap();
+        assert_eq!(
+            progress,
+            BoundaryAwareProgress::InputConsumed { written: 0 }
+        );
+        assert_eq!(
+            base.process_bounded(b"b", &mut out),
+            Err(violation(SUBCODE_DEFERRED_PAST_BOUNDARY, 1))
+        );
+        assert_eq!(base.in_staged_len(), 0);
     }
 
     // ----
@@ -1667,12 +2026,18 @@ mod tests {
                 written,
             )
         };
-        assert_eq!(base.process(b"abcd!efg", &mut out), Err(invalid(4, 4)));
+        assert_eq!(
+            base.process_bounded(b"abcd!efg", &mut out),
+            Err(invalid(4, 4))
+        );
         assert_eq!(&out[..4], b"abc.");
-        assert_eq!(base.process(b"!efg", &mut out), Err(invalid(1, 0)));
+        assert_eq!(base.process_bounded(b"!efg", &mut out), Err(invalid(1, 0)));
 
-        let progress = base.process(b"efg", &mut out).unwrap();
-        assert_eq!(progress, Progress::InputConsumed { written: 4 });
+        let progress = base.process_bounded(b"efg", &mut out).unwrap();
+        assert_eq!(
+            progress,
+            BoundaryAwareProgress::InputConsumed { written: 4 }
+        );
         assert_eq!(&out[..4], b"efg.");
     }
 
@@ -1692,11 +2057,14 @@ mod tests {
                 0,
             )
         };
-        let progress = base.process(b"ab", &mut out).unwrap();
-        assert_eq!(progress, Progress::InputConsumed { written: 0 });
-        assert_eq!(base.process(b"!cd", &mut out), Err(invalid(0)));
+        let progress = base.process_bounded(b"ab", &mut out).unwrap();
+        assert_eq!(
+            progress,
+            BoundaryAwareProgress::InputConsumed { written: 0 }
+        );
+        assert_eq!(base.process_bounded(b"!cd", &mut out), Err(invalid(0)));
         assert_eq!(base.in_staged_len(), 0);
-        assert_eq!(base.process(b"!cd", &mut out), Err(invalid(1)));
+        assert_eq!(base.process_bounded(b"!cd", &mut out), Err(invalid(1)));
         assert_eq!(base.in_staged_len(), 0);
     }
 
@@ -1706,10 +2074,13 @@ mod tests {
         // The partial unit is dropped, and "!" is consumed.
         let mut base = FailingDotGroupEnc::base(Failure::InvalidGroupAt(b'!'));
         let mut out = [0u8; 8];
-        let progress = base.process(b"ab", &mut out).unwrap();
-        assert_eq!(progress, Progress::InputConsumed { written: 0 });
+        let progress = base.process_bounded(b"ab", &mut out).unwrap();
         assert_eq!(
-            base.process(b"!cd", &mut out),
+            progress,
+            BoundaryAwareProgress::InputConsumed { written: 0 }
+        );
+        assert_eq!(
+            base.process_bounded(b"!cd", &mut out),
             Err(error(
                 ErrorKind::CorruptStream,
                 FailingDotGroupEnc::SUBCODE_INVALID,
@@ -1720,8 +2091,11 @@ mod tests {
         assert_eq!(base.in_staged_len(), 0);
 
         // The next call starts after "!".
-        let progress = base.process(b"cd", &mut out).unwrap();
-        assert_eq!(progress, Progress::InputConsumed { written: 0 });
+        let progress = base.process_bounded(b"cd", &mut out).unwrap();
+        assert_eq!(
+            progress,
+            BoundaryAwareProgress::InputConsumed { written: 0 }
+        );
         assert_eq!(base.in_staged_len(), 2);
         let progress = base.finish(&mut out).unwrap();
         assert_eq!(progress, DrainProgress::Done { written: 5 });
@@ -1735,7 +2109,7 @@ mod tests {
         let mut base = FailingDotGroupEnc::base(Failure::StepFailsAt(b'#'));
         let mut out = [0u8; 8];
         assert_eq!(
-            base.process(b"abcde#gh", &mut out),
+            base.process_bounded(b"abcde#gh", &mut out),
             Err(error(
                 ErrorKind::CorruptStream,
                 FailingDotGroupEnc::SUBCODE_STEP,
@@ -1745,8 +2119,11 @@ mod tests {
         );
         assert_eq!(&out[..4], b"abc.");
 
-        let progress = base.process(b"gh", &mut out).unwrap();
-        assert_eq!(progress, Progress::InputConsumed { written: 0 });
+        let progress = base.process_bounded(b"gh", &mut out).unwrap();
+        assert_eq!(
+            progress,
+            BoundaryAwareProgress::InputConsumed { written: 0 }
+        );
         assert_eq!(
             base.finish(&mut out),
             Ok(DrainProgress::Done { written: 5 })
@@ -1760,10 +2137,13 @@ mod tests {
         // second call. The error counts only "#" as consumed.
         let mut base = FailingDotGroupEnc::base(Failure::StepFailsAt(b'#'));
         let mut out = [0u8; 8];
-        let progress = base.process(b"ab", &mut out).unwrap();
-        assert_eq!(progress, Progress::InputConsumed { written: 0 });
+        let progress = base.process_bounded(b"ab", &mut out).unwrap();
         assert_eq!(
-            base.process(b"#cd", &mut out),
+            progress,
+            BoundaryAwareProgress::InputConsumed { written: 0 }
+        );
+        assert_eq!(
+            base.process_bounded(b"#cd", &mut out),
             Err(error(
                 ErrorKind::CorruptStream,
                 FailingDotGroupEnc::SUBCODE_STEP,
@@ -1780,8 +2160,11 @@ mod tests {
         // fails. Only "a" fits into the 1-byte output.
         let mut base = FailingDotGroupEnc::base(Failure::WritesThenFailsAt(b'#'));
         let mut out = [0u8; 1];
-        let progress = base.process(b"a#c", &mut out).unwrap();
-        assert_eq!(progress, Progress::OutputFilled { consumed: 3 });
+        let progress = base.process_bounded(b"a#c", &mut out).unwrap();
+        assert_eq!(
+            progress,
+            BoundaryAwareProgress::OutputFilled { consumed: 3 }
+        );
         assert_eq!(out[0], b'a');
         base
     }
@@ -1799,7 +2182,7 @@ mod tests {
     fn process_reports_a_pending_error_after_the_staged_bytes() {
         let mut base = base_with_a_pending_error();
         let mut out = [0u8; 8];
-        assert_eq!(base.process(&[], &mut out), Err(PENDING));
+        assert_eq!(base.process_bounded(&[], &mut out), Err(PENDING));
         assert_eq!(&out[..3], b"#c.");
     }
 
@@ -1832,8 +2215,11 @@ mod tests {
         // partial unit, and ends the stream.
         let mut base = FailingDotGroupEnc::base(Failure::EndFailsOnPartial);
         let mut out = [0u8; 8];
-        let progress = base.process(b"abcd", &mut out).unwrap();
-        assert_eq!(progress, Progress::InputConsumed { written: 4 });
+        let progress = base.process_bounded(b"abcd", &mut out).unwrap();
+        assert_eq!(
+            progress,
+            BoundaryAwareProgress::InputConsumed { written: 4 }
+        );
         assert_eq!(
             base.finish(&mut out),
             Err(error(
@@ -1864,18 +2250,18 @@ mod tests {
 
         let mut base = FailingDotGroupEnc::base(Failure::Overclaims);
         assert_eq!(
-            base.process(b"abc", &mut out),
+            base.process_bounded(b"abc", &mut out),
             Err(violation(Error::SUBCODE_BYTE_COUNT_CLAIM, 0))
         );
 
         // In a completed partial unit.
         let mut base = FailingDotGroupEnc::base(Failure::Overclaims);
         assert_eq!(
-            base.process(b"ab", &mut out),
-            Ok(Progress::InputConsumed { written: 0 })
+            base.process_bounded(b"ab", &mut out),
+            Ok(BoundaryAwareProgress::InputConsumed { written: 0 })
         );
         assert_eq!(
-            base.process(b"c", &mut out),
+            base.process_bounded(b"c", &mut out),
             Err(violation(Error::SUBCODE_BYTE_COUNT_CLAIM, 1))
         );
         assert_eq!(base.in_staged_len(), 0);
@@ -1887,18 +2273,18 @@ mod tests {
 
         let mut base = FailingDotGroupEnc::base(Failure::StopsEarly);
         assert_eq!(
-            base.process(b"abc", &mut out),
+            base.process_bounded(b"abc", &mut out),
             Err(violation(SUBCODE_NO_PROGRESS, 0))
         );
 
         // In a completed partial unit.
         let mut base = FailingDotGroupEnc::base(Failure::StopsEarly);
         assert_eq!(
-            base.process(b"ab", &mut out),
-            Ok(Progress::InputConsumed { written: 0 })
+            base.process_bounded(b"ab", &mut out),
+            Ok(BoundaryAwareProgress::InputConsumed { written: 0 })
         );
         assert_eq!(
-            base.process(b"c", &mut out),
+            base.process_bounded(b"c", &mut out),
             Err(violation(SUBCODE_NO_PROGRESS, 1))
         );
     }
@@ -1920,25 +2306,25 @@ mod tests {
         // The deferred bytes do not fit into the buffer of the staged input.
         let mut base = FailingDotGroupEnc::base(Failure::NeverComplete);
         assert_eq!(
-            base.process(b"abcd", &mut out),
+            base.process_bounded(b"abcd", &mut out),
             Err(violation(SUBCODE_UNIT_TOO_LONG, 0))
         );
 
         // The deferred bytes fill the buffer, and the inner codec needs more.
         let mut base = FailingDotGroupEnc::base(Failure::NeverComplete);
         assert_eq!(
-            base.process(b"abc", &mut out),
+            base.process_bounded(b"abc", &mut out),
             Err(violation(SUBCODE_UNIT_TOO_LONG, 3))
         );
 
         // While the base completes a partial unit.
         let mut base = FailingDotGroupEnc::base(Failure::NeverComplete);
         assert_eq!(
-            base.process(b"ab", &mut out),
-            Ok(Progress::InputConsumed { written: 0 })
+            base.process_bounded(b"ab", &mut out),
+            Ok(BoundaryAwareProgress::InputConsumed { written: 0 })
         );
         assert_eq!(
-            base.process(b"cd", &mut out),
+            base.process_bounded(b"cd", &mut out),
             Err(violation(SUBCODE_UNIT_TOO_LONG, 1))
         );
         assert_eq!(base.in_staged_len(), 0);
@@ -1979,7 +2365,7 @@ mod tests {
         let mut base = DotCharEnc::base();
         let mut out = [0u8; 8];
         assert_eq!(
-            base.process(b"a\xFFb", &mut out),
+            base.process_bounded(b"a\xFFb", &mut out),
             Err(Error {
                 written: 2,
                 ..DotCharEnc::invalid(2)
@@ -1987,8 +2373,8 @@ mod tests {
         );
         assert_eq!(&out[..2], b"a.");
         assert_eq!(
-            base.process(b"b", &mut out),
-            Ok(Progress::InputConsumed { written: 2 })
+            base.process_bounded(b"b", &mut out),
+            Ok(BoundaryAwareProgress::InputConsumed { written: 2 })
         );
         assert_eq!(&out[..2], b"b.");
     }
@@ -2001,14 +2387,17 @@ mod tests {
         let mut base = DotCharEnc::base();
         let mut out = [0u8; 8];
         assert_eq!(
-            base.process(b"\xC3", &mut out),
-            Ok(Progress::InputConsumed { written: 0 })
+            base.process_bounded(b"\xC3", &mut out),
+            Ok(BoundaryAwareProgress::InputConsumed { written: 0 })
         );
-        assert_eq!(base.process(b"x", &mut out), Err(DotCharEnc::invalid(0)));
+        assert_eq!(
+            base.process_bounded(b"x", &mut out),
+            Err(DotCharEnc::invalid(0))
+        );
         assert_eq!(base.in_staged_len(), 0);
         assert_eq!(
-            base.process(b"x", &mut out),
-            Ok(Progress::InputConsumed { written: 2 })
+            base.process_bounded(b"x", &mut out),
+            Ok(BoundaryAwareProgress::InputConsumed { written: 2 })
         );
         assert_eq!(&out[..2], b"x.");
     }

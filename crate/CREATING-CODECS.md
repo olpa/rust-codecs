@@ -89,7 +89,7 @@ unit: a staging buffer of 3 bytes on the input side, and one of 4
 bytes on the output side (`UnitCodecBase` in
 `core/src/unit_codec_base.rs`).
 
-`UnitCodecBase::process` uses them in a fixed order:
+`UnitCodecBase::process_bounded` uses them in a fixed order:
 
 1. drain whatever the output staging buffer already holds into
    `output`

@@ -12,7 +12,9 @@ use base64::engine::Engine;
 
 use super::base64_shared::{ENCODED_GROUP, GROUP, SUBCODE_INTERNAL_BUFFER};
 use crate::unit_codec_base::{StagedProgress, StepProgress, UnitAlignedInner, UnitCodecBase};
-use crate::{Codec, DrainCodec, DrainProgress, Error, ErrorKind, Progress};
+use crate::{
+    BoundaryAwareCodecAsCodec, Codec, DrainCodec, DrainProgress, Error, ErrorKind, Progress,
+};
 
 /// The inner codec of [`Base64Enc`]: it encodes whole groups.
 #[derive(Clone)]
@@ -40,7 +42,7 @@ impl<E: Engine> UnitAlignedInner for Base64EncInner<E> {
         let groups = (input.len() / GROUP).min(output.len() / ENCODED_GROUP);
         let consumed = groups * GROUP;
         let written = self.encode(&input[..consumed], &mut output[..groups * ENCODED_GROUP])?;
-        Ok(StepProgress {
+        Ok(StepProgress::Converted {
             consumed,
             written,
             deferred: (input.len() - consumed).min(GROUP),
@@ -69,7 +71,7 @@ impl<E: Engine> UnitAlignedInner for Base64EncInner<E> {
 /// padding behavior) it encodes with.
 #[derive(Clone)]
 pub struct Base64Enc<E: Engine = GeneralPurpose>(
-    UnitCodecBase<Base64EncInner<E>, GROUP, ENCODED_GROUP>,
+    BoundaryAwareCodecAsCodec<UnitCodecBase<Base64EncInner<E>, GROUP, ENCODED_GROUP>>,
 );
 
 /// It shows the engine's config and the number of pending bytes, but
@@ -80,9 +82,9 @@ where
 {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("Base64Enc")
-            .field("config", self.0.get_ref().engine.config())
-            .field("pending_input", &self.0.in_staged_len())
-            .field("pending_output", &self.0.out_staged_len())
+            .field("config", self.0.get_ref().get_ref().engine.config())
+            .field("pending_input", &self.0.get_ref().in_staged_len())
+            .field("pending_output", &self.0.get_ref().out_staged_len())
             .finish_non_exhaustive()
     }
 }
@@ -91,7 +93,9 @@ impl<E: Engine> Base64Enc<E> {
     /// Build a [`Base64Enc`] that encodes with a caller-supplied `Engine`
     /// (e.g. `base64::engine::general_purpose::URL_SAFE_NO_PAD`).
     pub fn with_engine(engine: E) -> Self {
-        Self(UnitCodecBase::new(Base64EncInner { engine }))
+        Self(BoundaryAwareCodecAsCodec::new(UnitCodecBase::new(
+            Base64EncInner { engine },
+        )))
     }
 }
 

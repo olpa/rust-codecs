@@ -4,8 +4,8 @@ use core::fmt::Debug;
 
 use crate::unit_codec_base::{StagedProgress, StepProgress, UnitAlignedInner, UnitCodecBase};
 use crate::{
-    BoundaryAwareCodec, BoundaryAwareProgress, Codec, DrainCodec, DrainProgress, DriveErrorKind,
-    Error, ErrorKind, Progress, Source,
+    BoundaryAwareCodec, BoundaryAwareCodecAsCodec, BoundaryAwareProgress, Codec, DrainCodec,
+    DrainProgress, DriveErrorKind, Error, ErrorKind, Progress, Source,
 };
 
 /// Check that `kind` is a latched codec error. A latched error has
@@ -509,7 +509,9 @@ impl embedded_io::Write for Stalls {
 ///
 /// Any bytes are valid input.
 pub(crate) struct DotGroupEnc(
-    UnitCodecBase<DotGroupEncInner, { DotGroupEnc::IN_GROUP_LEN }, { DotGroupEnc::END_LEN }>,
+    BoundaryAwareCodecAsCodec<
+        UnitCodecBase<DotGroupEncInner, { DotGroupEnc::IN_GROUP_LEN }, { DotGroupEnc::END_LEN }>,
+    >,
 );
 
 impl DotGroupEnc {
@@ -519,7 +521,9 @@ impl DotGroupEnc {
     pub(crate) const END_LEN: usize = Self::OUT_GROUP_LEN + 1;
 
     pub(crate) fn new() -> Self {
-        Self(UnitCodecBase::new(DotGroupEncInner))
+        Self(BoundaryAwareCodecAsCodec::new(UnitCodecBase::new(
+            DotGroupEncInner,
+        )))
     }
 }
 
@@ -566,7 +570,7 @@ impl UnitAlignedInner for DotGroupEncInner {
         for (group, out) in groups_in.iter().zip(groups_out) {
             Self::encode_group(group, out);
         }
-        Ok(StepProgress {
+        Ok(StepProgress::Converted {
             consumed,
             written,
             deferred: (input.len() - consumed).min(DotGroupEnc::IN_GROUP_LEN),

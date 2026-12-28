@@ -30,7 +30,9 @@ use json_escape::explicit::escape_str;
 use crate::unit_codec_base::{
     utf8_start, StagedProgress, StepProgress, UnitAlignedInner, UnitCodecBase, Utf8Start,
 };
-use crate::{Codec, DrainCodec, DrainProgress, Error, ErrorKind, Progress};
+use crate::{
+    BoundaryAwareCodecAsCodec, Codec, DrainCodec, DrainProgress, Error, ErrorKind, Progress,
+};
 
 /// The input is not valid UTF-8.
 pub const SUBCODE_INVALID_UTF8: usize = 1;
@@ -52,10 +54,28 @@ const MAX_ESCAPE_LEN: usize = 6;
 #[derive(Debug, Clone)]
 struct JsonEncInner;
 
+/// The result of [`JsonEncInner::escape`].
+struct Escaped {
+    consumed: usize,
+    written: usize,
+    /// The length of the character that does not fit.
+    deferred: usize,
+}
+
+impl From<Escaped> for StepProgress {
+    fn from(e: Escaped) -> Self {
+        StepProgress::Converted {
+            consumed: e.consumed,
+            written: e.written,
+            deferred: e.deferred,
+        }
+    }
+}
+
 impl JsonEncInner {
     /// Escape `text` into `output`, while the output fits. It defers
     /// the character that does not fit.
-    fn escape(text: &str, output: &mut [u8]) -> StepProgress {
+    fn escape(text: &str, output: &mut [u8]) -> Escaped {
         let mut consumed = 0;
         let mut written = 0;
         for chunk in escape_str(text) {
@@ -68,7 +88,7 @@ impl JsonEncInner {
                 let n = literal.floor_char_boundary(room);
                 output[written..written + n].copy_from_slice(&literal.as_bytes()[..n]);
                 let next = literal[n..].chars().next().map_or(0, char::len_utf8);
-                return StepProgress {
+                return Escaped {
                     consumed: consumed + n,
                     written: written + n,
                     deferred: next,
@@ -86,7 +106,7 @@ impl JsonEncInner {
             };
             // `json_escape` escapes only ASCII characters: one byte.
             if escaped.len() > output.len() - written {
-                return StepProgress {
+                return Escaped {
                     consumed,
                     written,
                     deferred: 1,
@@ -96,7 +116,7 @@ impl JsonEncInner {
             written += escaped.len();
             consumed += 1;
         }
-        StepProgress {
+        Escaped {
             consumed,
             written,
             deferred: 0,
@@ -118,8 +138,8 @@ impl UnitAlignedInner for JsonEncInner {
         // Check only the input that can fit into `output`: each input
         // byte makes one or more output bytes.
         match utf8_start(input, output.len()) {
-            Utf8Start::Text(text) => Ok(Self::escape(text, output)),
-            Utf8Start::Incomplete => Ok(StepProgress {
+            Utf8Start::Text(text) => Ok(Self::escape(text, output).into()),
+            Utf8Start::Incomplete => Ok(StepProgress::Converted {
                 consumed: 0,
                 written: 0,
                 deferred: input.len(),
@@ -161,11 +181,15 @@ impl UnitAlignedInner for JsonEncInner {
 
 /// Escapes UTF-8 text into JSON string content.
 #[derive(Debug, Clone)]
-pub struct JsonEnc(UnitCodecBase<JsonEncInner, MAX_UTF8_CHAR_LEN, MAX_ESCAPE_LEN>);
+pub struct JsonEnc(
+    BoundaryAwareCodecAsCodec<UnitCodecBase<JsonEncInner, MAX_UTF8_CHAR_LEN, MAX_ESCAPE_LEN>>,
+);
 
 impl Default for JsonEnc {
     fn default() -> Self {
-        Self(UnitCodecBase::new(JsonEncInner))
+        Self(BoundaryAwareCodecAsCodec::new(UnitCodecBase::new(
+            JsonEncInner,
+        )))
     }
 }
 
