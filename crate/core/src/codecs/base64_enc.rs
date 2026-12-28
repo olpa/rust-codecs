@@ -34,7 +34,7 @@ impl<E: Engine> Base64EncInner<E> {
 }
 
 impl<E: Engine> UnitAlignedInner for Base64EncInner<E> {
-    /// Encode the whole groups that fit. The tail is the group that
+    /// Encode the whole groups that fit. It defers the group that
     /// does not fit, or the incomplete group at the end.
     fn step(&mut self, input: &[u8], output: &mut [u8]) -> Result<StepProgress, Error> {
         let groups = (input.len() / GROUP).min(output.len() / ENCODED_GROUP);
@@ -43,7 +43,7 @@ impl<E: Engine> UnitAlignedInner for Base64EncInner<E> {
         Ok(StepProgress {
             consumed,
             written,
-            tail: (input.len() - consumed).min(GROUP),
+            deferred: (input.len() - consumed).min(GROUP),
         })
     }
 

@@ -160,17 +160,16 @@
 //
 // - Fast path: [`UnitAlignedInner::step`] converts whole units from
 //   the input directly into the output. It stops at the first unit
-//   that it cannot convert, and gives the bytes of this unit as the
-//   tail.
-// - Slow path: the base keeps the tail as staged input.
+//   that it cannot convert, and defers the bytes of this unit.
+// - Slow path: the base keeps the deferred bytes as staged input.
 //   [`UnitAlignedInner::step_staged`] converts it into the staging
 //   buffer, one unit for each call. If the staged input is an
 //   incomplete unit, the base adds input bytes, one for each call.
 //
 // ```text
-// input --> step ---------------------------------------> output
-//            |                                              ^
-//            +-- tail --> staged input --> step_staged --> staging
+// input --> step -------------------------------------------> output
+//            |                                                  ^
+//            +-- deferred --> staged input --> step_staged --> staging
 // ```
 //
 // `process` runs one loop. Each pass of the loop:
@@ -178,7 +177,7 @@
 // 1. Write the staged bytes. Then report a pending error.
 // 2. If there is staged input, call `step_staged`. If it needs more
 //    bytes, add the next input byte.
-// 3. Otherwise, call `step`. Keep its tail as staged input.
+// 3. Otherwise, call `step`. Keep its deferred bytes as staged input.
 //
 // Thus `step` runs only when the staged input and the staging buffer
 // are empty. The loop ends when the input is consumed, when the output
@@ -201,8 +200,7 @@
 // In some formats, a complete unit can also be the start of a longer
 // unit. In a lenient JSON string decoder, a lone `\uD83D` becomes
 // U+FFFD, but `\uD83D\uDE00` is one character. If the input ends after
-// `\uD83D`, the inner codec cannot decide. It gives `\uD83D` as the
-// tail.
+// `\uD83D`, the inner codec cannot decide. It defers `\uD83D`.
 //
 // In the slow path, the inner codec decides when it sees enough bytes.
 // If `\uD83D\uD8` comes, it converts the lone `\uD83D` and reports
@@ -231,7 +229,7 @@
 // 3     62        2            FA 62    InputConsumed { 2 }  -          -
 // ```
 //
-// Call 1 converts "a". Then `step` gives E6 as the tail: the first
+// Call 1 converts "a". Then `step` defers E6: the first
 // byte of "日". Call 2 adds 97 and A5 to the staged input, one byte at
 // a time. Then `step_staged` converts "日" into the staging
 // buffer. One byte fits into the output. The output is full, so "b" is
@@ -263,9 +261,9 @@ use crate::{DrainProgress, Error, ErrorKind, Progress};
 /// counts, or `step_staged` reported `Done` with 0 consumed
 /// bytes.
 pub const SUBCODE_NO_PROGRESS: usize = 0x101;
-/// A unit does not fit into the buffer of the staged input. The tail of
-/// `step` is longer than the buffer, or `step_staged` needs more bytes
-/// when the buffer is full.
+/// A unit does not fit into the buffer of the staged input. `step`
+/// defers more bytes than the buffer holds, or `step_staged` needs more
+/// bytes when the buffer is full.
 pub const SUBCODE_UNIT_TOO_LONG: usize = 0x105;
 
 pub(crate) fn error(
@@ -399,9 +397,12 @@ pub struct StepProgress {
     pub consumed: usize,
     /// The number of bytes that the call wrote into the output.
     pub written: usize,
-    /// The number of bytes in the tail: the input bytes after
-    /// `consumed` that the call could not convert.
-    pub tail: usize,
+    /// The length of the unit after `consumed` that the `step` call
+    /// could not convert. The slow path converts it.
+    ///
+    /// Not the count of the rest of `input`: the bytes after this unit
+    /// stay input for the next `step` call.
+    pub deferred: usize,
 }
 
 /// How a call of [`UnitAlignedInner::step_staged`] ended
@@ -418,23 +419,23 @@ pub enum StagedProgress {
 
 impl StepProgress {
     /// Check the counts of a `step` call that got `input_len` bytes of
-    /// input and `output_len` bytes of output. `max_tail` is the size
+    /// input and `output_len` bytes of output. `max_deferred` is the size
     /// of the buffer of the staged input. Return the subcode of the
     /// contract violation.
-    fn check(&self, input_len: usize, output_len: usize, max_tail: usize) -> Result<(), usize> {
+    fn check(&self, input_len: usize, output_len: usize, max_deferred: usize) -> Result<(), usize> {
         let honest = self.written <= output_len
             && self
                 .consumed
-                .checked_add(self.tail)
+                .checked_add(self.deferred)
                 .is_some_and(|n| n <= input_len);
         if !honest {
             return Err(Error::SUBCODE_BYTE_COUNT_CLAIM);
         }
-        if self.consumed == 0 && self.written == 0 && self.tail == 0 {
+        if self.consumed == 0 && self.written == 0 && self.deferred == 0 {
             return Err(SUBCODE_NO_PROGRESS);
         }
-        // The base takes the tail only when the output has room.
-        if self.tail > max_tail && self.written < output_len {
+        // The base takes the deferred bytes only when the output has room.
+        if self.deferred > max_deferred && self.written < output_len {
             return Err(SUBCODE_UNIT_TOO_LONG);
         }
         Ok(())
@@ -472,15 +473,14 @@ pub trait UnitAlignedInner {
     /// path.
     ///
     /// `input` and `output` are not empty. Stop at the first unit that
-    /// you cannot convert, and give its bytes as the tail:
+    /// you cannot convert, and defer its bytes:
     ///
     /// - the unit that does not fit into the rest of `output`,
     /// - the bad bytes,
     /// - or the rest of `input`, if it ends inside a unit.
     ///
     /// If you keep your own partial unit, you do not know where your
-    /// units end. When your next output does not fit, give one byte as
-    /// the tail.
+    /// units end. When your next output does not fit, defer one byte.
     ///
     /// Rules:
     ///
@@ -493,11 +493,11 @@ pub trait UnitAlignedInner {
     ///   becomes quadratic.
     /// - You can report bad input with an [`Error`]. Write the output
     ///   from before the error first. The counts of the error are
-    ///   exact. As an alternative, give the bad bytes as the tail, and
+    ///   exact. As an alternative, defer the bad bytes, and
     ///   report them in `step_staged`.
     ///
     /// If `output` is full after the call, the base does not take the
-    /// tail. The next call gives these bytes to `step` again.
+    /// deferred bytes. The next call gives these bytes to `step` again.
     fn step(&mut self, input: &[u8], output: &mut [u8]) -> Result<StepProgress, Error>;
 
     /// Convert at most one unit from the start of `staged` into
@@ -692,8 +692,8 @@ impl<C: UnitAlignedInner, const P: usize, const S: usize> UnitCodecBase<C, P, S>
     /// 2. If there is staged input, convert one unit of it into the
     ///    staging buffer. If the staged input needs more bytes, add the
     ///    next input byte.
-    /// 3. Otherwise, convert the input into the output. Keep the tail
-    ///    as staged input.
+    /// 3. Otherwise, convert the input into the output. Keep the
+    ///    deferred bytes as staged input.
     ///
     /// The call ends when `output` is full, when all of `input` is
     /// consumed, or on an error.
@@ -781,13 +781,13 @@ impl<C: UnitAlignedInner, const P: usize, const S: usize> UnitCodecBase<C, P, S>
                     }
                     in_pos += progress.consumed;
                     out_pos += progress.written;
-                    // When `output` is full, do not take the tail. The
+                    // When `output` is full, do not take the deferred bytes. The
                     // next call gives these bytes to `step` again.
-                    if progress.tail > 0 && out_pos < output.len() {
+                    if progress.deferred > 0 && out_pos < output.len() {
                         self.in_staged
-                            .copy_from(&input[in_pos..in_pos + progress.tail]);
-                        in_pos += progress.tail;
-                        from_input = progress.tail;
+                            .copy_from(&input[in_pos..in_pos + progress.deferred]);
+                        in_pos += progress.deferred;
+                        from_input = progress.deferred;
                     }
                 }
                 Err(e) => match e.validated(rest.len(), room) {
@@ -967,8 +967,8 @@ mod tests {
     #[derive(Clone, Copy)]
     enum Failure {
         /// This byte is invalid input. The bytes of its group before it
-        /// are also invalid, but they are a separate error. `step` gives
-        /// the bytes up to the byte as the tail.
+        /// are also invalid, but they are a separate error. `step` defers
+        /// the bytes up to the byte.
         InvalidAt(u8),
         /// As [`Failure::InvalidAt`], but the bytes of the group before
         /// the byte and the byte are one error.
@@ -977,7 +977,7 @@ mod tests {
         /// consumed, and counts the output before it.
         StepFailsAt(u8),
         /// The group with this byte is written, then it fails. `step`
-        /// gives the group as the tail, so that the error comes after
+        /// defers the group, so that the error comes after
         /// staged bytes.
         WritesThenFailsAt(u8),
         /// `end` fails if there is a partial unit.
@@ -991,7 +991,7 @@ mod tests {
         StopsEarly,
         /// `end` reports more bytes than its output holds.
         EndOverclaims,
-        /// `step` gives all input as the tail, and
+        /// `step` defers all input, and
         /// `step_staged` always needs more bytes.
         NeverComplete,
     }
@@ -1054,14 +1054,14 @@ mod tests {
                         Failure::InvalidAt(_) | Failure::InvalidGroupAt(_) => Ok(StepProgress {
                             consumed: start,
                             written,
-                            tail: pos + 1 - start,
+                            deferred: pos + 1 - start,
                         }),
                         // The group is not complete yet.
                         Failure::StepFailsAt(_) if input.len() - start < GROUP => {
                             Ok(StepProgress {
                                 consumed: start,
                                 written,
-                                tail: input.len() - start,
+                                deferred: input.len() - start,
                             })
                         }
                         Failure::StepFailsAt(_) => Err(error(
@@ -1073,7 +1073,7 @@ mod tests {
                         Failure::WritesThenFailsAt(_) => Ok(StepProgress {
                             consumed: start,
                             written,
-                            tail: GROUP.min(input.len() - start),
+                            deferred: GROUP.min(input.len() - start),
                         }),
                         Failure::EndFailsOnPartial
                         | Failure::Overclaims
@@ -1085,17 +1085,17 @@ mod tests {
                 Failure::Overclaims if input.len() >= GROUP => Ok(StepProgress {
                     consumed: 0,
                     written: output.len() + 1,
-                    tail: 0,
+                    deferred: 0,
                 }),
                 Failure::StopsEarly if input.len() >= GROUP => Ok(StepProgress {
                     consumed: 0,
                     written: 0,
-                    tail: 0,
+                    deferred: 0,
                 }),
                 Failure::NeverComplete => Ok(StepProgress {
                     consumed: 0,
                     written: 0,
-                    tail: input.len(),
+                    deferred: input.len(),
                 }),
                 Failure::Overclaims
                 | Failure::StopsEarly
@@ -1186,7 +1186,7 @@ mod tests {
     ///
     /// - `HL` becomes `*`.
     /// - `H` without `L` after it becomes `?`.
-    /// - `!` is invalid. `step` gives it as the tail.
+    /// - `!` is invalid. `step` defers it.
     /// - Other bytes stay the same.
     ///
     /// For example, with `W` = 2, `aHL` becomes `aa**`.
@@ -1227,28 +1227,28 @@ mod tests {
             let mut consumed = 0;
             let mut written = 0;
             while consumed < input.len() {
-                let tail = move |tail| StepProgress {
+                let defer = move |deferred| StepProgress {
                     consumed,
                     written,
-                    tail,
+                    deferred,
                 };
                 match Self::classify(&input[consumed..], false) {
                     Ok(Some((len, out))) => {
                         if output.len() - written < W {
-                            return Ok(tail(len));
+                            return Ok(defer(len));
                         }
                         output[written..written + W].fill(out);
                         consumed += len;
                         written += W;
                     }
-                    Ok(None) => return Ok(tail(input.len() - consumed)),
-                    Err(_) => return Ok(tail(1)),
+                    Ok(None) => return Ok(defer(input.len() - consumed)),
+                    Err(_) => return Ok(defer(1)),
                 }
             }
             Ok(StepProgress {
                 consumed,
                 written,
-                tail: 0,
+                deferred: 0,
             })
         }
 
@@ -1321,7 +1321,7 @@ mod tests {
                     return StepProgress {
                         consumed,
                         written,
-                        tail: len,
+                        deferred: len,
                     };
                 }
                 c.encode_utf8(&mut output[written..]);
@@ -1331,7 +1331,7 @@ mod tests {
             StepProgress {
                 consumed: text.len(),
                 written,
-                tail: 0,
+                deferred: 0,
             }
         }
     }
@@ -1343,7 +1343,7 @@ mod tests {
                 Utf8Start::Incomplete => Ok(StepProgress {
                     consumed: 0,
                     written: 0,
-                    tail: input.len(),
+                    deferred: input.len(),
                 }),
                 Utf8Start::Invalid(n) => Err(Self::invalid(n)),
             }
@@ -1905,14 +1905,14 @@ mod tests {
     fn rejects_a_unit_that_is_too_long() {
         let mut out = [0u8; 8];
 
-        // The tail does not fit into the buffer of the staged input.
+        // The deferred bytes do not fit into the buffer of the staged input.
         let mut base = FailingDotGroupEnc::base(Failure::NeverComplete);
         assert_eq!(
             base.process(b"abcd", &mut out),
             Err(violation(SUBCODE_UNIT_TOO_LONG, 0))
         );
 
-        // The tail fills the buffer, and the inner codec needs more.
+        // The deferred bytes fill the buffer, and the inner codec needs more.
         let mut base = FailingDotGroupEnc::base(Failure::NeverComplete);
         assert_eq!(
             base.process(b"abc", &mut out),

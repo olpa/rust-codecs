@@ -112,7 +112,7 @@ unit. Examples:
 - HTML entities: `&not` is "¬", but `&notin;` is "∉".
 
 If the input ends after such a unit, `UnitAlignedInner::step` cannot
-decide. It gives the unit as the tail, and `UnitCodecBase` keeps it as
+decide. It defers the unit, and `UnitCodecBase` keeps it as
 staged input. Then `UnitAlignedInner::step_staged` gets the next
 bytes, one at a time. When it can decide, it converts the short unit
 and reports `StagedProgress::Done` with the length of the short unit. `UnitCodecBase` keeps the rest as the start of the next unit.

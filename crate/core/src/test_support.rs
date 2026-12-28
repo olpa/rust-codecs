@@ -554,7 +554,7 @@ impl DotGroupEncInner {
 }
 
 impl UnitAlignedInner for DotGroupEncInner {
-    /// Encode the whole groups that fit. The tail is the group that
+    /// Encode the whole groups that fit. It defers the group that
     /// does not fit, or the incomplete group at the end.
     fn step(&mut self, input: &[u8], output: &mut [u8]) -> Result<StepProgress, Error> {
         let groups = (input.len() / DotGroupEnc::IN_GROUP_LEN)
@@ -569,7 +569,7 @@ impl UnitAlignedInner for DotGroupEncInner {
         Ok(StepProgress {
             consumed,
             written,
-            tail: (input.len() - consumed).min(DotGroupEnc::IN_GROUP_LEN),
+            deferred: (input.len() - consumed).min(DotGroupEnc::IN_GROUP_LEN),
         })
     }
 

@@ -200,14 +200,14 @@ impl ToUtf8Inner {
 impl UnitAlignedInner for ToUtf8Inner {
     /// The decoder reads any bytes, and keeps its partial unit itself.
     /// Thus it does not know where its units end. When its next output
-    /// does not fit, the tail is one byte.
+    /// does not fit, it defers one byte.
     fn step(&mut self, input: &[u8], output: &mut [u8]) -> Result<StepProgress, Error> {
         let coded = self.decode(input, output, false)?;
-        let tail = usize::from(coded.output_full && coded.read < input.len());
+        let deferred = usize::from(coded.output_full && coded.read < input.len());
         Ok(StepProgress {
             consumed: coded.read,
             written: coded.written,
-            tail,
+            deferred,
         })
     }
 
@@ -416,7 +416,7 @@ impl FromUtf8Inner {
 }
 
 impl UnitAlignedInner for FromUtf8Inner {
-    /// Encode the valid UTF-8 text at the start of `input`. The tail is
+    /// Encode the valid UTF-8 text at the start of `input`. It defers
     /// the character that does not fit, or a character that `input`
     /// cuts off.
     fn step(&mut self, input: &[u8], output: &mut [u8]) -> Result<StepProgress, Error> {
@@ -424,7 +424,7 @@ impl UnitAlignedInner for FromUtf8Inner {
         match utf8_start(input, output.len()) {
             Utf8Start::Text(text) => {
                 let coded = self.encode(text, output, false)?;
-                let tail = if coded.output_full {
+                let deferred = if coded.output_full {
                     text[coded.read..].chars().next().map_or(0, char::len_utf8)
                 } else {
                     0
@@ -432,13 +432,13 @@ impl UnitAlignedInner for FromUtf8Inner {
                 Ok(StepProgress {
                     consumed: coded.read,
                     written: coded.written,
-                    tail,
+                    deferred,
                 })
             }
             Utf8Start::Incomplete => Ok(StepProgress {
                 consumed: 0,
                 written: 0,
-                tail: input.len(),
+                deferred: input.len(),
             }),
             Utf8Start::Invalid(n) => Err(Self::invalid(n)),
         }

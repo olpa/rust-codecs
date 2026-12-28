@@ -53,7 +53,7 @@ const MAX_ESCAPE_LEN: usize = 6;
 struct JsonEncInner;
 
 impl JsonEncInner {
-    /// Escape `text` into `output`, while the output fits. The tail is
+    /// Escape `text` into `output`, while the output fits. It defers
     /// the character that does not fit.
     fn escape(text: &str, output: &mut [u8]) -> StepProgress {
         let mut consumed = 0;
@@ -71,7 +71,7 @@ impl JsonEncInner {
                 return StepProgress {
                     consumed: consumed + n,
                     written: written + n,
-                    tail: next,
+                    deferred: next,
                 };
             }
             output[written..written + literal.len()].copy_from_slice(literal.as_bytes());
@@ -89,7 +89,7 @@ impl JsonEncInner {
                 return StepProgress {
                     consumed,
                     written,
-                    tail: 1,
+                    deferred: 1,
                 };
             }
             output[written..written + escaped.len()].copy_from_slice(escaped.as_bytes());
@@ -99,7 +99,7 @@ impl JsonEncInner {
         StepProgress {
             consumed,
             written,
-            tail: 0,
+            deferred: 0,
         }
     }
 
@@ -122,7 +122,7 @@ impl UnitAlignedInner for JsonEncInner {
             Utf8Start::Incomplete => Ok(StepProgress {
                 consumed: 0,
                 written: 0,
-                tail: input.len(),
+                deferred: input.len(),
             }),
             Utf8Start::Invalid(n) => Err(Self::invalid(n)),
         }

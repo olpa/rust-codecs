@@ -64,7 +64,7 @@ impl<E: Engine> Base64DecInner<E> {
 }
 
 impl<E: Engine> UnitAlignedInner for Base64DecInner<E> {
-    /// Decode the whole groups that fit. The tail is the group that
+    /// Decode the whole groups that fit. It defers the group that
     /// does not fit, or the incomplete group at the end.
     ///
     /// A group with padding ends the data. Input after it is an error.
@@ -113,7 +113,7 @@ impl<E: Engine> UnitAlignedInner for Base64DecInner<E> {
         Ok(StepProgress {
             consumed,
             written,
-            tail: (input.len() - consumed).min(ENCODED_GROUP),
+            deferred: (input.len() - consumed).min(ENCODED_GROUP),
         })
     }
 
