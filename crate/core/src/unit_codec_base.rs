@@ -287,7 +287,7 @@ pub(crate) fn error(
 // ----
 
 /// A staging buffer: bytes that the base keeps between two steps. The
-/// bytes `buf[pos..end]` are staged.
+/// bytes `buf[pos..end]` are staged. Always `pos <= end <= N`.
 ///
 /// The base has two of them:
 ///
@@ -319,7 +319,7 @@ impl<const N: usize> Staged<N> {
         self.end - self.pos
     }
 
-    fn bytes(&self) -> &[u8] {
+    fn as_slice(&self) -> &[u8] {
         &self.buf[self.pos..self.end]
     }
 
@@ -329,37 +329,49 @@ impl<const N: usize> Staged<N> {
     }
 
     /// Mark the first `written` bytes of `buf` as staged. At most `N`
-    /// bytes.
-    fn set(&mut self, written: usize) {
+    /// bytes: a larger count is cut to `N`.
+    fn commit(&mut self, written: usize) {
+        debug_assert!(written <= N, "Staged::commit: {written} > {N}");
         self.pos = 0;
-        self.end = written;
+        self.end = written.min(N);
     }
 
-    /// Replace the staged bytes with `bytes`. At most `N` bytes.
-    fn set_bytes(&mut self, bytes: &[u8]) {
-        self.buf[..bytes.len()].copy_from_slice(bytes);
-        self.set(bytes.len());
+    /// Replace the staged bytes with `bytes`. At most `N` bytes: the
+    /// bytes after the first `N` are lost.
+    fn copy_from(&mut self, bytes: &[u8]) {
+        debug_assert!(bytes.len() <= N, "Staged::copy_from: {} > {N}", bytes.len());
+        let n = bytes.len().min(N);
+        self.buf[..n].copy_from_slice(&bytes[..n]);
+        self.commit(n);
     }
 
-    /// Add a byte at the end. There must be fewer than `N` bytes.
+    /// Add a byte at the end. There must be fewer than `N` bytes: if the
+    /// buffer is full, the byte is lost.
     fn push(&mut self, byte: u8) {
+        debug_assert!(self.len() < N, "Staged::push: the buffer is full");
         if self.end == N {
             self.buf.copy_within(self.pos..self.end, 0);
             self.end -= self.pos;
             self.pos = 0;
         }
-        self.buf[self.end] = byte;
-        self.end += 1;
+        if self.end < N {
+            self.buf[self.end] = byte;
+            self.end += 1;
+        }
     }
 
-    /// Remove the first `n` bytes. At most `len` bytes.
+    /// Remove the first `n` bytes. At most `len` bytes: a larger count
+    /// is cut to `len`.
     fn drop_front(&mut self, n: usize) {
-        self.pos += n;
+        debug_assert!(n <= self.len(), "Staged::drop_front: {n} > {}", self.len());
+        self.pos += n.min(self.len());
     }
 
-    /// Remove the last `n` bytes. At most `len` bytes.
+    /// Remove the last `n` bytes. At most `len` bytes: a larger count is
+    /// cut to `len`.
     fn drop_back(&mut self, n: usize) {
-        self.end -= n;
+        debug_assert!(n <= self.len(), "Staged::drop_back: {n} > {}", self.len());
+        self.end -= n.min(self.len());
     }
 
     /// Copy the staged bytes to the start of `out`. Return `Done` if all
@@ -742,7 +754,7 @@ impl<C: UnitAlignedInner, const P: usize, const S: usize> UnitCodecBase<C, P, S>
                             continue;
                         }
                         self.in_staged
-                            .set_bytes(&input[in_pos..in_pos + progress.tail]);
+                            .copy_from(&input[in_pos..in_pos + progress.tail]);
                         in_pos += progress.tail;
                         from_input = progress.tail;
                     }
@@ -776,7 +788,7 @@ impl<C: UnitAlignedInner, const P: usize, const S: usize> UnitCodecBase<C, P, S>
         let staged_len = self.in_staged.len();
         let result = self
             .inner
-            .step_staged(self.in_staged.bytes(), &mut self.out_staged.buf);
+            .step_staged(self.in_staged.as_slice(), &mut self.out_staged.buf);
         match result {
             Ok(StagedProgress::NeedMore) => SlowStep::NeedMore,
             Ok(StagedProgress::Done { consumed, written }) => {
@@ -789,14 +801,14 @@ impl<C: UnitAlignedInner, const P: usize, const S: usize> UnitCodecBase<C, P, S>
                     return SlowStep::Failed;
                 }
                 self.in_staged.drop_front(consumed);
-                self.out_staged.set(written);
+                self.out_staged.commit(written);
                 SlowStep::Converted
             }
             Err(e) => {
                 match e.validated(staged_len, S) {
                     Ok(e) => {
                         self.in_staged.drop_front(e.consumed);
-                        self.out_staged.set(e.written);
+                        self.out_staged.commit(e.written);
                         self.fail(e);
                     }
                     Err(violation) => self.fail(violation),
@@ -934,7 +946,7 @@ impl<C: UnitAlignedInner, const P: usize, const S: usize> UnitCodecBase<C, P, S>
         let partial_len = self.in_staged.len();
         let result = self
             .inner
-            .end(self.in_staged.bytes(), &mut self.out_staged.buf);
+            .end(self.in_staged.as_slice(), &mut self.out_staged.buf);
         self.in_staged.clear();
         match result {
             Ok(written) => {
@@ -946,13 +958,13 @@ impl<C: UnitAlignedInner, const P: usize, const S: usize> UnitCodecBase<C, P, S>
                         0,
                     ));
                 }
-                self.out_staged.set(written);
+                self.out_staged.commit(written);
                 self.phase.start_finish();
                 Ok(())
             }
             Err(e) => {
                 let e = e.validated(partial_len, S)?;
-                self.out_staged.set(e.written);
+                self.out_staged.commit(e.written);
                 Err(e)
             }
         }
