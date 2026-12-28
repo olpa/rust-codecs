@@ -705,10 +705,10 @@ impl<C: UnitAlignedInner, const P: usize, const S: usize> UnitCodecBase<C, P, S>
         self.phase.check_open()?;
         let mut in_pos = 0;
         let mut out_pos = 0;
-        // The number of bytes at the end of the staged input that this
-        // call took from `input`. Only these bytes can go back to
-        // `input`.
-        let mut from_input = 0;
+        // The slow path can take bytes from `input` that come after the
+        // bad bytes. To keep the error position exact, the base gives
+        // them back.
+        let mut staged_this_call = 0;
         loop {
             //
             // Write the staged bytes, then report a pending error
@@ -747,18 +747,18 @@ impl<C: UnitAlignedInner, const P: usize, const S: usize> UnitCodecBase<C, P, S>
                         }
                         self.in_staged.push(input[in_pos]);
                         in_pos += 1;
-                        from_input += 1;
+                        staged_this_call += 1;
                     }
                     SlowStep::Converted => {
-                        from_input = from_input.min(self.in_staged.len());
+                        staged_this_call = staged_this_call.min(self.in_staged.len());
                     }
                     SlowStep::Failed => {
                         // The bytes after the error that came from
-                        // `input` go back to `input`.
-                        let back = from_input.min(self.in_staged.len());
+                        // `input` go back to the caller.
+                        let back = staged_this_call.min(self.in_staged.len());
                         self.in_staged.drop_back(back);
                         in_pos -= back;
-                        from_input -= back;
+                        staged_this_call -= back;
                     }
                 }
                 continue;
@@ -789,7 +789,7 @@ impl<C: UnitAlignedInner, const P: usize, const S: usize> UnitCodecBase<C, P, S>
                         self.in_staged
                             .copy_from(&input[in_pos..in_pos + progress.deferred]);
                         in_pos += progress.deferred;
-                        from_input = progress.deferred;
+                        staged_this_call = progress.deferred;
                     }
                 }
                 Err(e) => match e.validated(rest.len(), room) {
