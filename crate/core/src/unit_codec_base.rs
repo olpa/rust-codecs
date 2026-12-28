@@ -798,19 +798,18 @@ impl<C: UnitAlignedInner, const P: usize, const S: usize> UnitCodecBase<C, P, S>
                     self.violation(subcode);
                     return SlowStep::Failed;
                 }
-                match progress {
-                    StagedProgress::NeedMore => SlowStep::NeedMore,
+                let (consumed, written, step) = match progress {
+                    StagedProgress::NeedMore => return SlowStep::NeedMore,
                     StagedProgress::Done { consumed, written } => {
-                        self.in_staged.drop_front(consumed);
-                        self.out_staged.commit(written);
-                        SlowStep::Converted
+                        (consumed, written, SlowStep::Converted)
                     }
                     StagedProgress::Boundary { consumed, written } => {
-                        self.in_staged.drop_front(consumed);
-                        self.out_staged.commit(written);
-                        SlowStep::Boundary
+                        (consumed, written, SlowStep::Boundary)
                     }
-                }
+                };
+                self.in_staged.drop_front(consumed);
+                self.out_staged.commit(written);
+                step
             }
             Err(e) => {
                 match e.validated(staged_len, S) {
@@ -909,16 +908,19 @@ impl<C: UnitAlignedInner, const P: usize, const S: usize> DrainCodec for UnitCod
         }
 
         let mut written = 0;
-        if self.phase.is_open() {
-            if !self.at_boundary {
-                match self.process_bounded(&[], output)? {
-                    BoundaryAwareProgress::OutputFilled { .. } => {
-                        return Ok(DrainProgress::OutputFilled);
-                    }
-                    BoundaryAwareProgress::InputConsumed { written: w }
-                    | BoundaryAwareProgress::Boundary { written: w, .. } => written = w,
+        if self.phase.is_open() && !self.at_boundary {
+            match self.process_bounded(&[], output)? {
+                BoundaryAwareProgress::OutputFilled { .. } => {
+                    return Ok(DrainProgress::OutputFilled);
                 }
+                BoundaryAwareProgress::InputConsumed { written: w }
+                | BoundaryAwareProgress::Boundary { written: w, .. } => written = w,
             }
+        }
+
+        // At most two passes: after `end_inner_stream`, the phase is
+        // `Finishing`, or an error is pending.
+        loop {
             match self.write_pending(&mut output[written..]) {
                 Ok(DrainProgress::Done { written: drained }) => written += drained,
                 Ok(DrainProgress::OutputFilled) => return Ok(DrainProgress::OutputFilled),
@@ -929,23 +931,11 @@ impl<C: UnitAlignedInner, const P: usize, const S: usize> DrainCodec for UnitCod
                     });
                 }
             }
-            self.end_inner_stream();
-        }
-
-        // After a successful end, there is no pending error, and the
-        // staged bytes are the final output.
-        match self.write_pending(&mut output[written..]) {
-            Ok(DrainProgress::Done { written: drained }) => {
+            if !self.phase.is_open() {
                 self.phase.finish_done();
-                Ok(DrainProgress::Done {
-                    written: written + drained,
-                })
+                return Ok(DrainProgress::Done { written });
             }
-            Ok(DrainProgress::OutputFilled) => Ok(DrainProgress::OutputFilled),
-            Err(e) => Err(Error {
-                written: written + e.written,
-                ..e
-            }),
+            self.end_inner_stream();
         }
     }
 }
@@ -1029,21 +1019,10 @@ impl<C: UnitAlignedInner, const P: usize, const S: usize> BoundaryAwareCodec
                             self.violation(SUBCODE_UNIT_TOO_LONG);
                             continue;
                         }
-                        if in_pos == input.len() {
-                            return Ok(BoundaryAwareProgress::InputConsumed { written: out_pos });
-                        }
-                        if out_pos == output.len() {
-                            let back = self.give_back(staged_this_call);
-                            return Ok(BoundaryAwareProgress::OutputFilled {
-                                consumed: in_pos - back,
-                            });
-                        }
-                        self.in_staged.push(input[in_pos]);
-                        in_pos += 1;
-                        staged_this_call += 1;
                     }
                     SlowStep::Converted => {
                         staged_this_call = staged_this_call.min(self.in_staged.len());
+                        continue;
                     }
                     SlowStep::Boundary => {
                         // The bytes after the end go back to the caller.
@@ -1069,20 +1048,34 @@ impl<C: UnitAlignedInner, const P: usize, const S: usize> BoundaryAwareCodec
                         let back = self.give_back(staged_this_call);
                         in_pos -= back;
                         staged_this_call -= back;
+                        continue;
                     }
                 }
+            }
+
+            //
+            // Take more input
+            //
+            if in_pos == input.len() {
+                return Ok(BoundaryAwareProgress::InputConsumed { written: out_pos });
+            }
+            if out_pos == output.len() {
+                let back = self.give_back(staged_this_call);
+                return Ok(BoundaryAwareProgress::OutputFilled {
+                    consumed: in_pos - back,
+                });
+            }
+            if !self.in_staged.is_empty() {
+                // The slow path needs one more byte.
+                self.in_staged.push(input[in_pos]);
+                in_pos += 1;
+                staged_this_call += 1;
                 continue;
             }
 
             //
             // Fast path: convert the input into the output
             //
-            if in_pos == input.len() {
-                return Ok(BoundaryAwareProgress::InputConsumed { written: out_pos });
-            }
-            if out_pos == output.len() {
-                return Ok(BoundaryAwareProgress::OutputFilled { consumed: in_pos });
-            }
             let rest = &input[in_pos..];
             let room = output.len() - out_pos;
             match self.inner.step(rest, &mut output[out_pos..]) {
