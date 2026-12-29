@@ -181,8 +181,7 @@
 //
 // Thus `step` runs only when the staged input and the staging buffer
 // are empty. The loop ends when the input is consumed, when the output
-// is full, at the end of the data, or on an error. The base never takes
-// new input when the output is full.
+// is full, at the end of the data, or on an error.
 //
 // `finish` has three steps.
 //
@@ -568,9 +567,6 @@ pub trait UnitAlignedInner {
     ///   Do not defer bytes past an end that you can see: the base
     ///   cannot give such bytes back to the caller after a later
     ///   boundary.
-    ///
-    /// If `output` is full after the call, the base does not take the
-    /// deferred bytes. The next call gives these bytes to `step` again.
     fn step(&mut self, input: &[u8], output: &mut [u8]) -> Result<StepProgress, Error>;
 
     /// Convert at most one unit from the start of `staged` into
@@ -1063,15 +1059,16 @@ impl<C: UnitAlignedInner, const P: usize, const S: usize> BoundaryAwareCodec
             if in_pos == input.len() {
                 return Ok(BoundaryAwareProgress::InputConsumed { written: out_pos });
             }
-            if out_pos == output.len() {
-                return Ok(BoundaryAwareProgress::OutputFilled { consumed: in_pos });
-            }
             if !self.in_staged.is_empty() {
                 // The slow path needs one more byte.
                 self.in_staged.push(input[in_pos]);
                 in_pos += 1;
                 max_give_back_this_call += 1;
                 continue;
+            }
+            // `step` needs room for its output.
+            if out_pos == output.len() {
+                return Ok(BoundaryAwareProgress::OutputFilled { consumed: in_pos });
             }
 
             //
@@ -1093,10 +1090,7 @@ impl<C: UnitAlignedInner, const P: usize, const S: usize> BoundaryAwareCodec
                         } => {
                             in_pos += consumed;
                             out_pos += written;
-                            // When `output` is full, do not take the
-                            // deferred bytes. The next call gives these
-                            // bytes to `step` again.
-                            if deferred > 0 && out_pos < output.len() {
+                            if deferred > 0 {
                                 self.in_staged.copy_from(&input[in_pos..in_pos + deferred]);
                                 in_pos += deferred;
                                 max_give_back_this_call = deferred;
@@ -1988,16 +1982,18 @@ mod tests {
     }
 
     #[test]
-    fn finish_after_output_filled_does_not_need_the_rest_of_the_input() {
-        // The 4-byte output takes "abc.". The base does not consume
-        // "def", and keeps no state for it.
+    fn output_filled_can_take_a_unit_that_does_not_fit() {
+        // The 4-byte output takes "abc.". `step` defers "def", and the
+        // base converts it into the staging buffer. Thus the call
+        // consumes "def", and `flush` writes "def.".
         let mut enc = DotGroupEnc::new();
         let mut out = [0u8; 4];
         let progress = enc.process(b"abcdef", &mut out).unwrap();
-        assert_eq!(progress, Progress::OutputFilled { consumed: 3 });
+        assert_eq!(progress, Progress::OutputFilled { consumed: 6 });
         assert_eq!(&out, b"abc.");
 
-        assert_eq!(enc.flush(&mut out), Ok(DrainProgress::Done { written: 0 }));
+        assert_eq!(enc.flush(&mut out), Ok(DrainProgress::Done { written: 4 }));
+        assert_eq!(&out, b"def.");
         assert_eq!(enc.finish(&mut out), Ok(DrainProgress::Done { written: 1 }));
         assert_eq!(out[0], b'$');
     }
