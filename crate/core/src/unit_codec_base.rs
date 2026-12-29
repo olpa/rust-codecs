@@ -466,10 +466,15 @@ pub enum StagedProgress {
 impl StepProgress {
     /// Check the counts of a `step` call that got `input_len` bytes of
     /// input and `output_len` bytes of output. `max_deferred` is the size
-    /// of the buffer of the staged input. Return the subcode of the
-    /// contract violation.
-    fn check(&self, input_len: usize, output_len: usize, max_deferred: usize) -> Result<(), usize> {
-        match *self {
+    /// of the buffer of the staged input. A bad answer becomes a contract
+    /// violation.
+    fn validated(
+        self,
+        input_len: usize,
+        output_len: usize,
+        max_deferred: usize,
+    ) -> Result<Self, Error> {
+        let subcode = match self {
             StepProgress::Converted {
                 consumed,
                 written,
@@ -480,50 +485,52 @@ impl StepProgress {
                         .checked_add(deferred)
                         .is_some_and(|n| n <= input_len);
                 if !honest {
-                    return Err(Error::SUBCODE_BYTE_COUNT_CLAIM);
+                    Error::SUBCODE_BYTE_COUNT_CLAIM
+                } else if consumed == 0 && written == 0 && deferred == 0 {
+                    SUBCODE_NO_PROGRESS
+                } else if deferred > max_deferred {
+                    SUBCODE_UNIT_TOO_LONG
+                } else {
+                    return Ok(self);
                 }
-                if consumed == 0 && written == 0 && deferred == 0 {
-                    return Err(SUBCODE_NO_PROGRESS);
-                }
-                if deferred > max_deferred {
-                    return Err(SUBCODE_UNIT_TOO_LONG);
-                }
-                Ok(())
             }
             StepProgress::Boundary { consumed, written } => {
                 if consumed > input_len || written > output_len {
-                    return Err(Error::SUBCODE_BYTE_COUNT_CLAIM);
+                    Error::SUBCODE_BYTE_COUNT_CLAIM
+                } else {
+                    return Ok(self);
                 }
-                Ok(())
             }
-        }
+        };
+        Err(error(ErrorKind::ContractViolation, subcode, 0, 0))
     }
 }
 
 impl StagedProgress {
     /// Check the counts of a `step_staged` call that got `staged_len`
-    /// bytes of staged input and `output_len` bytes of output. Return
-    /// the subcode of the contract violation.
-    fn check(&self, staged_len: usize, output_len: usize) -> Result<(), usize> {
-        match *self {
-            StagedProgress::NeedMore => Ok(()),
+    /// bytes of staged input and `output_len` bytes of output. A bad
+    /// answer becomes a contract violation.
+    fn validated(self, staged_len: usize, output_len: usize) -> Result<Self, Error> {
+        let subcode = match self {
+            StagedProgress::NeedMore => return Ok(self),
             StagedProgress::Done { consumed, written } => {
                 if consumed > staged_len || written > output_len {
-                    Err(Error::SUBCODE_BYTE_COUNT_CLAIM)
+                    Error::SUBCODE_BYTE_COUNT_CLAIM
                 } else if consumed == 0 {
-                    Err(SUBCODE_NO_PROGRESS)
+                    SUBCODE_NO_PROGRESS
                 } else {
-                    Ok(())
+                    return Ok(self);
                 }
             }
             StagedProgress::Boundary { consumed, written } => {
                 if consumed > staged_len || written > output_len {
-                    Err(Error::SUBCODE_BYTE_COUNT_CLAIM)
+                    Error::SUBCODE_BYTE_COUNT_CLAIM
                 } else {
-                    Ok(())
+                    return Ok(self);
                 }
             }
-        }
+        };
+        Err(error(ErrorKind::ContractViolation, subcode, 0, 0))
     }
 }
 
@@ -696,29 +703,6 @@ pub struct UnitCodecBase<C, const P: usize, const S: usize> {
     at_boundary: bool,
 }
 
-/// The answer of the inner codec in the slow path, checked by
-/// [`UnitCodecBase::slow_step`].
-struct SlowStep {
-    /// The number of bytes to remove from the start of the staged input.
-    consumed: usize,
-    /// The number of bytes that the inner codec wrote into the staging
-    /// buffer.
-    written: usize,
-    result: SlowResult,
-}
-
-/// How the slow path ended.
-enum SlowResult {
-    /// The staged input needs one more input byte.
-    NeedMore,
-    /// A unit is converted.
-    Converted,
-    /// The data of the stream ends after the converted bytes.
-    Boundary,
-    /// An error of the inner codec, or a contract violation.
-    Failed(Error),
-}
-
 impl<C: UnitAlignedInner, const P: usize, const S: usize> UnitCodecBase<C, P, S> {
     /// A base around `inner`, with no staged input and no staged
     /// bytes.
@@ -776,52 +760,6 @@ impl<C: UnitAlignedInner, const P: usize, const S: usize> UnitCodecBase<C, P, S>
             self.in_staged.clear();
         }
         self.pending_error = Some(e);
-    }
-
-    /// Give the staged input to the inner codec, and check its answer.
-    /// The staging buffer must be empty.
-    ///
-    /// The inner codec writes into the staging buffer, but the base
-    /// does not change: the caller applies the counts. A contract
-    /// violation has the counts 0.
-    fn slow_step(&mut self) -> SlowStep {
-        debug_assert!(
-            self.out_staged.is_empty(),
-            "slow_step: `out_staged` should be empty"
-        );
-        let staged_len = self.in_staged.len();
-        let result = self
-            .inner
-            .step_staged(self.in_staged.as_slice(), &mut self.out_staged.buf);
-        let step = |consumed, written, result| SlowStep {
-            consumed,
-            written,
-            result,
-        };
-        let violation = |subcode| {
-            let e = error(ErrorKind::ContractViolation, subcode, 0, 0);
-            step(0, 0, SlowResult::Failed(e))
-        };
-        match result {
-            Ok(progress) => {
-                if let Err(subcode) = progress.check(staged_len, S) {
-                    return violation(subcode);
-                }
-                match progress {
-                    StagedProgress::NeedMore => step(0, 0, SlowResult::NeedMore),
-                    StagedProgress::Done { consumed, written } => {
-                        step(consumed, written, SlowResult::Converted)
-                    }
-                    StagedProgress::Boundary { consumed, written } => {
-                        step(consumed, written, SlowResult::Boundary)
-                    }
-                }
-            }
-            Err(e) => match e.validated(staged_len, S) {
-                Ok(e) => step(e.consumed, e.written, SlowResult::Failed(e)),
-                Err(violation) => step(0, 0, SlowResult::Failed(violation)),
-            },
-        }
     }
 
     /// Write the staged bytes into `output`. Then report a pending
@@ -1006,19 +944,35 @@ impl<C: UnitAlignedInner, const P: usize, const S: usize> BoundaryAwareCodec
             // Slow path: convert the staged input
             //
             if !self.in_staged.is_empty() {
-                let step = self.slow_step();
-                self.in_staged.drop_front(step.consumed);
-                self.out_staged.commit(step.written);
-                max_give_back_this_call = max_give_back_this_call.min(self.in_staged.len());
-                match step.result {
-                    SlowResult::NeedMore => {
+                debug_assert!(
+                    self.out_staged.is_empty(),
+                    "slow path: `out_staged` should be empty"
+                );
+                let staged_len = self.in_staged.len();
+                let answer = self
+                    .inner
+                    .step_staged(self.in_staged.as_slice(), &mut self.out_staged.buf)
+                    .map_err(|e| {
+                        e.validated(staged_len, S)
+                            .unwrap_or_else(|violation| violation)
+                    })
+                    .and_then(|progress| progress.validated(staged_len, S));
+                match answer {
+                    Ok(StagedProgress::NeedMore) => {
                         if self.in_staged.len() == P {
                             self.violation(SUBCODE_UNIT_TOO_LONG);
                             continue;
                         }
                     }
-                    SlowResult::Converted => continue,
-                    SlowResult::Boundary => {
+                    Ok(StagedProgress::Done { consumed, written }) => {
+                        self.in_staged.drop_front(consumed);
+                        self.out_staged.commit(written);
+                        max_give_back_this_call = max_give_back_this_call.min(self.in_staged.len());
+                        continue;
+                    }
+                    Ok(StagedProgress::Boundary { consumed, written }) => {
+                        self.in_staged.drop_front(consumed);
+                        self.out_staged.commit(written);
                         // The staged input now holds the bytes after the
                         // end. By the rule for boundaries, all of them came
                         // from this call: give them back. If not, the inner
@@ -1027,20 +981,23 @@ impl<C: UnitAlignedInner, const P: usize, const S: usize> BoundaryAwareCodec
                             self.violation(SUBCODE_DEFERRED_PAST_BOUNDARY);
                             continue;
                         }
-                        self.in_staged.drop_back(max_give_back_this_call);
-                        in_pos -= max_give_back_this_call;
+                        in_pos -= self.in_staged.len();
+                        self.in_staged.clear();
                         self.at_boundary = true;
                         return Ok(BoundaryAwareProgress::Boundary {
                             consumed: in_pos,
                             written: out_pos,
                         });
                     }
-                    SlowResult::Failed(e) => {
+                    Err(e) => {
                         // The top of the loop reports the error, after
                         // the staged output from before it. The bytes
                         // after the error that came from `input` go back
-                        // to the caller. A contract violation clears the
-                        // staged input: then nothing goes back.
+                        // to the caller. A contract violation has the
+                        // counts 0, and clears the staged input: then
+                        // nothing goes back.
+                        self.in_staged.drop_front(e.consumed);
+                        self.out_staged.commit(e.written);
                         self.fail(e);
                         max_give_back_this_call = max_give_back_this_call.min(self.in_staged.len());
                         self.in_staged.drop_back(max_give_back_this_call);
@@ -1074,43 +1031,41 @@ impl<C: UnitAlignedInner, const P: usize, const S: usize> BoundaryAwareCodec
             //
             let rest = &input[in_pos..];
             let room = output.len() - out_pos;
-            match self.inner.step(rest, &mut output[out_pos..]) {
-                Ok(progress) => {
-                    if let Err(subcode) = progress.check(rest.len(), room, P) {
-                        self.violation(subcode);
-                        continue;
-                    }
-                    match progress {
-                        StepProgress::Converted {
-                            consumed,
-                            written,
-                            deferred,
-                        } => {
-                            in_pos += consumed;
-                            out_pos += written;
-                            if deferred > 0 {
-                                self.in_staged.copy_from(&input[in_pos..in_pos + deferred]);
-                                in_pos += deferred;
-                                max_give_back_this_call = deferred;
-                            }
-                        }
-                        StepProgress::Boundary { consumed, written } => {
-                            self.at_boundary = true;
-                            return Ok(BoundaryAwareProgress::Boundary {
-                                consumed: in_pos + consumed,
-                                written: out_pos + written,
-                            });
-                        }
+            let answer = self
+                .inner
+                .step(rest, &mut output[out_pos..])
+                .map_err(|e| {
+                    e.validated(rest.len(), room)
+                        .unwrap_or_else(|violation| violation)
+                })
+                .and_then(|progress| progress.validated(rest.len(), room, P));
+            match answer {
+                Ok(StepProgress::Converted {
+                    consumed,
+                    written,
+                    deferred,
+                }) => {
+                    in_pos += consumed;
+                    out_pos += written;
+                    if deferred > 0 {
+                        self.in_staged.copy_from(&input[in_pos..in_pos + deferred]);
+                        in_pos += deferred;
+                        max_give_back_this_call = deferred;
                     }
                 }
-                Err(e) => match e.validated(rest.len(), room) {
-                    Ok(e) => {
-                        in_pos += e.consumed;
-                        out_pos += e.written;
-                        self.fail(e);
-                    }
-                    Err(violation) => self.fail(violation),
-                },
+                Ok(StepProgress::Boundary { consumed, written }) => {
+                    self.at_boundary = true;
+                    return Ok(BoundaryAwareProgress::Boundary {
+                        consumed: in_pos + consumed,
+                        written: out_pos + written,
+                    });
+                }
+                // A contract violation has the counts 0.
+                Err(e) => {
+                    in_pos += e.consumed;
+                    out_pos += e.written;
+                    self.fail(e);
+                }
             }
 
             // The loop ends:
