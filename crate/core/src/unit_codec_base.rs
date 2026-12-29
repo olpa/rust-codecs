@@ -223,18 +223,25 @@
 // A format can end its data inside the stream. For example, `"` ends
 // a JSON string, and the bytes after it belong to the caller. The
 // inner codec reports the end with `Boundary`, from `step` or from
-// `step_staged`. The base gives the staged bytes after the end back to
-// the caller, as after an error, and reports
-// [`BoundaryAwareProgress::Boundary`]. The staged output from before
-// the end waits for `finish`.
+// `step_staged`. `consumed` includes the end marker: the inner codec
+// detects the marker, so it consumes it. Some formats have no marker.
+// For example, a run of digits ends at the first other byte. Such a
+// byte only shows the end. It belongs to the caller, and is not
+// consumed.
+//
+// The base gives the staged bytes after `consumed` back to the caller,
+// as after an error, and reports [`BoundaryAwareProgress::Boundary`].
+// The staged output from before the end waits for `finish`.
 //
 // The base can give back only the bytes of the current call. Thus the
-// staged input must not keep an end for a later call. The inner codec
-// reports the end as soon as it sees it:
+// inner codec follows two rules:
 //
-// - `step` does not defer bytes past an end.
-// - `step_staged` reports `Boundary` when the end is in the staged
-//   input, not `NeedMore` or `Done`.
+// - Report the end as soon as you see it. `step` does not defer bytes
+//   past an end. `step_staged` reports `Boundary` when the end is in
+//   the staged input, not `NeedMore` or `Done`.
+// - See the end with at most one byte after `consumed`. The slow path
+//   adds one byte for each `NeedMore`, so the last byte is from the
+//   current call.
 //
 // A codec without an end in its data wraps the base in
 // [`BoundaryAwareCodecAsCodec`](crate::BoundaryAwareCodecAsCodec).
@@ -435,8 +442,8 @@ pub enum StepProgress {
         deferred: usize,
     },
     /// The data of the stream ends after the first `consumed` bytes of
-    /// the input. The call wrote `written` bytes. The bytes after
-    /// `consumed` are not part of the stream.
+    /// the input. They include the end marker. The call wrote `written`
+    /// bytes. The bytes after `consumed` are not part of the stream.
     Boundary { consumed: usize, written: usize },
 }
 
@@ -451,8 +458,9 @@ pub enum StagedProgress {
     /// input, and wrote `written` bytes.
     Done { consumed: usize, written: usize },
     /// The data of the stream ends after the first `consumed` bytes of
-    /// the staged input. The call wrote `written` bytes. The bytes after
-    /// `consumed` are not part of the stream.
+    /// the staged input. They include the end marker. The call wrote
+    /// `written` bytes. The bytes after `consumed` are not part of the
+    /// stream.
     Boundary { consumed: usize, written: usize },
 }
 
@@ -556,9 +564,10 @@ pub trait UnitAlignedInner {
     ///   exact. As an alternative, defer the bad bytes, and
     ///   report them in `step_staged`.
     /// - If the data of the stream ends in `input`, report
-    ///   [`StepProgress::Boundary`]. Do not defer bytes past an end
-    ///   that you can see: the base cannot give such bytes back to the
-    ///   caller after a later boundary.
+    ///   [`StepProgress::Boundary`], with the end marker in `consumed`.
+    ///   Do not defer bytes past an end that you can see: the base
+    ///   cannot give such bytes back to the caller after a later
+    ///   boundary.
     ///
     /// If `output` is full after the call, the base does not take the
     /// deferred bytes. The next call gives these bytes to `step` again.
@@ -578,10 +587,11 @@ pub trait UnitAlignedInner {
     ///   This is how you handle a unit that can be the start of a
     ///   longer unit.
     /// - [`StagedProgress::Boundary`]: the data of the stream ends
-    ///   after the first `consumed` bytes. The base gives the rest back
-    ///   to the caller. When the end is in `staged`, report `Boundary`,
-    ///   not `NeedMore` or `Done`: the base cannot give an end back in a
-    ///   later call.
+    ///   after the first `consumed` bytes, with the end marker in them.
+    ///   The base gives the rest back to the caller. When the end is in
+    ///   `staged`, report `Boundary`, not `NeedMore` or `Done`. See the
+    ///   end with at most one byte after `consumed`: the base cannot
+    ///   give older bytes back.
     /// - An [`Error`]: its `consumed` bytes are bad. The bytes after
     ///   them are not part of the error. Its `written` bytes are the
     ///   output from before the error.
@@ -1026,8 +1036,10 @@ impl<C: UnitAlignedInner, const P: usize, const S: usize> BoundaryAwareCodec
                         continue;
                     }
                     SlowResult::Boundary => {
-                        // The bytes after the end go back to the caller.
-                        // Bytes from an earlier call cannot go back.
+                        // The staged input now holds the bytes after the
+                        // end. By the rule for boundaries, all of them came
+                        // from this call: give them back. If not, the inner
+                        // codec broke the rule.
                         if self.in_staged.len() > max_give_back_this_call {
                             self.violation(SUBCODE_DEFERRED_PAST_BOUNDARY);
                             continue;
@@ -1376,7 +1388,8 @@ mod tests {
     /// - `HL` becomes `*`.
     /// - `H` without `L` after it becomes `?`.
     /// - `!` is invalid. `step` defers it.
-    /// - `.` ends the data. It is not consumed.
+    /// - `.` is the end marker. It ends the data, and is consumed.
+    /// - `|` only shows the end. It ends the data, and is not consumed.
     /// - Other bytes stay the same.
     ///
     /// For example, with `W` = 2, `aHL` becomes `aa**`.
@@ -1396,8 +1409,9 @@ mod tests {
         Out(usize, u8),
         /// More bytes can change the unit.
         Incomplete,
-        /// The end of the data.
-        End,
+        /// The end of the data. The length of the end marker: 1 for
+        /// `.`, 0 for `|`.
+        End(usize),
     }
 
     impl<const W: usize> PairEnc<W> {
@@ -1405,12 +1419,23 @@ mod tests {
             UnitCodecBase::new(PairEnc)
         }
 
+        /// The length of the end marker if `byte` ends the data.
+        fn end_len(byte: u8) -> Option<usize> {
+            match byte {
+                b'.' => Some(1),
+                b'|' => Some(0),
+                _ => None,
+            }
+        }
+
         /// Classify the unit at the start of `bytes`. `bytes` is not
         /// empty.
         fn classify(bytes: &[u8], at_end: bool) -> Result<PairUnit, Error> {
+            if let Some(len) = Self::end_len(bytes[0]) {
+                return Ok(PairUnit::End(len));
+            }
             match bytes[0] {
                 b'!' => Err(error(ErrorKind::CorruptStream, PAIR_SUBCODE_INVALID, 1, 0)),
-                b'.' => Ok(PairUnit::End),
                 b'H' => match bytes.get(1) {
                     Some(b'L') => Ok(PairUnit::Out(2, b'*')),
                     Some(_) => Ok(PairUnit::Out(1, b'?')),
@@ -1442,7 +1467,12 @@ mod tests {
                         written += W;
                     }
                     Ok(PairUnit::Incomplete) => return Ok(defer(input.len() - consumed)),
-                    Ok(PairUnit::End) => return Ok(StepProgress::Boundary { consumed, written }),
+                    Ok(PairUnit::End(len)) => {
+                        return Ok(StepProgress::Boundary {
+                            consumed: consumed + len,
+                            written,
+                        });
+                    }
                     Err(_) => return Ok(defer(1)),
                 }
             }
@@ -1453,8 +1483,8 @@ mod tests {
             })
         }
 
-        /// Convert one unit. If `.` follows it, report the unit and the
-        /// end in one result.
+        /// Convert one unit. If the end follows it, report the unit and
+        /// the end in one result.
         fn step_staged(
             &mut self,
             staged: &[u8],
@@ -1463,9 +1493,9 @@ mod tests {
             match Self::classify(staged, false)? {
                 PairUnit::Out(consumed, out) => {
                     output[..W].fill(out);
-                    if staged.get(consumed) == Some(&b'.') {
+                    if let Some(len) = staged.get(consumed).copied().and_then(Self::end_len) {
                         return Ok(StagedProgress::Boundary {
-                            consumed,
+                            consumed: consumed + len,
                             written: W,
                         });
                     }
@@ -1475,8 +1505,8 @@ mod tests {
                     })
                 }
                 PairUnit::Incomplete => Ok(StagedProgress::NeedMore),
-                PairUnit::End => Ok(StagedProgress::Boundary {
-                    consumed: 0,
+                PairUnit::End(len) => Ok(StagedProgress::Boundary {
+                    consumed: len,
                     written: 0,
                 }),
             }
@@ -1844,45 +1874,52 @@ mod tests {
 
     #[test]
     fn boundaries_do_not_depend_on_the_splits() {
-        // "." ends the data. The bytes after it are not consumed.
-        check_any_split(PairEnc::<1>::base, b"aH.x", b"a?", &[(2, BOUNDARY)]);
-        check_any_split(PairEnc::<1>::base, b"aHL.HL", b"a*", &[(3, BOUNDARY)]);
-        check_any_split(PairEnc::<1>::base, b"H.", b"?", &[(1, BOUNDARY)]);
-        check_any_split(PairEnc::<1>::base, b".a", b"", &[(0, BOUNDARY)]);
-        check_any_split(PairEnc::<2>::base, b"aH.x", b"aa??", &[(2, BOUNDARY)]);
-        check_any_split(PairEnc::<2>::base, b"aHL.HL", b"aa**", &[(3, BOUNDARY)]);
+        // "." is the end marker: it is consumed.
+        check_any_split(PairEnc::<1>::base, b"aH.x", b"a?", &[(3, BOUNDARY)]);
+        check_any_split(PairEnc::<1>::base, b"aHL.HL", b"a*", &[(4, BOUNDARY)]);
+        check_any_split(PairEnc::<1>::base, b"H.", b"?", &[(2, BOUNDARY)]);
+        check_any_split(PairEnc::<1>::base, b".a", b"", &[(1, BOUNDARY)]);
+        check_any_split(PairEnc::<2>::base, b"aH.x", b"aa??", &[(3, BOUNDARY)]);
+        check_any_split(PairEnc::<2>::base, b"aHL.HL", b"aa**", &[(4, BOUNDARY)]);
+        // "|" only shows the end: it is not consumed.
+        check_any_split(PairEnc::<1>::base, b"aH|x", b"a?", &[(2, BOUNDARY)]);
+        check_any_split(PairEnc::<1>::base, b"H|", b"?", &[(1, BOUNDARY)]);
+        check_any_split(PairEnc::<1>::base, b"|a", b"", &[(0, BOUNDARY)]);
+        check_any_split(PairEnc::<2>::base, b"aH|x", b"aa??", &[(2, BOUNDARY)]);
     }
 
     #[test]
     fn boundary_from_the_slow_path_leaves_the_staged_output_for_finish() {
-        // "H" waits for the next byte. "." makes it a lone "H", and ends
-        // the data. "." goes back to the caller. The output "??" waits
-        // for `finish`.
-        let mut base = PairEnc::<2>::base();
-        let mut out = [0u8; 8];
-        let progress = base.process_bounded(b"H", &mut out).unwrap();
-        assert_eq!(
-            progress,
-            BoundaryAwareProgress::InputConsumed { written: 0 }
-        );
-        let progress = base.process_bounded(b".x", &mut out).unwrap();
-        assert_eq!(
-            progress,
-            BoundaryAwareProgress::Boundary {
-                consumed: 0,
-                written: 0
-            }
-        );
-        assert_eq!(base.in_staged_len(), 0);
-        assert_eq!(base.out_staged_len(), 2);
+        // "H" waits for the next byte. The next byte makes it a lone
+        // "H", and ends the data. "." is consumed. "|" goes back to the
+        // caller. The output "??" waits for `finish`.
+        for (input, consumed) in [(b".x", 1), (b"|x", 0)] {
+            let mut base = PairEnc::<2>::base();
+            let mut out = [0u8; 8];
+            let progress = base.process_bounded(b"H", &mut out).unwrap();
+            assert_eq!(
+                progress,
+                BoundaryAwareProgress::InputConsumed { written: 0 }
+            );
+            let progress = base.process_bounded(input, &mut out).unwrap();
+            assert_eq!(
+                progress,
+                BoundaryAwareProgress::Boundary {
+                    consumed,
+                    written: 0
+                }
+            );
+            assert_eq!(base.in_staged_len(), 0);
+            assert_eq!(base.out_staged_len(), 2);
 
-        assert_eq!(base.finish(&mut out[..1]), Ok(DrainProgress::OutputFilled));
-        assert_eq!(&out[..1], b"?");
-        assert_eq!(
-            base.finish(&mut out),
-            Ok(DrainProgress::Done { written: 1 })
-        );
-        assert_eq!(&out[..1], b"?");
+            assert_eq!(base.finish(&mut out[..1]), Ok(DrainProgress::OutputFilled));
+            assert_eq!(&out[..1], b"?");
+            assert_eq!(
+                base.finish(&mut out),
+                Ok(DrainProgress::Done { written: 1 })
+            );
+            assert_eq!(&out[..1], b"?");
+        }
     }
 
     #[test]
@@ -1893,12 +1930,12 @@ mod tests {
         assert_eq!(
             progress,
             BoundaryAwareProgress::Boundary {
-                consumed: 1,
+                consumed: 2,
                 written: 1
             }
         );
         assert_eq!(
-            base.process_bounded(b".b", &mut out),
+            base.process_bounded(b"b", &mut out),
             Err(violation(Error::SUBCODE_AFTER_BOUNDARY, 0))
         );
         assert_eq!(base.flush(&mut out), Ok(DrainProgress::Done { written: 0 }));

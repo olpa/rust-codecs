@@ -151,6 +151,13 @@ report `BoundaryAwareProgress::Boundary`. This means the input of the logical
 stream ended right here, inside this `input` slice. Bytes past that
 point belong to whatever comes next.
 
+If the format has an end marker, such as the closing quote of a string
+or the trailer of a gzip member, the codec consumes it: `consumed`
+includes the marker. The codec detects the marker, so the caller does
+not need to know it. A byte that only shows the end, such as the first
+non-digit after a number, belongs to the next data. The codec does not
+consume it.
+
 One example is parsing a token embedded in a larger stream.
 `core/tests/tokenizer.rs` is the worked example: a small hand-written
 parser drives a `BoundaryAwareCodec` one step at a time instead of

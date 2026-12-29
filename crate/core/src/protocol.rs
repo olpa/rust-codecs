@@ -217,9 +217,15 @@ pub enum BoundaryAwareProgress {
     /// The call filled all of `output` and took `consumed` bytes of
     /// input. `consumed` may be zero.
     OutputFilled { consumed: usize },
-    /// The input of the current logical stream ended in-band. `consumed` and
-    /// `written` need not reach the buffer lengths. The codec can have
-    /// more output to write. [`DrainCodec::finish`] writes it.
+    /// The input of the current logical stream ended in-band. `consumed`
+    /// covers the stream up to its end, with the in-band end marker, such
+    /// as the closing quote of a string or the trailer of a gzip member.
+    /// A byte that only shows the end belongs to the data after the
+    /// stream, and is not consumed.
+    ///
+    /// `consumed` and `written` need not reach the buffer lengths. The
+    /// codec can have more output to write. [`DrainCodec::finish`]
+    /// writes it.
     Boundary { consumed: usize, written: usize },
 }
 
