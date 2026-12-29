@@ -692,17 +692,27 @@ pub struct UnitCodecBase<C, const P: usize, const S: usize> {
     at_boundary: bool,
 }
 
-/// How [`UnitCodecBase::slow_step`] ended.
-enum SlowStep {
+/// The answer of the inner codec in the slow path, checked by
+/// [`UnitCodecBase::slow_step`].
+struct SlowStep {
+    /// The number of bytes to remove from the start of the staged input.
+    consumed: usize,
+    /// The number of bytes that the inner codec wrote into the staging
+    /// buffer.
+    written: usize,
+    result: SlowResult,
+}
+
+/// How the slow path ended.
+enum SlowResult {
     /// The staged input needs one more input byte.
     NeedMore,
-    /// A unit is converted into the staging buffer.
+    /// A unit is converted.
     Converted,
-    /// The data of the stream ends. The output before the end is
-    /// staged.
+    /// The data of the stream ends after the converted bytes.
     Boundary,
-    /// An error is pending.
-    Failed,
+    /// An error of the inner codec, or a contract violation.
+    Failed(Error),
 }
 
 impl<C: UnitAlignedInner, const P: usize, const S: usize> UnitCodecBase<C, P, S> {
@@ -765,10 +775,10 @@ impl<C: UnitAlignedInner, const P: usize, const S: usize> UnitCodecBase<C, P, S>
     }
 
     /// Remove the last staged bytes that this call took from its input,
-    /// at most `staged_this_call`. Return their number. The call reports
+    /// at most `max`. Return their number. The call reports
     /// them as not consumed.
-    fn give_back(&mut self, staged_this_call: usize) -> usize {
-        let back = staged_this_call.min(self.in_staged.len());
+    fn give_back(&mut self, max: usize) -> usize {
+        let back = max.min(self.in_staged.len());
         self.in_staged.drop_back(back);
         back
     }
@@ -776,12 +786,9 @@ impl<C: UnitAlignedInner, const P: usize, const S: usize> UnitCodecBase<C, P, S>
     /// Give the staged input to the inner codec, and check its answer.
     /// The staging buffer must be empty.
     ///
-    /// - `NeedMore`: nothing changes.
-    /// - `Converted` and `Boundary`: the converted bytes are removed from
-    ///   the staged input, and the output is staged.
-    /// - `Failed`: an error is pending. For an error of the inner codec,
-    ///   the bad bytes are removed from the staged input, and the
-    ///   output from before the error is staged.
+    /// The inner codec writes into the staging buffer, but the base
+    /// does not change: the caller applies the counts. A contract
+    /// violation has the counts 0.
     fn slow_step(&mut self) -> SlowStep {
         debug_assert!(
             self.out_staged.is_empty(),
@@ -791,36 +798,34 @@ impl<C: UnitAlignedInner, const P: usize, const S: usize> UnitCodecBase<C, P, S>
         let result = self
             .inner
             .step_staged(self.in_staged.as_slice(), &mut self.out_staged.buf);
+        let step = |consumed, written, result| SlowStep {
+            consumed,
+            written,
+            result,
+        };
+        let violation = |subcode| {
+            let e = error(ErrorKind::ContractViolation, subcode, 0, 0);
+            step(0, 0, SlowResult::Failed(e))
+        };
         match result {
             Ok(progress) => {
                 if let Err(subcode) = progress.check(staged_len, S) {
-                    self.violation(subcode);
-                    return SlowStep::Failed;
+                    return violation(subcode);
                 }
-                let (consumed, written, step) = match progress {
-                    StagedProgress::NeedMore => return SlowStep::NeedMore,
+                match progress {
+                    StagedProgress::NeedMore => step(0, 0, SlowResult::NeedMore),
                     StagedProgress::Done { consumed, written } => {
-                        (consumed, written, SlowStep::Converted)
+                        step(consumed, written, SlowResult::Converted)
                     }
                     StagedProgress::Boundary { consumed, written } => {
-                        (consumed, written, SlowStep::Boundary)
+                        step(consumed, written, SlowResult::Boundary)
                     }
-                };
-                self.in_staged.drop_front(consumed);
-                self.out_staged.commit(written);
-                step
-            }
-            Err(e) => {
-                match e.validated(staged_len, S) {
-                    Ok(e) => {
-                        self.in_staged.drop_front(e.consumed);
-                        self.out_staged.commit(e.written);
-                        self.fail(e);
-                    }
-                    Err(violation) => self.fail(violation),
                 }
-                SlowStep::Failed
             }
+            Err(e) => match e.validated(staged_len, S) {
+                Ok(e) => step(e.consumed, e.written, SlowResult::Failed(e)),
+                Err(violation) => step(0, 0, SlowResult::Failed(violation)),
+            },
         }
     }
 
@@ -978,10 +983,10 @@ impl<C: UnitAlignedInner, const P: usize, const S: usize> BoundaryAwareCodec
         }
         let mut in_pos = 0;
         let mut out_pos = 0;
-        // The slow path can take bytes from `input` that come after the
-        // bad bytes. To keep the error position exact, the base gives
-        // them back.
-        let mut staged_this_call = 0;
+        // The slow path can take bytes from `input` that come after bad
+        // bytes or after the end of the data. The base gives them back to
+        // the caller.
+        let mut max_give_back_this_call = 0;
         loop {
             //
             // Write the staged bytes, then report a pending error
@@ -1006,41 +1011,44 @@ impl<C: UnitAlignedInner, const P: usize, const S: usize> BoundaryAwareCodec
             // Slow path: convert the staged input
             //
             if !self.in_staged.is_empty() {
-                match self.slow_step() {
-                    SlowStep::NeedMore => {
+                let step = self.slow_step();
+                self.in_staged.drop_front(step.consumed);
+                self.out_staged.commit(step.written);
+                match step.result {
+                    SlowResult::NeedMore => {
                         if self.in_staged.len() == P {
                             self.violation(SUBCODE_UNIT_TOO_LONG);
                             continue;
                         }
                     }
-                    SlowStep::Converted => {
-                        staged_this_call = staged_this_call.min(self.in_staged.len());
+                    SlowResult::Converted => {
+                        max_give_back_this_call = max_give_back_this_call.min(self.in_staged.len());
                         continue;
                     }
-                    SlowStep::Boundary => {
+                    SlowResult::Boundary => {
                         // The bytes after the end go back to the caller.
                         // Bytes from an earlier call cannot go back.
-                        if self.in_staged.len() > staged_this_call {
+                        if self.in_staged.len() > max_give_back_this_call {
                             self.violation(SUBCODE_DEFERRED_PAST_BOUNDARY);
                             continue;
                         }
-                        in_pos -= self.give_back(staged_this_call);
+                        in_pos -= self.give_back(max_give_back_this_call);
                         self.at_boundary = true;
                         return Ok(BoundaryAwareProgress::Boundary {
                             consumed: in_pos,
                             written: out_pos,
                         });
                     }
-                    SlowStep::Failed => {
-                        // The error is pending. The top of the loop
-                        // reports it, after the staged output from
-                        // before it.
+                    SlowResult::Failed(e) => {
+                        // The top of the loop reports the error, after
+                        // the staged output from before it.
+                        self.fail(e);
                         //
                         // The bytes after the error that came from
                         // `input` go back to the caller.
-                        let back = self.give_back(staged_this_call);
+                        let back = self.give_back(max_give_back_this_call);
                         in_pos -= back;
-                        staged_this_call -= back;
+                        max_give_back_this_call -= back;
                         continue;
                     }
                 }
@@ -1059,7 +1067,7 @@ impl<C: UnitAlignedInner, const P: usize, const S: usize> BoundaryAwareCodec
                 // The slow path needs one more byte.
                 self.in_staged.push(input[in_pos]);
                 in_pos += 1;
-                staged_this_call += 1;
+                max_give_back_this_call += 1;
                 continue;
             }
 
@@ -1088,7 +1096,7 @@ impl<C: UnitAlignedInner, const P: usize, const S: usize> BoundaryAwareCodec
                             if deferred > 0 && out_pos < output.len() {
                                 self.in_staged.copy_from(&input[in_pos..in_pos + deferred]);
                                 in_pos += deferred;
-                                staged_this_call = deferred;
+                                max_give_back_this_call = deferred;
                             }
                         }
                         StepProgress::Boundary { consumed, written } => {
