@@ -770,12 +770,14 @@ impl<C: UnitAlignedInner, const P: usize, const S: usize> UnitCodecBase<C, P, S>
         self.pending_error = Some(e);
     }
 
-    /// Write the staged bytes into `output`. Then report a pending
-    /// error, with 0 consumed bytes.
-    fn write_pending(&mut self, output: &mut [u8]) -> Result<DrainProgress, Error> {
-        let DrainProgress::Done { written } = self.out_staged.drain(output) else {
+    /// Write the staged bytes into `output`, from `out_pos` on. Then
+    /// report a pending error, with 0 consumed bytes. The written counts
+    /// include the `out_pos` bytes before.
+    fn write_pending(&mut self, output: &mut [u8], out_pos: usize) -> Result<DrainProgress, Error> {
+        let DrainProgress::Done { written } = self.out_staged.drain(&mut output[out_pos..]) else {
             return Ok(DrainProgress::OutputFilled);
         };
+        let written = out_pos + written;
         if let Some(e) = self.pending_error.take() {
             return Err(Error {
                 consumed: 0,
@@ -791,7 +793,7 @@ impl<C: UnitAlignedInner, const P: usize, const S: usize> DrainCodec for UnitCod
     /// Write the staged bytes. Then report a pending error.
     fn flush(&mut self, output: &mut [u8]) -> Result<DrainProgress, Error> {
         self.phase.check_open()?;
-        self.write_pending(output)
+        self.write_pending(output, 0)
     }
 
     /// End the stream.
@@ -832,24 +834,15 @@ impl<C: UnitAlignedInner, const P: usize, const S: usize> DrainCodec for UnitCod
             }
         }
 
-        // At most two passes: after the end of the inner stream, the
-        // phase is `Finishing`, or an error is pending.
-        loop {
-            match self.write_pending(&mut output[written..]) {
-                Ok(DrainProgress::Done { written: drained }) => written += drained,
-                Ok(DrainProgress::OutputFilled) => return Ok(DrainProgress::OutputFilled),
-                Err(e) => {
-                    return Err(Error {
-                        written: written + e.written,
-                        ..e
-                    });
-                }
-            }
-            if !self.phase.is_open() {
-                self.phase.finish_done();
-                return Ok(DrainProgress::Done { written });
-            }
+        //
+        // Write the staged bytes
+        //
+        written = match self.write_pending(output, written)? {
+            DrainProgress::Done { written } => written,
+            DrainProgress::OutputFilled => return Ok(DrainProgress::OutputFilled),
+        };
 
+        if self.phase.is_open() {
             //
             // End the stream of the inner codec
             //
@@ -889,7 +882,18 @@ impl<C: UnitAlignedInner, const P: usize, const S: usize> DrainCodec for UnitCod
                     self.fail(e);
                 }
             }
+
+            //
+            // Write the staged bytes, then report the error of `end`
+            //
+            written = match self.write_pending(output, written)? {
+                DrainProgress::Done { written } => written,
+                DrainProgress::OutputFilled => return Ok(DrainProgress::OutputFilled),
+            };
         }
+
+        self.phase.finish_done();
+        Ok(DrainProgress::Done { written })
     }
 }
 
@@ -941,17 +945,16 @@ impl<C: UnitAlignedInner, const P: usize, const S: usize> BoundaryAwareCodec
             // Write the staged bytes, then report a pending error
             //
             if !self.out_staged.is_empty() || self.pending_error.is_some() {
-                match self.write_pending(&mut output[out_pos..]) {
-                    Ok(DrainProgress::Done { written }) => out_pos += written,
+                match self.write_pending(output, out_pos) {
+                    Ok(DrainProgress::Done { written }) => out_pos = written,
                     Ok(DrainProgress::OutputFilled) => {
                         return Ok(BoundaryAwareProgress::OutputFilled { consumed: in_pos });
                     }
                     Err(e) => {
                         return Err(Error {
                             consumed: in_pos,
-                            written: out_pos + e.written,
                             ..e
-                        });
+                        })
                     }
                 }
             }
