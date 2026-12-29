@@ -229,12 +229,12 @@
 // the end waits for `finish`.
 //
 // The base can give back only the bytes of the current call. Thus the
-// staged input must not keep an end for a later call:
+// staged input must not keep an end for a later call. The inner codec
+// reports the end as soon as it sees it:
 //
-// - `step` does not defer bytes past an end that it can see.
-// - `step_staged` does not report `NeedMore` when it can see an end.
-// - When a call returns `OutputFilled`, the base gives back the staged
-//   bytes of this call. The next call gets them again as input.
+// - `step` does not defer bytes past an end.
+// - `step_staged` reports `Boundary` when the end is in the staged
+//   input, not `NeedMore` or `Done`.
 //
 // A codec without an end in its data wraps the base in
 // [`BoundaryAwareCodecAsCodec`](crate::BoundaryAwareCodecAsCodec).
@@ -579,8 +579,9 @@ pub trait UnitAlignedInner {
     ///   longer unit.
     /// - [`StagedProgress::Boundary`]: the data of the stream ends
     ///   after the first `consumed` bytes. The base gives the rest back
-    ///   to the caller. Do not report `NeedMore` when you can see an
-    ///   end.
+    ///   to the caller. When the end is in `staged`, report `Boundary`,
+    ///   not `NeedMore` or `Done`: the base cannot give an end back in a
+    ///   later call.
     /// - An [`Error`]: its `consumed` bytes are bad. The bytes after
     ///   them are not part of the error. Its `written` bytes are the
     ///   output from before the error.
@@ -666,8 +667,6 @@ pub fn utf8_start(bytes: &[u8], max: usize) -> Utf8Start<'_> {
 ///   staging buffer is empty.
 /// - After a call that reported `InputConsumed` or `Done`, the staging
 ///   buffer is empty.
-/// - At the start of a call, the staged input has only bytes that
-///   `step` deferred or that `step_staged` answered with `NeedMore`.
 /// - The phase becomes `Finishing` exactly when the inner codec has
 ///   ended its stream. After that, the base does not call the
 ///   inner codec again.
@@ -991,13 +990,7 @@ impl<C: UnitAlignedInner, const P: usize, const S: usize> BoundaryAwareCodec
                 match self.write_pending(&mut output[out_pos..]) {
                     Ok(DrainProgress::Done { written }) => out_pos += written,
                     Ok(DrainProgress::OutputFilled) => {
-                        // The next call gets the staged bytes of this
-                        // call again as input. Thus the staged input
-                        // never keeps an end for a later call.
-                        let back = self.give_back(staged_this_call);
-                        return Ok(BoundaryAwareProgress::OutputFilled {
-                            consumed: in_pos - back,
-                        });
+                        return Ok(BoundaryAwareProgress::OutputFilled { consumed: in_pos });
                     }
                     Err(e) => {
                         return Err(Error {
@@ -1060,10 +1053,7 @@ impl<C: UnitAlignedInner, const P: usize, const S: usize> BoundaryAwareCodec
                 return Ok(BoundaryAwareProgress::InputConsumed { written: out_pos });
             }
             if out_pos == output.len() {
-                let back = self.give_back(staged_this_call);
-                return Ok(BoundaryAwareProgress::OutputFilled {
-                    consumed: in_pos - back,
-                });
+                return Ok(BoundaryAwareProgress::OutputFilled { consumed: in_pos });
             }
             if !self.in_staged.is_empty() {
                 // The slow path needs one more byte.
@@ -1816,10 +1806,10 @@ mod tests {
     }
 
     #[test]
-    fn output_filled_gives_back_the_staged_input_of_the_call() {
+    fn finish_converts_the_staged_input_before_the_end() {
         // "HX" is a lone "H", then "X". The 1-byte output takes only
-        // "?" of "??". "X" goes back to the caller: the call does not
-        // consume it.
+        // "?" of "??", so "X" stays as staged input. `finish` must
+        // convert "X" itself, and give `end` only what is left.
         let mut base = PairEnc::<2>::base();
         let mut out = [0u8; 8];
         let progress = base.process_bounded(b"H", &mut out).unwrap();
@@ -1830,16 +1820,13 @@ mod tests {
         let progress = base.process_bounded(b"X", &mut out[..1]).unwrap();
         assert_eq!(
             progress,
-            BoundaryAwareProgress::OutputFilled { consumed: 0 }
+            BoundaryAwareProgress::OutputFilled { consumed: 1 }
         );
         assert_eq!(&out[..1], b"?");
-        assert_eq!(base.in_staged_len(), 0);
+        assert_eq!(base.in_staged_len(), 1);
 
-        let progress = base.process_bounded(b"X", &mut out).unwrap();
-        assert_eq!(
-            progress,
-            BoundaryAwareProgress::InputConsumed { written: 3 }
-        );
+        let progress = base.finish(&mut out).unwrap();
+        assert_eq!(progress, DrainProgress::Done { written: 3 });
         assert_eq!(&out[..3], b"?XX");
     }
 
