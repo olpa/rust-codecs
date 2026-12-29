@@ -508,10 +508,18 @@ impl StepProgress {
 
 impl StagedProgress {
     /// Check the counts of a `step_staged` call that got `staged_len`
-    /// bytes of staged input and `output_len` bytes of output. A bad
+    /// bytes of staged input and `output_len` bytes of output.
+    /// `max_staged` is the size of the buffer of the staged input. A bad
     /// answer becomes a contract violation.
-    fn validated(self, staged_len: usize, output_len: usize) -> Result<Self, Error> {
+    fn validated(
+        self,
+        staged_len: usize,
+        max_staged: usize,
+        output_len: usize,
+    ) -> Result<Self, Error> {
         let subcode = match self {
+            // The buffer is full: the base cannot add a byte.
+            StagedProgress::NeedMore if staged_len == max_staged => SUBCODE_UNIT_TOO_LONG,
             StagedProgress::NeedMore => return Ok(self),
             StagedProgress::Done { consumed, written } => {
                 if consumed > staged_len || written > output_len {
@@ -956,14 +964,9 @@ impl<C: UnitAlignedInner, const P: usize, const S: usize> BoundaryAwareCodec
                         e.validated(staged_len, S)
                             .unwrap_or_else(|violation| violation)
                     })
-                    .and_then(|progress| progress.validated(staged_len, S));
+                    .and_then(|progress| progress.validated(staged_len, P, S));
                 match answer {
-                    Ok(StagedProgress::NeedMore) => {
-                        if self.in_staged.len() == P {
-                            self.violation(SUBCODE_UNIT_TOO_LONG);
-                            continue;
-                        }
-                    }
+                    Ok(StagedProgress::NeedMore) => {}
                     Ok(StagedProgress::Done { consumed, written }) => {
                         self.in_staged.drop_front(consumed);
                         self.out_staged.commit(written);
@@ -1047,11 +1050,9 @@ impl<C: UnitAlignedInner, const P: usize, const S: usize> BoundaryAwareCodec
                 }) => {
                     in_pos += consumed;
                     out_pos += written;
-                    if deferred > 0 {
-                        self.in_staged.copy_from(&input[in_pos..in_pos + deferred]);
-                        in_pos += deferred;
-                        max_give_back_this_call = deferred;
-                    }
+                    self.in_staged.copy_from(&input[in_pos..in_pos + deferred]);
+                    in_pos += deferred;
+                    max_give_back_this_call = deferred;
                 }
                 Ok(StepProgress::Boundary { consumed, written }) => {
                     self.at_boundary = true;
