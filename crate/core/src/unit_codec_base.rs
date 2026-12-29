@@ -824,6 +824,10 @@ impl<C: UnitAlignedInner, const P: usize, const S: usize> DrainCodec for UnitCod
         }
 
         let mut written = 0;
+
+        //
+        // Strong flush: convert all that does not need more input
+        //
         if self.phase.is_open() && !self.at_boundary {
             match self.process_bounded(&[], output)? {
                 BoundaryAwareProgress::OutputFilled { .. } => {
@@ -846,38 +850,26 @@ impl<C: UnitAlignedInner, const P: usize, const S: usize> DrainCodec for UnitCod
             //
             // End the stream of the inner codec
             //
-            debug_assert!(
-                self.out_staged.is_empty(),
-                "finish: `out_staged` should be empty"
-            );
             let partial_len = self.in_staged.len();
-            let answer = self
+            let result = self
                 .inner
-                .end(self.in_staged.as_slice(), &mut self.out_staged.buf)
-                .map_err(|e| {
-                    e.validated(partial_len, S)
-                        .unwrap_or_else(|violation| violation)
-                })
-                .and_then(|end_written| {
-                    if end_written > S {
-                        Err(error(
-                            ErrorKind::ContractViolation,
-                            Error::SUBCODE_BYTE_COUNT_CLAIM,
-                            0,
-                            0,
-                        ))
-                    } else {
-                        Ok(end_written)
-                    }
-                });
+                .end(self.in_staged.as_slice(), &mut self.out_staged.buf);
             self.in_staged.clear();
-            match answer {
+            match result {
+                Ok(end_written) if end_written > S => {
+                    self.violation(Error::SUBCODE_BYTE_COUNT_CLAIM);
+                }
                 Ok(end_written) => {
                     self.out_staged.commit(end_written);
+                    // The inner stream has ended. From now on, `finish` only
+                    // writes the staged bytes, and the base does not call the
+                    // inner codec.
                     self.phase.start_finish();
                 }
-                // A contract violation has the counts 0.
                 Err(e) => {
+                    let e = e
+                        .validated(partial_len, S)
+                        .unwrap_or_else(|violation| violation);
                     self.out_staged.commit(e.written);
                     self.fail(e);
                 }
