@@ -485,9 +485,7 @@ impl StepProgress {
                 if consumed == 0 && written == 0 && deferred == 0 {
                     return Err(SUBCODE_NO_PROGRESS);
                 }
-                // The base takes the deferred bytes only when the output
-                // has room.
-                if deferred > max_deferred && written < output_len {
+                if deferred > max_deferred {
                     return Err(SUBCODE_UNIT_TOO_LONG);
                 }
                 Ok(())
@@ -2334,6 +2332,43 @@ mod tests {
             Err(violation(SUBCODE_UNIT_TOO_LONG, 1))
         );
         assert_eq!(base.in_staged_len(), 0);
+    }
+
+    /// An inner codec that fills the output, and defers all input.
+    struct FillsAndDefersAll;
+
+    impl UnitAlignedInner for FillsAndDefersAll {
+        fn step(&mut self, input: &[u8], output: &mut [u8]) -> Result<StepProgress, Error> {
+            output.fill(b'x');
+            Ok(StepProgress::Converted {
+                consumed: 0,
+                written: output.len(),
+                deferred: input.len(),
+            })
+        }
+
+        fn step_staged(
+            &mut self,
+            _staged: &[u8],
+            _output: &mut [u8],
+        ) -> Result<StagedProgress, Error> {
+            Ok(StagedProgress::NeedMore)
+        }
+
+        fn end(&mut self, _partial: &[u8], _output: &mut [u8]) -> Result<usize, Error> {
+            Ok(0)
+        }
+    }
+
+    #[test]
+    fn rejects_a_unit_that_is_too_long_when_the_output_is_full() {
+        // The base takes the deferred bytes also when the output is full.
+        let mut base = UnitCodecBase::<FillsAndDefersAll, 2, 1>::new(FillsAndDefersAll);
+        let mut out = [0u8; 1];
+        assert_eq!(
+            base.process_bounded(b"abc", &mut out),
+            Err(violation(SUBCODE_UNIT_TOO_LONG, 0))
+        );
     }
 
     // ----
