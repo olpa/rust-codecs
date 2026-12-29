@@ -784,15 +784,6 @@ impl<C: UnitAlignedInner, const P: usize, const S: usize> UnitCodecBase<C, P, S>
         self.pending_error = Some(e);
     }
 
-    /// Remove the last staged bytes that this call took from its input,
-    /// at most `max`. Return their number. The call reports
-    /// them as not consumed.
-    fn give_back(&mut self, max: usize) -> usize {
-        let back = max.min(self.in_staged.len());
-        self.in_staged.drop_back(back);
-        back
-    }
-
     /// Give the staged input to the inner codec, and check its answer.
     /// The staging buffer must be empty.
     ///
@@ -1024,6 +1015,7 @@ impl<C: UnitAlignedInner, const P: usize, const S: usize> BoundaryAwareCodec
                 let step = self.slow_step();
                 self.in_staged.drop_front(step.consumed);
                 self.out_staged.commit(step.written);
+                max_give_back_this_call = max_give_back_this_call.min(self.in_staged.len());
                 match step.result {
                     SlowResult::NeedMore => {
                         if self.in_staged.len() == P {
@@ -1031,10 +1023,7 @@ impl<C: UnitAlignedInner, const P: usize, const S: usize> BoundaryAwareCodec
                             continue;
                         }
                     }
-                    SlowResult::Converted => {
-                        max_give_back_this_call = max_give_back_this_call.min(self.in_staged.len());
-                        continue;
-                    }
+                    SlowResult::Converted => continue,
                     SlowResult::Boundary => {
                         // The staged input now holds the bytes after the
                         // end. By the rule for boundaries, all of them came
@@ -1044,7 +1033,8 @@ impl<C: UnitAlignedInner, const P: usize, const S: usize> BoundaryAwareCodec
                             self.violation(SUBCODE_DEFERRED_PAST_BOUNDARY);
                             continue;
                         }
-                        in_pos -= self.give_back(max_give_back_this_call);
+                        self.in_staged.drop_back(max_give_back_this_call);
+                        in_pos -= max_give_back_this_call;
                         self.at_boundary = true;
                         return Ok(BoundaryAwareProgress::Boundary {
                             consumed: in_pos,
@@ -1053,14 +1043,15 @@ impl<C: UnitAlignedInner, const P: usize, const S: usize> BoundaryAwareCodec
                     }
                     SlowResult::Failed(e) => {
                         // The top of the loop reports the error, after
-                        // the staged output from before it.
+                        // the staged output from before it. The bytes
+                        // after the error that came from `input` go back
+                        // to the caller. A contract violation clears the
+                        // staged input: then nothing goes back.
                         self.fail(e);
-                        //
-                        // The bytes after the error that came from
-                        // `input` go back to the caller.
-                        let back = self.give_back(max_give_back_this_call);
-                        in_pos -= back;
-                        max_give_back_this_call -= back;
+                        max_give_back_this_call = max_give_back_this_call.min(self.in_staged.len());
+                        self.in_staged.drop_back(max_give_back_this_call);
+                        in_pos -= max_give_back_this_call;
+                        max_give_back_this_call = 0;
                         continue;
                     }
                 }
