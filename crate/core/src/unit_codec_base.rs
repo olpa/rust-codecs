@@ -813,8 +813,7 @@ impl<C: UnitAlignedInner, const P: usize, const S: usize> DrainCodec for UnitCod
     /// ended its stream. Before that, steps 1 and 2 or an error in step
     /// 3 can end the call, and the base stays open, as after `flush`.
     /// After an error in step 3, the next call tries again with no
-    /// staged input. After `Finishing`, `finish` only writes the staged
-    /// bytes.
+    /// staged input.
     ///
     /// When `output` becomes full, the staged bytes stay for the next
     /// call.
