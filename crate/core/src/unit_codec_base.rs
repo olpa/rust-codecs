@@ -142,6 +142,17 @@
 // the first one. If the base is hard to use for a simple codec,
 // authors write their own buffer logic again, and the problems come back.
 //
+// ## Why the base calls `step` in a loop
+//
+// `step` can stop before the end of the input, also when the output
+// has room. Then the base calls `step` again. A stricter contract is
+// possible: `step` converts all that fits, and the base calls it only
+// once. But some codecs check only a part of the input in one call,
+// so that the work stays in proportion to the output. For example, a
+// codec with UTF-8 input checks only about as much input as the
+// output can take. With the stricter contract, each such codec needs
+// its own loop. One loop in the base is simpler.
+//
 // # How the base works
 //
 // ## Terms
