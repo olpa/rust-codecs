@@ -128,6 +128,21 @@ struct Coded {
     next_unit_does_not_fit: bool,
 }
 
+impl Coded {
+    /// The answer of `step`. If the next output unit does not fit, but
+    /// `output` still has room, defer the unit: the slow path puts it
+    /// into the staging buffer first.
+    fn step_progress(&self, input_len: usize, output_len: usize) -> StepProgress {
+        let room_left = self.written < output_len;
+        let input_left = self.read < input_len;
+        StepProgress::Converted {
+            consumed: self.read,
+            written: self.written,
+            stage_next_unit: self.next_unit_does_not_fit && room_left && input_left,
+        }
+    }
+}
+
 /// The final output of the inner codec did not fit into the staging
 /// buffer. This is a bug: [`STAGING_LEN`] is too small.
 fn final_output_too_long() -> Error {
@@ -185,21 +200,7 @@ impl ToUtf8Inner {
 impl UnitAlignedInner for ToUtf8Inner {
     fn step(&mut self, input: &[u8], output: &mut [u8]) -> Result<StepProgress, Error> {
         let coded = self.decode(input, output, false)?;
-        let room_left = coded.written < output.len();
-        let input_left = coded.read < input.len();
-        let deferred = if coded.next_unit_does_not_fit && room_left && input_left {
-            // The decoder reads any bytes, and keeps its partial unit itself.
-            // Thus it does not know where its units end. When its next output
-            // does not fit, it defers one byte.
-            1
-        } else {
-            0
-        };
-        Ok(StepProgress::Converted {
-            consumed: coded.read,
-            written: coded.written,
-            deferred,
-        })
+        Ok(coded.step_progress(input.len(), output.len()))
     }
 
     /// Decode all staged bytes that fit into the staging buffer.
@@ -398,21 +399,12 @@ impl UnitAlignedInner for FromUtf8Inner {
         match utf8_start(input, output.len()) {
             Utf8Start::Text(text) => {
                 let coded = self.encode(text, output, false)?;
-                let deferred = if coded.next_unit_does_not_fit {
-                    text[coded.read..].chars().next().map_or(0, char::len_utf8)
-                } else {
-                    0
-                };
-                Ok(StepProgress::Converted {
-                    consumed: coded.read,
-                    written: coded.written,
-                    deferred,
-                })
+                Ok(coded.step_progress(input.len(), output.len()))
             }
             Utf8Start::Incomplete => Ok(StepProgress::Converted {
                 consumed: 0,
                 written: 0,
-                deferred: input.len(),
+                stage_next_unit: true,
             }),
             Utf8Start::Invalid(n) => Err(Self::invalid(n)),
         }

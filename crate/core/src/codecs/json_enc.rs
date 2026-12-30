@@ -58,8 +58,8 @@ struct JsonEncInner;
 struct Escaped {
     consumed: usize,
     written: usize,
-    /// The length of the character that does not fit.
-    deferred: usize,
+    /// The next character does not fit.
+    stage_next_unit: bool,
 }
 
 impl From<Escaped> for StepProgress {
@@ -67,7 +67,7 @@ impl From<Escaped> for StepProgress {
         StepProgress::Converted {
             consumed: e.consumed,
             written: e.written,
-            deferred: e.deferred,
+            stage_next_unit: e.stage_next_unit,
         }
     }
 }
@@ -87,11 +87,10 @@ impl JsonEncInner {
             if literal.len() > room {
                 let n = literal.floor_char_boundary(room);
                 output[written..written + n].copy_from_slice(&literal.as_bytes()[..n]);
-                let next = literal[n..].chars().next().map_or(0, char::len_utf8);
                 return Escaped {
                     consumed: consumed + n,
                     written: written + n,
-                    deferred: next,
+                    stage_next_unit: true,
                 };
             }
             output[written..written + literal.len()].copy_from_slice(literal.as_bytes());
@@ -109,7 +108,7 @@ impl JsonEncInner {
                 return Escaped {
                     consumed,
                     written,
-                    deferred: 1,
+                    stage_next_unit: true,
                 };
             }
             output[written..written + escaped.len()].copy_from_slice(escaped.as_bytes());
@@ -119,7 +118,7 @@ impl JsonEncInner {
         Escaped {
             consumed,
             written,
-            deferred: 0,
+            stage_next_unit: false,
         }
     }
 
@@ -142,7 +141,7 @@ impl UnitAlignedInner for JsonEncInner {
             Utf8Start::Incomplete => Ok(StepProgress::Converted {
                 consumed: 0,
                 written: 0,
-                deferred: input.len(),
+                stage_next_unit: true,
             }),
             Utf8Start::Invalid(n) => Err(Self::invalid(n)),
         }

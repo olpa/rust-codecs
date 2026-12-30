@@ -573,7 +573,7 @@ impl UnitAlignedInner for DotGroupEncInner {
         Ok(StepProgress::Converted {
             consumed,
             written,
-            deferred: (input.len() - consumed).min(DotGroupEnc::IN_GROUP_LEN),
+            stage_next_unit: consumed < input.len(),
         })
     }
 

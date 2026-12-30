@@ -171,11 +171,11 @@
 //
 // - Fast path: [`UnitAlignedInner::step`] converts whole units from
 //   the input directly into the output. It stops at the first unit
-//   that it cannot convert, and defers the bytes of this unit.
-// - Slow path: the base keeps the deferred bytes as staged input.
-//   [`UnitAlignedInner::step_staged`] converts it into the staging
-//   buffer. If the staged input is an incomplete unit, the base adds
-//   input bytes, one for each call.
+//   that it cannot convert, and defers this unit.
+// - Slow path: the base keeps the first byte of the deferred unit as
+//   staged input. [`UnitAlignedInner::step_staged`] converts it into
+//   the staging buffer. If the staged input is an incomplete unit, the
+//   base adds input bytes, one for each call.
 //
 // ```text
 // input --> step -------------------------------------------> output
@@ -188,7 +188,8 @@
 // 1. Write the staged bytes. Then report a pending error.
 // 2. If there is staged input, call `step_staged`. If it needs more
 //    bytes, add the next input byte.
-// 3. Otherwise, call `step`. Keep its deferred bytes as staged input.
+// 3. Otherwise, call `step`. If it defers a unit, keep the first byte
+//    of the unit as staged input.
 //
 // Thus `step` runs only when the staged input and the staging buffer
 // are empty. The loop ends when the input is consumed, when the output
@@ -302,13 +303,12 @@ use crate::{
 /// counts, or `step_staged` reported `Done` with 0 consumed
 /// bytes.
 pub const SUBCODE_NO_PROGRESS: usize = 0x101;
-/// A unit does not fit into the buffer of the staged input. `step`
-/// defers more bytes than the buffer holds, or `step_staged` needs more
-/// bytes when the buffer is full.
+/// A unit does not fit into the buffer of the staged input:
+/// `step_staged` needs more bytes when the buffer is full.
 pub const SUBCODE_UNIT_TOO_LONG: usize = 0x105;
 /// `step_staged` reported a boundary, and bytes from an earlier call are
 /// after the end. The base cannot give them back to the caller. `step`
-/// deferred bytes past an end, or `step_staged` reported `NeedMore`
+/// deferred a unit past an end, or `step_staged` reported `NeedMore`
 /// for bytes with an end.
 pub const SUBCODE_DEFERRED_PAST_BOUNDARY: usize = 0x106;
 
@@ -380,15 +380,6 @@ impl<const N: usize> Staged<N> {
         self.end = written.min(N);
     }
 
-    /// Replace the staged bytes with `bytes`. At most `N` bytes: the
-    /// bytes after the first `N` are lost.
-    fn copy_from(&mut self, bytes: &[u8]) {
-        debug_assert!(bytes.len() <= N, "Staged::copy_from: {} > {N}", bytes.len());
-        let n = bytes.len().min(N);
-        self.buf[..n].copy_from_slice(&bytes[..n]);
-        self.commit(n);
-    }
-
     /// Add a byte at the end. There must be fewer than `N` bytes: if the
     /// buffer is full, the byte is lost.
     fn push(&mut self, byte: u8) {
@@ -444,12 +435,11 @@ pub enum StepProgress {
     Converted {
         consumed: usize,
         written: usize,
-        /// The length of the unit after `consumed` that the `step` call
-        /// could not convert. The slow path converts it.
-        ///
-        /// Not the count of the rest of `input`: the bytes after this
-        /// unit stay input for the next `step` call.
-        deferred: usize,
+        /// The `step` call deferred the unit after `consumed`. The base
+        /// keeps it as staged input, and the slow path converts it. The
+        /// base takes the bytes of the unit one at a time, as
+        /// `step_staged` asks for them.
+        stage_next_unit: bool,
     },
     /// The data of the stream ends after the first `consumed` bytes of
     /// the input. They include the end marker. The call wrote `written`
@@ -476,31 +466,22 @@ pub enum StagedProgress {
 
 impl StepProgress {
     /// Check the counts of a `step` call that got `input_len` bytes of
-    /// input and `output_len` bytes of output. `max_deferred` is the size
-    /// of the buffer of the staged input. A bad answer becomes a contract
-    /// violation.
-    fn validated(
-        self,
-        input_len: usize,
-        output_len: usize,
-        max_deferred: usize,
-    ) -> Result<Self, Error> {
+    /// input and `output_len` bytes of output. A bad answer becomes a
+    /// contract violation.
+    fn validated(self, input_len: usize, output_len: usize) -> Result<Self, Error> {
         let subcode = match self {
             StepProgress::Converted {
                 consumed,
                 written,
-                deferred,
+                stage_next_unit,
             } => {
+                // A deferred unit has at least one byte after `consumed`.
                 let honest = written <= output_len
-                    && consumed
-                        .checked_add(deferred)
-                        .is_some_and(|n| n <= input_len);
+                    && (consumed < input_len || consumed == input_len && !stage_next_unit);
                 if !honest {
                     Error::SUBCODE_BYTE_COUNT_CLAIM
-                } else if consumed == 0 && written == 0 && deferred == 0 {
+                } else if consumed == 0 && written == 0 && !stage_next_unit {
                     SUBCODE_NO_PROGRESS
-                } else if deferred > max_deferred {
-                    SUBCODE_UNIT_TOO_LONG
                 } else {
                     return Ok(self);
                 }
@@ -564,14 +545,11 @@ pub trait UnitAlignedInner {
     /// path.
     ///
     /// `input` and `output` are not empty. Stop at the first unit that
-    /// you cannot convert, and defer its bytes:
+    /// you cannot convert, and defer it with `stage_next_unit`:
     ///
     /// - the unit that does not fit into the rest of `output`,
     /// - the bad bytes,
-    /// - or the rest of `input`, if it ends inside a unit.
-    ///
-    /// If you keep your own partial unit, you do not know where your
-    /// units end. When your next output does not fit, defer one byte.
+    /// - or the unit at the end of `input`, if `input` ends inside it.
     ///
     /// Rules:
     ///
@@ -588,7 +566,7 @@ pub trait UnitAlignedInner {
     ///   report them in `step_staged`.
     /// - If the data of the stream ends in `input`, report
     ///   [`StepProgress::Boundary`], with the end marker in `consumed`.
-    ///   Do not defer bytes past an end that you can see: the base
+    ///   Do not defer a unit past an end that you can see: the base
     ///   cannot give such bytes back to the caller after a later
     ///   boundary.
     fn step(&mut self, input: &[u8], output: &mut [u8]) -> Result<StepProgress, Error>;
@@ -913,8 +891,8 @@ impl<C: UnitAlignedInner, const P: usize, const S: usize> BoundaryAwareCodec
     /// 2. If there is staged input, convert the start of it into the
     ///    staging buffer. If the staged input needs more bytes, add the
     ///    next input byte.
-    /// 3. Otherwise, convert the input into the output. Keep the
-    ///    deferred bytes as staged input.
+    /// 3. Otherwise, convert the input into the output. If a unit is
+    ///    deferred, keep its first byte as staged input.
     ///
     /// The call ends when `output` is full, when all of `input` is
     /// consumed, at the end of the data, or on an error.
@@ -1057,18 +1035,24 @@ impl<C: UnitAlignedInner, const P: usize, const S: usize> BoundaryAwareCodec
                     e.validated(rest.len(), room)
                         .unwrap_or_else(|violation| violation)
                 })
-                .and_then(|progress| progress.validated(rest.len(), room, P));
+                .and_then(|progress| progress.validated(rest.len(), room));
             match answer {
                 Ok(StepProgress::Converted {
                     consumed,
                     written,
-                    deferred,
+                    stage_next_unit,
                 }) => {
                     in_pos += consumed;
                     out_pos += written;
-                    self.in_staged.copy_from(&input[in_pos..in_pos + deferred]);
-                    in_pos += deferred;
-                    max_give_back_this_call = deferred;
+                    if stage_next_unit {
+                        // The slow path asks for the other bytes of the
+                        // unit.
+                        self.in_staged.push(input[in_pos]);
+                        in_pos += 1;
+                        max_give_back_this_call = 1;
+                    } else {
+                        max_give_back_this_call = 0;
+                    }
                 }
                 Ok(StepProgress::Boundary { consumed, written }) => {
                     self.at_boundary = true;
@@ -1115,7 +1099,7 @@ mod tests {
     enum Failure {
         /// This byte is invalid input. The bytes of its group before it
         /// are also invalid, but they are a separate error. `step` defers
-        /// the bytes up to the byte.
+        /// the group.
         InvalidAt(u8),
         /// As [`Failure::InvalidAt`], but the bytes of the group before
         /// the byte and the byte are one error.
@@ -1138,8 +1122,8 @@ mod tests {
         StopsEarly,
         /// `end` reports more bytes than its output holds.
         EndOverclaims,
-        /// `step` defers all input, and
-        /// `step_staged` always needs more bytes.
+        /// `step` defers a unit, and `step_staged` always needs more
+        /// bytes.
         NeverComplete,
     }
 
@@ -1207,7 +1191,7 @@ mod tests {
                             Ok(StepProgress::Converted {
                                 consumed: start,
                                 written,
-                                deferred: pos + 1 - start,
+                                stage_next_unit: true,
                             })
                         }
                         // The group is not complete yet.
@@ -1215,7 +1199,7 @@ mod tests {
                             Ok(StepProgress::Converted {
                                 consumed: start,
                                 written,
-                                deferred: input.len() - start,
+                                stage_next_unit: true,
                             })
                         }
                         Failure::StepFailsAt(_) => Err(error(
@@ -1227,7 +1211,7 @@ mod tests {
                         Failure::WritesThenFailsAt(_) => Ok(StepProgress::Converted {
                             consumed: start,
                             written,
-                            deferred: GROUP.min(input.len() - start),
+                            stage_next_unit: true,
                         }),
                         Failure::EndFailsOnPartial
                         | Failure::Overclaims
@@ -1239,17 +1223,17 @@ mod tests {
                 Failure::Overclaims if input.len() >= GROUP => Ok(StepProgress::Converted {
                     consumed: 0,
                     written: output.len() + 1,
-                    deferred: 0,
+                    stage_next_unit: false,
                 }),
                 Failure::StopsEarly if input.len() >= GROUP => Ok(StepProgress::Converted {
                     consumed: 0,
                     written: 0,
-                    deferred: 0,
+                    stage_next_unit: false,
                 }),
                 Failure::NeverComplete => Ok(StepProgress::Converted {
                     consumed: 0,
                     written: 0,
-                    deferred: input.len(),
+                    stage_next_unit: true,
                 }),
                 Failure::Overclaims
                 | Failure::StopsEarly
@@ -1407,34 +1391,34 @@ mod tests {
             let mut consumed = 0;
             let mut written = 0;
             while consumed < input.len() {
-                let defer = move |deferred| StepProgress::Converted {
+                let defer = StepProgress::Converted {
                     consumed,
                     written,
-                    deferred,
+                    stage_next_unit: true,
                 };
                 match Self::classify(&input[consumed..], false) {
                     Ok(PairUnit::Out(len, out)) => {
                         if output.len() - written < W {
-                            return Ok(defer(len));
+                            return Ok(defer);
                         }
                         output[written..written + W].fill(out);
                         consumed += len;
                         written += W;
                     }
-                    Ok(PairUnit::Incomplete) => return Ok(defer(input.len() - consumed)),
+                    Ok(PairUnit::Incomplete) => return Ok(defer),
                     Ok(PairUnit::End(len)) => {
                         return Ok(StepProgress::Boundary {
                             consumed: consumed + len,
                             written,
                         });
                     }
-                    Err(_) => return Ok(defer(1)),
+                    Err(_) => return Ok(defer),
                 }
             }
             Ok(StepProgress::Converted {
                 consumed,
                 written,
-                deferred: 0,
+                stage_next_unit: false,
             })
         }
 
@@ -1480,16 +1464,16 @@ mod tests {
     }
 
     /// An inner codec that breaks the rule for boundaries. `step` defers
-    /// up to 2 bytes. `step_staged` needs 2 bytes, and then reports the
-    /// end before them.
+    /// a unit. `step_staged` needs 2 bytes, and then reports the end
+    /// before them.
     struct LateEnd;
 
     impl UnitAlignedInner for LateEnd {
-        fn step(&mut self, input: &[u8], _output: &mut [u8]) -> Result<StepProgress, Error> {
+        fn step(&mut self, _input: &[u8], _output: &mut [u8]) -> Result<StepProgress, Error> {
             Ok(StepProgress::Converted {
                 consumed: 0,
                 written: 0,
-                deferred: input.len().min(2),
+                stage_next_unit: true,
             })
         }
 
@@ -1552,7 +1536,7 @@ mod tests {
                     return StepProgress::Converted {
                         consumed,
                         written,
-                        deferred: len,
+                        stage_next_unit: true,
                     };
                 }
                 c.encode_utf8(&mut output[written..]);
@@ -1562,7 +1546,7 @@ mod tests {
             StepProgress::Converted {
                 consumed: text.len(),
                 written,
-                deferred: 0,
+                stage_next_unit: false,
             }
         }
     }
@@ -1574,7 +1558,7 @@ mod tests {
                 Utf8Start::Incomplete => Ok(StepProgress::Converted {
                     consumed: 0,
                     written: 0,
-                    deferred: input.len(),
+                    stage_next_unit: true,
                 }),
                 Utf8Start::Invalid(n) => Err(Self::invalid(n)),
             }
@@ -2279,14 +2263,7 @@ mod tests {
     fn rejects_a_unit_that_is_too_long() {
         let mut out = [0u8; 8];
 
-        // The deferred bytes do not fit into the buffer of the staged input.
-        let mut base = FailingDotGroupEnc::base(Failure::NeverComplete);
-        assert_eq!(
-            base.process_bounded(b"abcd", &mut out),
-            Err(violation(SUBCODE_UNIT_TOO_LONG, 0))
-        );
-
-        // The deferred bytes fill the buffer, and the inner codec needs more.
+        // The deferred unit fills the buffer, and the inner codec needs more.
         let mut base = FailingDotGroupEnc::base(Failure::NeverComplete);
         assert_eq!(
             base.process_bounded(b"abc", &mut out),
@@ -2306,16 +2283,17 @@ mod tests {
         assert_eq!(base.in_staged_len(), 0);
     }
 
-    /// An inner codec that fills the output, and defers all input.
+    /// An inner codec that fills the output, and defers a unit that
+    /// never completes.
     struct FillsAndDefersAll;
 
     impl UnitAlignedInner for FillsAndDefersAll {
-        fn step(&mut self, input: &[u8], output: &mut [u8]) -> Result<StepProgress, Error> {
+        fn step(&mut self, _input: &[u8], output: &mut [u8]) -> Result<StepProgress, Error> {
             output.fill(b'x');
             Ok(StepProgress::Converted {
                 consumed: 0,
                 written: output.len(),
-                deferred: input.len(),
+                stage_next_unit: true,
             })
         }
 
@@ -2334,12 +2312,18 @@ mod tests {
 
     #[test]
     fn rejects_a_unit_that_is_too_long_when_the_output_is_full() {
-        // The base takes the deferred bytes also when the output is full.
+        // The base takes the bytes of the deferred unit also when the
+        // output is full.
         let mut base = UnitCodecBase::<FillsAndDefersAll, 2, 1>::new(FillsAndDefersAll);
         let mut out = [0u8; 1];
         assert_eq!(
             base.process_bounded(b"abc", &mut out),
-            Err(violation(SUBCODE_UNIT_TOO_LONG, 0))
+            Err(error(
+                ErrorKind::ContractViolation,
+                SUBCODE_UNIT_TOO_LONG,
+                2,
+                1
+            ))
         );
     }
 

@@ -115,7 +115,7 @@ impl<E: Engine> UnitAlignedInner for Base64DecInner<E> {
         Ok(StepProgress::Converted {
             consumed,
             written,
-            deferred: (input.len() - consumed).min(ENCODED_GROUP),
+            stage_next_unit: consumed < input.len(),
         })
     }
 
