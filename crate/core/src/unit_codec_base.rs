@@ -1050,8 +1050,6 @@ impl<C: UnitAlignedInner, const P: usize, const S: usize> BoundaryAwareCodec
                         self.in_staged.push(input[in_pos]);
                         in_pos += 1;
                         max_give_back_this_call = 1;
-                    } else {
-                        max_give_back_this_call = 0;
                     }
                 }
                 Ok(StepProgress::Boundary { consumed, written }) => {
