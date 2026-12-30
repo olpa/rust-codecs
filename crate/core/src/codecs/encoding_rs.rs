@@ -122,8 +122,10 @@ type Base<C> = BoundaryAwareCodecAsCodec<UnitCodecBase<C, MAX_UTF8_CHAR_LEN, STA
 struct Coded {
     read: usize,
     written: usize,
-    /// The next output does not fit into the rest of the output.
-    output_full: bool,
+    /// `encoding_rs` can report "output full" also when the output is not
+    /// really full, but the next output unit does not fit into the rest of
+    /// it.
+    next_unit_does_not_fit: bool,
 }
 
 /// The final output of the inner codec did not fit into the staging
@@ -175,18 +177,24 @@ impl ToUtf8Inner {
         Ok(Coded {
             read,
             written,
-            output_full: result == CoderResult::OutputFull,
+            next_unit_does_not_fit: result == CoderResult::OutputFull,
         })
     }
 }
 
 impl UnitAlignedInner for ToUtf8Inner {
-    /// The decoder reads any bytes, and keeps its partial unit itself.
-    /// Thus it does not know where its units end. When its next output
-    /// does not fit, it defers one byte.
     fn step(&mut self, input: &[u8], output: &mut [u8]) -> Result<StepProgress, Error> {
         let coded = self.decode(input, output, false)?;
-        let deferred = usize::from(coded.output_full && coded.read < input.len());
+        let room_left = coded.written < output.len();
+        let input_left = coded.read < input.len();
+        let deferred = if coded.next_unit_does_not_fit && room_left && input_left {
+            // The decoder reads any bytes, and keeps its partial unit itself.
+            // Thus it does not know where its units end. When its next output
+            // does not fit, it defers one byte.
+            1
+        } else {
+            0
+        };
         Ok(StepProgress::Converted {
             consumed: coded.read,
             written: coded.written,
@@ -207,7 +215,7 @@ impl UnitAlignedInner for ToUtf8Inner {
     /// decoder fails on its own partial unit.
     fn end(&mut self, partial: &[u8], output: &mut [u8]) -> Result<usize, Error> {
         let coded = self.decode(partial, output, true)?;
-        if coded.output_full {
+        if coded.next_unit_does_not_fit {
             return Err(final_output_too_long());
         }
         Ok(coded.written)
@@ -372,7 +380,7 @@ impl FromUtf8Inner {
         Ok(Coded {
             read,
             written,
-            output_full: result == CoderResult::OutputFull,
+            next_unit_does_not_fit: result == CoderResult::OutputFull,
         })
     }
 
@@ -390,7 +398,7 @@ impl UnitAlignedInner for FromUtf8Inner {
         match utf8_start(input, output.len()) {
             Utf8Start::Text(text) => {
                 let coded = self.encode(text, output, false)?;
-                let deferred = if coded.output_full {
+                let deferred = if coded.next_unit_does_not_fit {
                     text[coded.read..].chars().next().map_or(0, char::len_utf8)
                 } else {
                     0
@@ -437,7 +445,7 @@ impl UnitAlignedInner for FromUtf8Inner {
             ));
         }
         let coded = self.encode("", output, true)?;
-        if coded.output_full {
+        if coded.next_unit_does_not_fit {
             return Err(final_output_too_long());
         }
         Ok(coded.written)
