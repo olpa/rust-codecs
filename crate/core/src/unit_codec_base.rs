@@ -163,8 +163,8 @@
 //   that it cannot convert, and defers the bytes of this unit.
 // - Slow path: the base keeps the deferred bytes as staged input.
 //   [`UnitAlignedInner::step_staged`] converts it into the staging
-//   buffer, one unit for each call. If the staged input is an
-//   incomplete unit, the base adds input bytes, one for each call.
+//   buffer. If the staged input is an incomplete unit, the base adds
+//   input bytes, one for each call.
 //
 // ```text
 // input --> step -------------------------------------------> output
@@ -545,8 +545,8 @@ impl StagedProgress {
 /// The inner part of a [`UnitCodecBase`]. It knows the format.
 ///
 /// The inner codec does not need to accept any split. The base gives
-/// it the units that do not fit into the input or the output one at a
-/// time, and gives it the staging buffer for their output.
+/// it the units that do not fit into the input or the output as staged
+/// input, and gives it the staging buffer for their output.
 /// [`UnitCodecBase`] makes it a [`BoundaryAwareCodec`].
 pub trait UnitAlignedInner {
     /// Convert whole units from `input` into `output`. This is the fast
@@ -582,8 +582,11 @@ pub trait UnitAlignedInner {
     ///   boundary.
     fn step(&mut self, input: &[u8], output: &mut [u8]) -> Result<StepProgress, Error>;
 
-    /// Convert at most one unit from the start of `staged` into
-    /// `output`. This is the slow path.
+    /// Convert units from the start of `staged` into `output`. This is
+    /// the slow path.
+    ///
+    /// One unit for each call is enough. Convert more if your code is
+    /// simpler.
     ///
     /// `staged` is the staged input. It is not empty. `output` is the
     /// empty staging buffer.
@@ -896,7 +899,7 @@ impl<C: UnitAlignedInner, const P: usize, const S: usize> BoundaryAwareCodec
     /// The call runs a loop. Each pass of the loop:
     ///
     /// 1. Write the staged bytes. Then report a pending error.
-    /// 2. If there is staged input, convert one unit of it into the
+    /// 2. If there is staged input, convert the start of it into the
     ///    staging buffer. If the staged input needs more bytes, add the
     ///    next input byte.
     /// 3. Otherwise, convert the input into the output. Keep the
