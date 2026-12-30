@@ -11,7 +11,9 @@ use base64::engine::general_purpose::{GeneralPurpose, STANDARD};
 use base64::engine::Engine;
 
 use super::base64_shared::{ENCODED_GROUP, GROUP, SUBCODE_INTERNAL_BUFFER};
-use crate::unit_codec_base::{StagedProgress, StepProgress, UnitAlignedInner, UnitCodecBase};
+use crate::unit_codec_base::{
+    Converted, StagedProgress, StepProgress, UnitAlignedInner, UnitCodecBase,
+};
 use crate::{
     BoundaryAwareCodecAsCodec, Codec, DrainCodec, DrainProgress, Error, ErrorKind, Progress,
 };
@@ -42,11 +44,11 @@ impl<E: Engine> UnitAlignedInner for Base64EncInner<E> {
         let groups = (input.len() / GROUP).min(output.len() / ENCODED_GROUP);
         let consumed = groups * GROUP;
         let written = self.encode(&input[..consumed], &mut output[..groups * ENCODED_GROUP])?;
-        Ok(StepProgress::Converted {
+        Ok(StepProgress::Converted(Converted {
             consumed,
             written,
             stage_next_unit: consumed < input.len(),
-        })
+        }))
     }
 
     fn step_staged(&mut self, staged: &[u8], output: &mut [u8]) -> Result<StagedProgress, Error> {

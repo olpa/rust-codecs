@@ -2,7 +2,9 @@
 
 use core::fmt::Debug;
 
-use crate::unit_codec_base::{StagedProgress, StepProgress, UnitAlignedInner, UnitCodecBase};
+use crate::unit_codec_base::{
+    Converted, StagedProgress, StepProgress, UnitAlignedInner, UnitCodecBase,
+};
 use crate::{
     BoundaryAwareCodec, BoundaryAwareCodecAsCodec, BoundaryAwareProgress, Codec, DrainCodec,
     DrainProgress, DriveErrorKind, Error, ErrorKind, Progress, Source,
@@ -570,11 +572,11 @@ impl UnitAlignedInner for DotGroupEncInner {
         for (group, out) in groups_in.iter().zip(groups_out) {
             Self::encode_group(group, out);
         }
-        Ok(StepProgress::Converted {
+        Ok(StepProgress::Converted(Converted {
             consumed,
             written,
             stage_next_unit: consumed < input.len(),
-        })
+        }))
     }
 
     fn step_staged(&mut self, staged: &[u8], output: &mut [u8]) -> Result<StagedProgress, Error> {

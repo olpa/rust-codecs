@@ -430,21 +430,25 @@ impl<const N: usize> Staged<N> {
 /// How a call of [`UnitAlignedInner::step`] ended without an error.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StepProgress {
-    /// The call converted the first `consumed` bytes of the input, and
-    /// wrote `written` bytes.
-    Converted {
-        consumed: usize,
-        written: usize,
-        /// The `step` call deferred the unit after `consumed`. The base
-        /// keeps it as staged input, and the slow path converts it. The
-        /// base takes the bytes of the unit one at a time, as
-        /// `step_staged` asks for them.
-        stage_next_unit: bool,
-    },
+    /// The call converted some input. The data of the stream did not end.
+    Converted(Converted),
     /// The data of the stream ends after the first `consumed` bytes of
     /// the input. They include the end marker. The call wrote `written`
     /// bytes. The bytes after `consumed` are not part of the stream.
     Boundary { consumed: usize, written: usize },
+}
+
+/// The counts of [`StepProgress::Converted`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Converted {
+    /// The call converted the first `consumed` bytes of the input.
+    pub consumed: usize,
+    /// The call wrote `written` bytes.
+    pub written: usize,
+    /// The call deferred the unit after `consumed`. The base keeps it as
+    /// staged input, and the slow path converts it. The base takes the
+    /// bytes of the unit one at a time, as `step_staged` asks for them.
+    pub stage_next_unit: bool,
 }
 
 /// How a call of [`UnitAlignedInner::step_staged`] ended
@@ -470,11 +474,11 @@ impl StepProgress {
     /// contract violation.
     fn validated(self, input_len: usize, output_len: usize) -> Result<Self, Error> {
         let subcode = match self {
-            StepProgress::Converted {
+            StepProgress::Converted(Converted {
                 consumed,
                 written,
                 stage_next_unit,
-            } => {
+            }) => {
                 // A deferred unit has at least one byte after `consumed`.
                 let honest = written <= output_len
                     && (consumed < input_len || consumed == input_len && !stage_next_unit);
@@ -1037,11 +1041,11 @@ impl<C: UnitAlignedInner, const P: usize, const S: usize> BoundaryAwareCodec
                 })
                 .and_then(|progress| progress.validated(rest.len(), room));
             match answer {
-                Ok(StepProgress::Converted {
+                Ok(StepProgress::Converted(Converted {
                     consumed,
                     written,
                     stage_next_unit,
-                }) => {
+                })) => {
                     in_pos += consumed;
                     out_pos += written;
                     if stage_next_unit {
@@ -1083,8 +1087,9 @@ crate::forward_boundary_aware!(
 #[cfg(test)]
 mod tests {
     use super::{
-        error, utf8_start, StagedProgress, StepProgress, UnitAlignedInner, UnitCodecBase,
-        Utf8Start, SUBCODE_DEFERRED_PAST_BOUNDARY, SUBCODE_NO_PROGRESS, SUBCODE_UNIT_TOO_LONG,
+        error, utf8_start, Converted, StagedProgress, StepProgress, UnitAlignedInner,
+        UnitCodecBase, Utf8Start, SUBCODE_DEFERRED_PAST_BOUNDARY, SUBCODE_NO_PROGRESS,
+        SUBCODE_UNIT_TOO_LONG,
     };
     use crate::test_support::{Collected, DotGroupEnc, DotGroupEncInner};
     use crate::{
@@ -1175,9 +1180,9 @@ mod tests {
                     };
                     let start = pos / GROUP * GROUP;
                     let before = self.inner.step(&input[..start], output)?;
-                    let StepProgress::Converted {
+                    let StepProgress::Converted(Converted {
                         consumed, written, ..
-                    } = before
+                    }) = before
                     else {
                         return Ok(before);
                     };
@@ -1186,19 +1191,19 @@ mod tests {
                     }
                     match self.failure {
                         Failure::InvalidAt(_) | Failure::InvalidGroupAt(_) => {
-                            Ok(StepProgress::Converted {
+                            Ok(StepProgress::Converted(Converted {
                                 consumed: start,
                                 written,
                                 stage_next_unit: true,
-                            })
+                            }))
                         }
                         // The group is not complete yet.
                         Failure::StepFailsAt(_) if input.len() - start < GROUP => {
-                            Ok(StepProgress::Converted {
+                            Ok(StepProgress::Converted(Converted {
                                 consumed: start,
                                 written,
                                 stage_next_unit: true,
-                            })
+                            }))
                         }
                         Failure::StepFailsAt(_) => Err(error(
                             ErrorKind::CorruptStream,
@@ -1206,11 +1211,11 @@ mod tests {
                             start + GROUP,
                             written,
                         )),
-                        Failure::WritesThenFailsAt(_) => Ok(StepProgress::Converted {
+                        Failure::WritesThenFailsAt(_) => Ok(StepProgress::Converted(Converted {
                             consumed: start,
                             written,
                             stage_next_unit: true,
-                        }),
+                        })),
                         Failure::EndFailsOnPartial
                         | Failure::Overclaims
                         | Failure::StopsEarly
@@ -1218,21 +1223,25 @@ mod tests {
                         | Failure::NeverComplete => unreachable!(),
                     }
                 }
-                Failure::Overclaims if input.len() >= GROUP => Ok(StepProgress::Converted {
-                    consumed: 0,
-                    written: output.len() + 1,
-                    stage_next_unit: false,
-                }),
-                Failure::StopsEarly if input.len() >= GROUP => Ok(StepProgress::Converted {
-                    consumed: 0,
-                    written: 0,
-                    stage_next_unit: false,
-                }),
-                Failure::NeverComplete => Ok(StepProgress::Converted {
+                Failure::Overclaims if input.len() >= GROUP => {
+                    Ok(StepProgress::Converted(Converted {
+                        consumed: 0,
+                        written: output.len() + 1,
+                        stage_next_unit: false,
+                    }))
+                }
+                Failure::StopsEarly if input.len() >= GROUP => {
+                    Ok(StepProgress::Converted(Converted {
+                        consumed: 0,
+                        written: 0,
+                        stage_next_unit: false,
+                    }))
+                }
+                Failure::NeverComplete => Ok(StepProgress::Converted(Converted {
                     consumed: 0,
                     written: 0,
                     stage_next_unit: true,
-                }),
+                })),
                 Failure::Overclaims
                 | Failure::StopsEarly
                 | Failure::EndFailsOnPartial
@@ -1389,11 +1398,11 @@ mod tests {
             let mut consumed = 0;
             let mut written = 0;
             while consumed < input.len() {
-                let defer = StepProgress::Converted {
+                let defer = StepProgress::Converted(Converted {
                     consumed,
                     written,
                     stage_next_unit: true,
-                };
+                });
                 match Self::classify(&input[consumed..], false) {
                     Ok(PairUnit::Out(len, out)) => {
                         if output.len() - written < W {
@@ -1413,11 +1422,11 @@ mod tests {
                     Err(_) => return Ok(defer),
                 }
             }
-            Ok(StepProgress::Converted {
+            Ok(StepProgress::Converted(Converted {
                 consumed,
                 written,
                 stage_next_unit: false,
-            })
+            }))
         }
 
         /// Convert one unit. If the end follows it, report the unit and
@@ -1468,11 +1477,11 @@ mod tests {
 
     impl UnitAlignedInner for LateEnd {
         fn step(&mut self, _input: &[u8], _output: &mut [u8]) -> Result<StepProgress, Error> {
-            Ok(StepProgress::Converted {
+            Ok(StepProgress::Converted(Converted {
                 consumed: 0,
                 written: 0,
                 stage_next_unit: true,
-            })
+            }))
         }
 
         fn step_staged(
@@ -1524,14 +1533,13 @@ mod tests {
         }
 
         /// Convert the characters of `text` into `output`, while they
-        /// fit. Return the counts and the length of the character that
-        /// does not fit.
-        fn convert(text: &str, output: &mut [u8]) -> StepProgress {
+        /// fit. Defer the character that does not fit.
+        fn convert(text: &str, output: &mut [u8]) -> Converted {
             let mut written = 0;
             for (consumed, c) in text.char_indices() {
                 let len = c.len_utf8();
                 if output.len() - written < len + 1 {
-                    return StepProgress::Converted {
+                    return Converted {
                         consumed,
                         written,
                         stage_next_unit: true,
@@ -1541,7 +1549,7 @@ mod tests {
                 output[written + len] = b'.';
                 written += len + 1;
             }
-            StepProgress::Converted {
+            Converted {
                 consumed: text.len(),
                 written,
                 stage_next_unit: false,
@@ -1552,12 +1560,12 @@ mod tests {
     impl UnitAlignedInner for DotCharEnc {
         fn step(&mut self, input: &[u8], output: &mut [u8]) -> Result<StepProgress, Error> {
             match utf8_start(input, output.len()) {
-                Utf8Start::Text(text) => Ok(Self::convert(text, output)),
-                Utf8Start::Incomplete => Ok(StepProgress::Converted {
+                Utf8Start::Text(text) => Ok(StepProgress::Converted(Self::convert(text, output))),
+                Utf8Start::Incomplete => Ok(StepProgress::Converted(Converted {
                     consumed: 0,
                     written: 0,
                     stage_next_unit: true,
-                }),
+                })),
                 Utf8Start::Invalid(n) => Err(Self::invalid(n)),
             }
         }
@@ -1570,13 +1578,11 @@ mod tests {
             match utf8_start(staged, MAX_CHAR_LEN) {
                 Utf8Start::Text(text) => {
                     let first = text.chars().next().map_or(0, char::len_utf8);
-                    let StepProgress::Converted {
-                        consumed, written, ..
-                    } = Self::convert(&text[..first], output)
-                    else {
-                        unreachable!()
-                    };
-                    Ok(StagedProgress::Done { consumed, written })
+                    let converted = Self::convert(&text[..first], output);
+                    Ok(StagedProgress::Done {
+                        consumed: converted.consumed,
+                        written: converted.written,
+                    })
                 }
                 Utf8Start::Incomplete => Ok(StagedProgress::NeedMore),
                 Utf8Start::Invalid(n) => Err(Self::invalid(n)),
@@ -2288,11 +2294,11 @@ mod tests {
     impl UnitAlignedInner for FillsAndDefersAll {
         fn step(&mut self, _input: &[u8], output: &mut [u8]) -> Result<StepProgress, Error> {
             output.fill(b'x');
-            Ok(StepProgress::Converted {
+            Ok(StepProgress::Converted(Converted {
                 consumed: 0,
                 written: output.len(),
                 stage_next_unit: true,
-            })
+            }))
         }
 
         fn step_staged(

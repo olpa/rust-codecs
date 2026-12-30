@@ -28,7 +28,7 @@
 use json_escape::explicit::escape_str;
 
 use crate::unit_codec_base::{
-    utf8_start, StagedProgress, StepProgress, UnitAlignedInner, UnitCodecBase, Utf8Start,
+    utf8_start, Converted, StagedProgress, StepProgress, UnitAlignedInner, UnitCodecBase, Utf8Start,
 };
 use crate::{
     BoundaryAwareCodecAsCodec, Codec, DrainCodec, DrainProgress, Error, ErrorKind, Progress,
@@ -54,28 +54,10 @@ const MAX_ESCAPE_LEN: usize = 6;
 #[derive(Debug, Clone)]
 struct JsonEncInner;
 
-/// The result of [`JsonEncInner::escape`].
-struct Escaped {
-    consumed: usize,
-    written: usize,
-    /// The next character does not fit.
-    stage_next_unit: bool,
-}
-
-impl From<Escaped> for StepProgress {
-    fn from(e: Escaped) -> Self {
-        StepProgress::Converted {
-            consumed: e.consumed,
-            written: e.written,
-            stage_next_unit: e.stage_next_unit,
-        }
-    }
-}
-
 impl JsonEncInner {
     /// Escape `text` into `output`, while the output fits. It defers
     /// the character that does not fit.
-    fn escape(text: &str, output: &mut [u8]) -> Escaped {
+    fn escape(text: &str, output: &mut [u8]) -> Converted {
         let mut consumed = 0;
         let mut written = 0;
         for chunk in escape_str(text) {
@@ -87,7 +69,7 @@ impl JsonEncInner {
             if literal.len() > room {
                 let n = literal.floor_char_boundary(room);
                 output[written..written + n].copy_from_slice(&literal.as_bytes()[..n]);
-                return Escaped {
+                return Converted {
                     consumed: consumed + n,
                     written: written + n,
                     stage_next_unit: true,
@@ -105,7 +87,7 @@ impl JsonEncInner {
             };
             // `json_escape` escapes only ASCII characters: one byte.
             if escaped.len() > output.len() - written {
-                return Escaped {
+                return Converted {
                     consumed,
                     written,
                     stage_next_unit: true,
@@ -115,7 +97,7 @@ impl JsonEncInner {
             written += escaped.len();
             consumed += 1;
         }
-        Escaped {
+        Converted {
             consumed,
             written,
             stage_next_unit: false,
@@ -137,12 +119,12 @@ impl UnitAlignedInner for JsonEncInner {
         // Check only the input that can fit into `output`: each input
         // byte makes one or more output bytes.
         match utf8_start(input, output.len()) {
-            Utf8Start::Text(text) => Ok(Self::escape(text, output).into()),
-            Utf8Start::Incomplete => Ok(StepProgress::Converted {
+            Utf8Start::Text(text) => Ok(StepProgress::Converted(Self::escape(text, output))),
+            Utf8Start::Incomplete => Ok(StepProgress::Converted(Converted {
                 consumed: 0,
                 written: 0,
                 stage_next_unit: true,
-            }),
+            })),
             Utf8Start::Invalid(n) => Err(Self::invalid(n)),
         }
     }

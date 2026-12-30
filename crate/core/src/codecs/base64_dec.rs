@@ -15,7 +15,9 @@ use base64::engine::general_purpose::{GeneralPurpose, STANDARD};
 use base64::engine::Engine;
 
 use super::base64_shared::{ENCODED_GROUP, GROUP, SUBCODE_UNEXPECTED_END};
-use crate::unit_codec_base::{StagedProgress, StepProgress, UnitAlignedInner, UnitCodecBase};
+use crate::unit_codec_base::{
+    Converted, StagedProgress, StepProgress, UnitAlignedInner, UnitCodecBase,
+};
 use crate::{
     BoundaryAwareCodecAsCodec, Codec, DrainCodec, DrainProgress, Error, ErrorKind, Progress,
 };
@@ -112,11 +114,11 @@ impl<E: Engine> UnitAlignedInner for Base64DecInner<E> {
                 written,
             });
         }
-        Ok(StepProgress::Converted {
+        Ok(StepProgress::Converted(Converted {
             consumed,
             written,
             stage_next_unit: consumed < input.len(),
-        })
+        }))
     }
 
     /// Decode one group. A corrupt group is not consumed: the error

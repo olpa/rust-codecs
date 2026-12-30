@@ -44,7 +44,8 @@
 use ::encoding_rs::{CoderResult, Decoder, DecoderResult, Encoder, EncoderResult, Encoding};
 
 use crate::unit_codec_base::{
-    error, utf8_start, StagedProgress, StepProgress, UnitAlignedInner, UnitCodecBase, Utf8Start,
+    error, utf8_start, Converted, StagedProgress, StepProgress, UnitAlignedInner, UnitCodecBase,
+    Utf8Start,
 };
 use crate::{
     BoundaryAwareCodecAsCodec, Codec, DrainCodec, DrainProgress, Error, ErrorKind, Progress,
@@ -118,28 +119,21 @@ const MAX_UTF8_CHAR_LEN: usize = 4;
 /// The base of an adapter.
 type Base<C> = BoundaryAwareCodecAsCodec<UnitCodecBase<C, MAX_UTF8_CHAR_LEN, STAGING_LEN>>;
 
-/// The result of one call of an `encoding_rs` decoder or encoder.
-struct Coded {
-    read: usize,
-    written: usize,
-    /// `encoding_rs` can report "output full" also when the output is not
-    /// really full, but the next output unit does not fit into the rest of
-    /// it.
-    next_unit_does_not_fit: bool,
-}
+// `decode` and `encode` return a `Converted` with a local meaning of
+// `stage_next_unit`: the next output unit does not fit into the rest of
+// the output. `encoding_rs` reports this as "output full", also when the
+// output is not really full. `to_adapter_meaning` makes it the meaning
+// of the base.
 
-impl Coded {
-    /// The answer of `step`. If the next output unit does not fit, but
-    /// `output` still has room, defer the unit: the slow path puts it
-    /// into the staging buffer first.
-    fn step_progress(&self, input_len: usize, output_len: usize) -> StepProgress {
-        let room_left = self.written < output_len;
-        let input_left = self.read < input_len;
-        StepProgress::Converted {
-            consumed: self.read,
-            written: self.written,
-            stage_next_unit: self.next_unit_does_not_fit && room_left && input_left,
-        }
+/// Defer the next unit only if it does not fit, but `output` still has
+/// room and `input` has more bytes. Then the slow path puts the unit
+/// into the staging buffer first.
+fn to_adapter_meaning(local: Converted, input_len: usize, output_len: usize) -> Converted {
+    let room_left = local.written < output_len;
+    let input_left = local.consumed < input_len;
+    Converted {
+        stage_next_unit: local.stage_next_unit && room_left && input_left,
+        ..local
     }
 }
 
@@ -163,7 +157,7 @@ struct ToUtf8Inner {
 
 impl ToUtf8Inner {
     /// Call the decoder once. `last` marks the end of the stream.
-    fn decode(&mut self, src: &[u8], dst: &mut [u8], last: bool) -> Result<Coded, Error> {
+    fn decode(&mut self, src: &[u8], dst: &mut [u8], last: bool) -> Result<Converted, Error> {
         let (result, read, written) = match self.mode {
             ErrorMode::Replace => {
                 let (result, read, written, replaced) = self.decoder.decode_to_utf8(src, dst, last);
@@ -189,37 +183,42 @@ impl ToUtf8Inner {
                 (result, read, written)
             }
         };
-        Ok(Coded {
-            read,
+        Ok(Converted {
+            consumed: read,
             written,
-            next_unit_does_not_fit: result == CoderResult::OutputFull,
+            stage_next_unit: result == CoderResult::OutputFull,
         })
     }
 }
 
 impl UnitAlignedInner for ToUtf8Inner {
     fn step(&mut self, input: &[u8], output: &mut [u8]) -> Result<StepProgress, Error> {
-        let coded = self.decode(input, output, false)?;
-        Ok(coded.step_progress(input.len(), output.len()))
+        let local = self.decode(input, output, false)?;
+        Ok(StepProgress::Converted(to_adapter_meaning(
+            local,
+            input.len(),
+            output.len(),
+        )))
     }
 
     /// Decode all staged bytes that fit into the staging buffer.
     fn step_staged(&mut self, staged: &[u8], output: &mut [u8]) -> Result<StagedProgress, Error> {
-        let coded = self.decode(staged, output, false)?;
+        let converted = self.decode(staged, output, false)?;
         Ok(StagedProgress::Done {
-            consumed: coded.read,
-            written: coded.written,
+            consumed: converted.consumed,
+            written: converted.written,
         })
     }
 
     /// `step_staged` never needs more input, so `partial` is empty. The
     /// decoder fails on its own partial unit.
     fn end(&mut self, partial: &[u8], output: &mut [u8]) -> Result<usize, Error> {
-        let coded = self.decode(partial, output, true)?;
-        if coded.next_unit_does_not_fit {
+        let converted = self.decode(partial, output, true)?;
+        if converted.stage_next_unit {
+            // The final output does not fit into the staging buffer.
             return Err(final_output_too_long());
         }
-        Ok(coded.written)
+        Ok(converted.written)
     }
 }
 
@@ -350,7 +349,7 @@ struct FromUtf8Inner {
 
 impl FromUtf8Inner {
     /// Call the encoder once. `last` marks the end of the stream.
-    fn encode(&mut self, src: &str, dst: &mut [u8], last: bool) -> Result<Coded, Error> {
+    fn encode(&mut self, src: &str, dst: &mut [u8], last: bool) -> Result<Converted, Error> {
         let (result, read, written) = match self.mode {
             ErrorMode::Replace => {
                 let (result, read, written, replaced) =
@@ -378,10 +377,10 @@ impl FromUtf8Inner {
                 (result, read, written)
             }
         };
-        Ok(Coded {
-            read,
+        Ok(Converted {
+            consumed: read,
             written,
-            next_unit_does_not_fit: result == CoderResult::OutputFull,
+            stage_next_unit: result == CoderResult::OutputFull,
         })
     }
 
@@ -398,14 +397,18 @@ impl UnitAlignedInner for FromUtf8Inner {
         // Check only about as much input as `output` can take.
         match utf8_start(input, output.len()) {
             Utf8Start::Text(text) => {
-                let coded = self.encode(text, output, false)?;
-                Ok(coded.step_progress(input.len(), output.len()))
+                let local = self.encode(text, output, false)?;
+                Ok(StepProgress::Converted(to_adapter_meaning(
+                    local,
+                    input.len(),
+                    output.len(),
+                )))
             }
-            Utf8Start::Incomplete => Ok(StepProgress::Converted {
+            Utf8Start::Incomplete => Ok(StepProgress::Converted(Converted {
                 consumed: 0,
                 written: 0,
                 stage_next_unit: true,
-            }),
+            })),
             Utf8Start::Invalid(n) => Err(Self::invalid(n)),
         }
     }
@@ -414,10 +417,10 @@ impl UnitAlignedInner for FromUtf8Inner {
     fn step_staged(&mut self, staged: &[u8], output: &mut [u8]) -> Result<StagedProgress, Error> {
         match utf8_start(staged, MAX_UTF8_CHAR_LEN) {
             Utf8Start::Text(text) => {
-                let coded = self.encode(text, output, false)?;
+                let converted = self.encode(text, output, false)?;
                 Ok(StagedProgress::Done {
-                    consumed: coded.read,
-                    written: coded.written,
+                    consumed: converted.consumed,
+                    written: converted.written,
                 })
             }
             Utf8Start::Incomplete => Ok(StagedProgress::NeedMore),
@@ -436,11 +439,12 @@ impl UnitAlignedInner for FromUtf8Inner {
                 0,
             ));
         }
-        let coded = self.encode("", output, true)?;
-        if coded.next_unit_does_not_fit {
+        let converted = self.encode("", output, true)?;
+        if converted.stage_next_unit {
+            // The final output does not fit into the staging buffer.
             return Err(final_output_too_long());
         }
-        Ok(coded.written)
+        Ok(converted.written)
     }
 }
 
