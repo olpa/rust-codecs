@@ -42,7 +42,7 @@ fn bad_group_start(error: &DecodeSliceError, src_len: usize) -> usize {
         DecodeSliceError::DecodeError(
             DecodeError::InvalidByte(offset, _)
             | DecodeError::InvalidLength(offset)
-            | DecodeError::InvalidLastSymbol(offset, _),
+            | DecodeError::InvalidLastSymbol { offset, .. },
         ) => *offset,
         DecodeSliceError::DecodeError(DecodeError::InvalidPadding)
         | DecodeSliceError::OutputSliceTooSmall => 0,
