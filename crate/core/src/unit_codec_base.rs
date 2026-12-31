@@ -1048,6 +1048,10 @@ impl<C: UnitAlignedInner, const P: usize, const S: usize> BoundaryAwareCodec
                     in_pos += consumed;
                     out_pos += written;
                     if stage_next_unit {
+                        if P == 0 {
+                            self.violation(SUBCODE_UNIT_TOO_LONG);
+                            continue;
+                        }
                         // The slow path asks for the other bytes of the
                         // unit.
                         self.in_staged.push(input[in_pos]);
@@ -2311,6 +2315,20 @@ mod tests {
         fn end(&mut self, _partial: &[u8], _output: &mut [u8]) -> Result<usize, Error> {
             Ok(0)
         }
+    }
+
+    #[test]
+    fn zero_input_capacity_rejects_staging_before_consuming_a_byte() {
+        let mut base = UnitCodecBase::<_, 0, 1>::new(FillsAndDefersAll);
+        assert_eq!(
+            base.process_bounded(b"a", &mut [0]),
+            Err(error(
+                ErrorKind::ContractViolation,
+                SUBCODE_UNIT_TOO_LONG,
+                0,
+                1
+            ))
+        );
     }
 
     #[test]
