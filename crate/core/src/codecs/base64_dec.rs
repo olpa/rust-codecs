@@ -25,6 +25,15 @@ fn corrupt(consumed: usize, written: usize) -> Error {
     error(ErrorKind::CorruptStream, 0, consumed, written)
 }
 
+fn group_error(e: DecodeSliceError, corrupt_subcode: usize) -> Error {
+    match e {
+        DecodeSliceError::DecodeError(_) => error(ErrorKind::CorruptStream, corrupt_subcode, 0, 0),
+        DecodeSliceError::OutputSliceTooSmall => {
+            error(ErrorKind::ContractViolation, SUBCODE_ENGINE_BUG, 0, 0)
+        }
+    }
+}
+
 /// The inner codec of [`Base64Dec`]: it decodes whole groups.
 #[derive(Clone)]
 struct Base64DecInner<E> {
@@ -108,9 +117,9 @@ impl<E: Engine> UnitAlignedInner for Base64DecInner<E> {
         if staged.len() < ENCODED_GROUP {
             return Ok(StagedProgress::NeedMore);
         }
-        let Ok(written) = self.decode_groups(staged, output) else {
-            return Err(corrupt(0, 0));
-        };
+        let written = self
+            .decode_groups(staged, output)
+            .map_err(|e| group_error(e, 0))?;
         Ok(StagedProgress::Done {
             consumed: ENCODED_GROUP,
             written,
@@ -123,11 +132,9 @@ impl<E: Engine> UnitAlignedInner for Base64DecInner<E> {
         if partial.is_empty() {
             return Ok(0);
         }
-        // The error of the `base64` crate depends on the length of the
-        // group, so do not look at it.
         self.engine
             .decode_slice(partial, output)
-            .map_err(|_| error(ErrorKind::CorruptStream, SUBCODE_UNEXPECTED_END, 0, 0))
+            .map_err(|e| group_error(e, SUBCODE_UNEXPECTED_END))
     }
 }
 
@@ -203,13 +210,27 @@ mod tests {
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 
     use super::super::base64_shared::SUBCODE_UNEXPECTED_END;
-    use super::{base64_dec, Base64Dec};
+    use super::{
+        base64_dec, error, Base64Dec, Base64DecInner, UnitAlignedInner, SUBCODE_ENGINE_BUG,
+    };
     use crate::codecs::base64_enc::{base64_enc, Base64Enc};
     use crate::sources_and_sinks::vec::encode_string;
     use crate::{Codec, DrainCodec, DrainProgress, ErrorKind, Progress};
 
     const INPUT: &str = "Hello, World! 123";
     const ENCODED: &str = "SGVsbG8sIFdvcmxkISAxMjM=";
+
+    #[test]
+    fn short_output_is_an_engine_bug_for_staged_and_final_groups() {
+        let mut inner = Base64DecInner {
+            engine: URL_SAFE_NO_PAD,
+            done: false,
+        };
+        // Force OutputSliceTooSmall by bypassing the base's full-size buffer.
+        let expected = error(ErrorKind::ContractViolation, SUBCODE_ENGINE_BUG, 0, 0);
+        assert_eq!(inner.step_staged(b"YWJj", &mut []).unwrap_err(), expected);
+        assert_eq!(inner.end(b"YQ", &mut []).unwrap_err(), expected);
+    }
 
     #[test]
     fn round_trip() {
