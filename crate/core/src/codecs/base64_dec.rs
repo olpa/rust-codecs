@@ -7,14 +7,13 @@
 //!
 //! Behind the `base64` feature flag.
 //!
-//! An error counts the bad bytes as consumed: the corrupt group, or
-//! the first byte of data after the padding.
+//! An error counts the bad bytes as not consumed.
 
 use base64::engine::general_purpose::{GeneralPurpose, STANDARD};
 use base64::engine::Engine;
 use base64::{DecodeError, DecodeSliceError};
 
-use super::base64_shared::{ENCODED_GROUP, GROUP, SUBCODE_UNEXPECTED_END};
+use super::base64_shared::{ENCODED_GROUP, GROUP, SUBCODE_ENGINE_BUG, SUBCODE_UNEXPECTED_END};
 use crate::unit_codec_base::{
     error, Converted, StagedProgress, StepProgress, UnitAlignedInner, UnitCodecBase,
 };
@@ -37,17 +36,24 @@ struct Base64DecInner<E> {
 
 /// The start of the group with the bad byte, as the `base64` crate
 /// reports it. Without an offset, 0. At most `src_len`.
-fn bad_group_start(error: &DecodeSliceError, src_len: usize) -> usize {
-    let offset = match error {
+fn bad_group_start(e: &DecodeSliceError, src_len: usize) -> Result<usize, Error> {
+    let offset = match e {
         DecodeSliceError::DecodeError(
             DecodeError::InvalidByte(offset, _)
             | DecodeError::InvalidLength(offset)
             | DecodeError::InvalidLastSymbol { offset, .. },
         ) => *offset,
-        DecodeSliceError::DecodeError(DecodeError::InvalidPadding)
-        | DecodeSliceError::OutputSliceTooSmall => 0,
+        DecodeSliceError::DecodeError(DecodeError::InvalidPadding) => 0,
+        DecodeSliceError::OutputSliceTooSmall => {
+            return Err(error(
+                ErrorKind::ContractViolation,
+                SUBCODE_ENGINE_BUG,
+                0,
+                0,
+            ));
+        }
     };
-    offset.min(src_len) / ENCODED_GROUP * ENCODED_GROUP
+    Ok(offset.min(src_len) / ENCODED_GROUP * ENCODED_GROUP)
 }
 
 impl<E: Engine> Base64DecInner<E> {
@@ -66,7 +72,7 @@ impl<E: Engine> UnitAlignedInner for Base64DecInner<E> {
     /// the end.
     fn step(&mut self, input: &[u8], output: &mut [u8]) -> Result<StepProgress, Error> {
         if self.done {
-            return Err(corrupt(1, 0));
+            return Err(corrupt(0, 0));
         }
         let groups = (input.len() / ENCODED_GROUP).min(output.len() / GROUP);
         let block = &input[..groups * ENCODED_GROUP];
@@ -74,18 +80,17 @@ impl<E: Engine> UnitAlignedInner for Base64DecInner<E> {
             Ok(written) => (block.len(), written),
             // Decode the groups before the bad byte. The slow path
             // decodes the group with the bad byte, and reports the
-            // exact error. If the offset is wrong, the slow path starts
-            // earlier.
+            // error.
             Err(e) => {
-                let good = bad_group_start(&e, block.len());
-                match self.decode_groups(&block[..good], output) {
-                    Ok(written) => (good, written),
-                    Err(_) => (0, 0),
-                }
+                let good = bad_group_start(&e, block.len())?;
+                let written = self
+                    .decode_groups(&block[..good], output)
+                    .map_err(|_| error(ErrorKind::ContractViolation, SUBCODE_ENGINE_BUG, 0, 0))?;
+                (good, written)
             }
         };
         if self.done && consumed < input.len() {
-            return Err(corrupt(consumed + 1, written));
+            return Err(corrupt(consumed, written));
         }
         Ok(StepProgress::Converted(Converted {
             consumed,
@@ -99,7 +104,7 @@ impl<E: Engine> UnitAlignedInner for Base64DecInner<E> {
             return Ok(StagedProgress::NeedMore);
         }
         let Ok(written) = self.decode_groups(staged, output) else {
-            return Err(corrupt(ENCODED_GROUP, 0));
+            return Err(corrupt(0, 0));
         };
         Ok(StagedProgress::Done {
             consumed: ENCODED_GROUP,
@@ -344,7 +349,7 @@ mod tests {
         let error = dec.process(b"SGVs", &mut out).unwrap_err();
         assert_eq!(error.kind, ErrorKind::CorruptStream);
         assert_eq!(error.codec_subcode, 0);
-        assert_eq!(error.consumed, 1);
+        assert_eq!(error.consumed, 0);
         assert_eq!(error.written, 1);
         assert_eq!(&out[..1], b"o");
     }
@@ -390,8 +395,8 @@ mod tests {
     fn output_before_trailing_input_error_does_not_depend_on_output_size() {
         // "QUI=" decodes to "AB" and ends the stream. "QUJD" after it
         // is corrupt. The decoder must write "AB" and then report the
-        // error at position 5, after the first byte of "QUJD", for each
-        // output size and each split of the input.
+        // error at position 4, for each output size and each split of
+        // the input.
         let splits: [&[&[u8]]; 4] = [
             &[b"QUI=QUJD"],
             &[b"QU", b"I=QUJD"],
@@ -402,28 +407,26 @@ mod tests {
             for out_size in 1..=8 {
                 let (decoded, position) = decode_until_error(base64_dec(), chunks, out_size);
                 assert_eq!(decoded, b"AB", "chunks {chunks:?}, output size {out_size}");
-                assert_eq!(position, 5, "chunks {chunks:?}, output size {out_size}");
+                assert_eq!(position, 4, "chunks {chunks:?}, output size {out_size}");
             }
         }
     }
 
     #[test]
-    fn corrupt_group_error_does_not_depend_on_the_splits() {
+    fn corrupt_group_error_is_at_the_group_or_at_the_split() {
         // "YWJj" decodes to "abc". Then "QU=!" is a corrupt group. The
-        // decoder must write "abc" and then report the error after the
-        // corrupt group, for each output size and each split of the
-        // input.
-        let splits: [&[&[u8]]; 5] = [
-            &[b"YWJjQU=!"],
-            &[b"YWJjQU", b"=!"],
-            &[b"YWJjQU", b"=!xx"],
-            &[b"YWJjQU=", b"!"],
-            &[b"YW", b"JjQ", b"U=!"],
+        // decoder must write "abc" and then report the error, for each
+        // output size. The error is at the start of the group. If an
+        // earlier call took a part of the group, the error is at the
+        // start of the call that completes the group.
+        let cases: [(&[&[u8]], usize); 5] = [
+            (&[b"YWJjQU=!"], 4),
+            (&[b"YWJjQU", b"=!"], 6),
+            (&[b"YWJjQU", b"=!xx"], 6),
+            (&[b"YWJjQU=", b"!"], 7),
+            (&[b"YW", b"JjQ", b"U=!"], 5),
         ];
-        for chunks in splits {
-            let total: usize = chunks.iter().map(|chunk| chunk.len()).sum();
-            let ends_with_xx = chunks.last().unwrap().ends_with(b"xx");
-            let expected = if ends_with_xx { total - 2 } else { total };
+        for (chunks, expected) in cases {
             for out_size in 1..=8 {
                 let (decoded, position) = decode_until_error(base64_dec(), chunks, out_size);
                 assert_eq!(decoded, b"abc", "chunks {chunks:?}, output size {out_size}");
@@ -443,7 +446,7 @@ mod tests {
         let error = dec.process(b"YWJj\nZGVm", &mut out).unwrap_err();
         assert_eq!(error.kind, ErrorKind::CorruptStream);
         assert_eq!(error.codec_subcode, 0);
-        assert_eq!(error.consumed, 8);
+        assert_eq!(error.consumed, 4);
         assert_eq!(error.written, 3);
         assert_eq!(&out[..3], b"abc");
     }

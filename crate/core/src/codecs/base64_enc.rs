@@ -10,7 +10,7 @@
 use base64::engine::general_purpose::{GeneralPurpose, STANDARD};
 use base64::engine::Engine;
 
-use super::base64_shared::{ENCODED_GROUP, GROUP, SUBCODE_INTERNAL_BUFFER};
+use super::base64_shared::{ENCODED_GROUP, GROUP, SUBCODE_ENGINE_BUG};
 use crate::unit_codec_base::{
     Converted, StagedProgress, StepProgress, UnitAlignedInner, UnitCodecBase,
 };
@@ -30,7 +30,7 @@ impl<E: Engine> Base64EncInner<E> {
     fn encode(&self, src: &[u8], dst: &mut [u8]) -> Result<usize, Error> {
         self.engine.encode_slice(src, dst).map_err(|_| Error {
             kind: ErrorKind::ContractViolation,
-            codec_subcode: SUBCODE_INTERNAL_BUFFER,
+            codec_subcode: SUBCODE_ENGINE_BUG,
             consumed: 0,
             written: 0,
         })
