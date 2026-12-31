@@ -7,10 +7,6 @@
 //!
 //! Behind the `base64` feature flag.
 //!
-//! The decoder ignores ASCII whitespace in the input (see
-//! [`u8::is_ascii_whitespace`]). So it accepts the output of the
-//! `base64` tool, and MIME and PEM data with line breaks.
-//!
 //! An error counts the bad bytes as consumed: the corrupt group, or
 //! the first byte of data after the padding.
 
@@ -29,143 +25,82 @@ fn corrupt(consumed: usize, written: usize) -> Error {
     error(ErrorKind::CorruptStream, 0, consumed, written)
 }
 
-/// The inner codec of [`Base64Dec`].
-///
-/// It keeps the start of a group itself, because whitespace can split
-/// a group. The base stages only the output.
+/// The inner codec of [`Base64Dec`]: it decodes whole groups.
 #[derive(Clone)]
 struct Base64DecInner<E> {
     engine: E,
-    /// The start of a group, without whitespace.
-    group: [u8; ENCODED_GROUP],
-    group_len: usize,
-    /// A group with padding was decoded. It ends the data: more data
+    /// A group with padding was decoded. It ends the data: more input
     /// is an error.
     done: bool,
 }
 
 impl<E: Engine> Base64DecInner<E> {
     /// Decode the whole groups of `src` into `dst`, which has room for
-    /// all of them. Stop before a corrupt group, or after a group with
-    /// padding. Return the counts of the decoded groups.
-    fn decode_groups(&mut self, src: &[u8], dst: &mut [u8]) -> (usize, usize) {
+    /// all of them. Return the counts.
+    ///
+    /// After a group with padding, input is an error. A corrupt group
+    /// is an error.
+    fn decode_groups(&mut self, src: &[u8], dst: &mut [u8]) -> Result<(usize, usize), Error> {
         // One call for all groups is fast. If it fails, decode the
-        // groups one by one, to find where to stop.
+        // groups one by one, to find the bad bytes.
         if let Ok(written) = self.engine.decode_slice(src, dst) {
             self.done = written < src.len() / ENCODED_GROUP * GROUP;
-            return (src.len(), written);
+            return Ok((src.len(), written));
         }
         let mut consumed = 0;
         let mut written = 0;
         for group in src.as_chunks::<ENCODED_GROUP>().0 {
-            let Ok(n) = self.engine.decode_slice(group, &mut dst[written..]) else {
-                break;
-            };
-            consumed += ENCODED_GROUP;
-            written += n;
-            if n < GROUP {
-                self.done = true;
-                break;
-            }
-        }
-        (consumed, written)
-    }
-
-    /// Decode `input` into `output`. Stop when a group does not fit
-    /// into the rest of `output`.
-    fn decode(&mut self, input: &[u8], output: &mut [u8]) -> Result<Converted, Error> {
-        let mut consumed = 0;
-        let mut written = 0;
-        while let Some(&byte) = input.get(consumed) {
-            if byte.is_ascii_whitespace() {
-                consumed += 1;
-                continue;
-            }
             if self.done {
                 return Err(corrupt(consumed + 1, written));
             }
-            let room = output.len() - written;
-            if room < GROUP {
-                return Ok(Converted {
-                    consumed,
-                    written,
-                    stage_next_unit: true,
-                });
-            }
-
-            //
-            // Fast: decode the whole groups before the next whitespace
-            //
-            if self.group_len == 0 {
-                let rest = &input[consumed..];
-                let max_len = rest.len().min(room / GROUP * ENCODED_GROUP);
-                let run_len = rest[..max_len]
-                    .iter()
-                    .position(u8::is_ascii_whitespace)
-                    .unwrap_or(max_len);
-                let groups_len = run_len / ENCODED_GROUP * ENCODED_GROUP;
-                if groups_len > 0 {
-                    let (c, w) = self.decode_groups(&rest[..groups_len], &mut output[written..]);
-                    consumed += c;
-                    written += w;
-                    if c < groups_len && !self.done {
-                        return Err(corrupt(consumed + ENCODED_GROUP, written));
-                    }
-                    continue;
-                }
-            }
-
-            //
-            // Slow: collect a group byte by byte
-            //
-            self.group[self.group_len] = byte;
-            self.group_len += 1;
-            consumed += 1;
-            if self.group_len == ENCODED_GROUP {
-                self.group_len = 0;
-                let group = self.group;
-                let (c, w) = self.decode_groups(&group, &mut output[written..]);
-                written += w;
-                if c == 0 {
-                    return Err(corrupt(consumed, written));
-                }
-            }
+            let Ok(n) = self.engine.decode_slice(group, &mut dst[written..]) else {
+                return Err(corrupt(consumed + ENCODED_GROUP, written));
+            };
+            consumed += ENCODED_GROUP;
+            written += n;
+            self.done = n < GROUP;
         }
-        Ok(Converted {
-            consumed,
-            written,
-            stage_next_unit: false,
-        })
+        Ok((consumed, written))
     }
 }
 
 impl<E: Engine> UnitAlignedInner for Base64DecInner<E> {
+    /// Decode the whole groups that fit. Defer the group that does
+    /// not fit, or the incomplete group at the end.
     fn step(&mut self, input: &[u8], output: &mut [u8]) -> Result<StepProgress, Error> {
-        Ok(StepProgress::Converted(self.decode(input, output)?))
+        if self.done {
+            return Err(corrupt(1, 0));
+        }
+        let groups = (input.len() / ENCODED_GROUP).min(output.len() / GROUP);
+        let (consumed, written) = self.decode_groups(&input[..groups * ENCODED_GROUP], output)?;
+        if self.done && consumed < input.len() {
+            return Err(corrupt(consumed + 1, written));
+        }
+        Ok(StepProgress::Converted(Converted {
+            consumed,
+            written,
+            stage_next_unit: consumed < input.len(),
+        }))
     }
 
-    /// `staged` is the first byte of a group that did not fit into the
-    /// output of `step`. The staging buffer has room for a group.
     fn step_staged(&mut self, staged: &[u8], output: &mut [u8]) -> Result<StagedProgress, Error> {
-        let converted = self.decode(staged, output)?;
-        Ok(StagedProgress::Done {
-            consumed: converted.consumed,
-            written: converted.written,
-        })
+        if staged.len() < ENCODED_GROUP {
+            return Ok(StagedProgress::NeedMore);
+        }
+        let (consumed, written) = self.decode_groups(staged, output)?;
+        Ok(StagedProgress::Done { consumed, written })
     }
 
-    /// `step_staged` never needs more input, so `partial` is empty.
     /// Decode the short final group. It is valid only for an engine
     /// that does not require padding.
-    fn end(&mut self, _partial: &[u8], output: &mut [u8]) -> Result<usize, Error> {
-        let group_len = core::mem::take(&mut self.group_len);
-        if group_len == 0 {
+    fn end(&mut self, partial: &[u8], output: &mut [u8]) -> Result<usize, Error> {
+        if partial.is_empty() {
             return Ok(0);
         }
         // The error of the `base64` crate depends on the length of the
         // group, so do not look at it.
         self.engine
-            .decode_slice(&self.group[..group_len], output)
+            .decode_slice(partial, output)
             .map_err(|_| error(ErrorKind::CorruptStream, SUBCODE_UNEXPECTED_END, 0, 0))
     }
 }
@@ -174,7 +109,7 @@ impl<E: Engine> UnitAlignedInner for Base64DecInner<E> {
 /// padding behavior) it decodes with.
 #[derive(Clone)]
 pub struct Base64Dec<E: Engine = GeneralPurpose>(
-    BoundaryAwareCodecAsCodec<UnitCodecBase<Base64DecInner<E>, 1, GROUP>>,
+    BoundaryAwareCodecAsCodec<UnitCodecBase<Base64DecInner<E>, ENCODED_GROUP, GROUP>>,
 );
 
 /// It shows the engine's config and the number of pending bytes, but
@@ -187,7 +122,7 @@ where
         let inner = self.0.get_ref().get_ref();
         f.debug_struct("Base64Dec")
             .field("config", inner.engine.config())
-            .field("pending_input", &inner.group_len)
+            .field("pending_input", &self.0.get_ref().in_staged_len())
             .field("pending_output", &self.0.get_ref().out_staged_len())
             .field("done", &inner.done)
             .finish_non_exhaustive()
@@ -197,15 +132,10 @@ where
 impl<E: Engine> Base64Dec<E> {
     /// Build a [`Base64Dec`] that decodes with a caller-supplied `Engine`
     /// (e.g. `base64::engine::general_purpose::URL_SAFE_NO_PAD`).
-    ///
-    /// The decoder ignores ASCII whitespace. Do not use an alphabet
-    /// that contains a space.
     pub fn with_engine(engine: E) -> Self {
         Self(BoundaryAwareCodecAsCodec::new(UnitCodecBase::new(
             Base64DecInner {
                 engine,
-                group: [0; ENCODED_GROUP],
-                group_len: 0,
                 done: false,
             },
         )))
@@ -466,14 +396,13 @@ mod tests {
         // "YWJj" decodes to "abc". Then "QU=!" is a corrupt group. The
         // decoder must write "abc" and then report the error after the
         // corrupt group, for each output size and each split of the
-        // input. Whitespace inside the group does not change this.
-        let splits: [&[&[u8]]; 6] = [
+        // input.
+        let splits: [&[&[u8]]; 5] = [
             &[b"YWJjQU=!"],
             &[b"YWJjQU", b"=!"],
             &[b"YWJjQU", b"=!xx"],
             &[b"YWJjQU=", b"!"],
             &[b"YW", b"JjQ", b"U=!"],
-            &[b"YWJj\nQU", b"=\n!"],
         ];
         for chunks in splits {
             let total: usize = chunks.iter().map(|chunk| chunk.len()).sum();
@@ -491,66 +420,26 @@ mod tests {
     }
 
     #[test]
-    fn skips_final_newline() {
-        // The output of `echo hello | base64`.
-        assert_eq!(
-            encode_string(base64_dec(), "aGVsbG8K\n").unwrap(),
-            "hello\n"
-        );
-    }
-
-    #[test]
-    fn skips_line_breaks_and_spaces() {
-        let expected = "Hello, World! 123";
-        for encoded in [
-            "SGVs\nbG8s\nIFdv\ncmxk\nISAx\nMjM=\n",
-            "SGVsbG8sIFdv\r\ncmxkISAxMjM=\r\n",
-            "SG Vs\tbG8sIF\ndvcmxkISAxMjM=",
-            "\n\n  SGVsbG8sIFdvcmxkISAxMjM=  \n\n",
-        ] {
-            assert_eq!(encode_string(base64_dec(), encoded).unwrap(), expected);
-        }
-    }
-
-    #[test]
-    fn skips_whitespace_inside_a_group_split_across_calls() {
-        // "QQ==" is "A". The group is split by whitespace and by the
-        // call boundaries.
+    fn rejects_whitespace() {
+        // "YWJj" decodes to "abc". Then "\nZGV" is a corrupt group.
         let mut dec = base64_dec();
         let mut out = [0u8; 8];
-        let progress = dec.process(b"Q\n", &mut out).unwrap();
-        assert_eq!(progress, Progress::InputConsumed { written: 0 });
-        let progress = dec.process(b" Q=", &mut out).unwrap();
-        assert_eq!(progress, Progress::InputConsumed { written: 0 });
-        let progress = dec.process(b"\r\n=\n", &mut out).unwrap();
-        assert_eq!(progress, Progress::InputConsumed { written: 1 });
-        assert_eq!(out[0], b'A');
-        let drained = dec.finish(&mut out).unwrap();
-        assert_eq!(drained, DrainProgress::Done { written: 0 });
-    }
-
-    #[test]
-    fn accepts_whitespace_after_padding_but_not_data() {
-        let mut dec = base64_dec();
-        let mut out = [0u8; 8];
-        dec.process(b"QQ==", &mut out).unwrap();
-        let progress = dec.process(b"\n \n", &mut out).unwrap();
-        assert_eq!(progress, Progress::InputConsumed { written: 0 });
-        let error = dec.process(b"\nQQ==", &mut out).unwrap_err();
+        let error = dec.process(b"YWJj\nZGVm", &mut out).unwrap_err();
         assert_eq!(error.kind, ErrorKind::CorruptStream);
         assert_eq!(error.codec_subcode, 0);
-        assert_eq!(error.consumed, 2);
+        assert_eq!(error.consumed, 8);
+        assert_eq!(error.written, 3);
+        assert_eq!(&out[..3], b"abc");
     }
 
     #[test]
-    fn counts_whitespace_in_consumed_when_output_fills() {
-        // "YWJj ZGVm" is "abc" and "def". A 4-byte output takes "abc"
-        // and "d". The decoder consumes the first group, the space, and
-        // the second group, and holds "ef".
+    fn keeps_the_rest_of_a_group_when_output_fills() {
+        // "YWJjZGVm" is "abc" and "def". A 4-byte output takes "abc"
+        // and "d". The decoder consumes both groups, and keeps "ef".
         let mut dec = base64_dec();
         let mut out = [0u8; 8];
-        let progress = dec.process(b"YWJj ZGVm", &mut out[..4]).unwrap();
-        assert_eq!(progress, Progress::OutputFilled { consumed: 9 });
+        let progress = dec.process(b"YWJjZGVm", &mut out[..4]).unwrap();
+        assert_eq!(progress, Progress::OutputFilled { consumed: 8 });
         assert_eq!(&out[..4], b"abcd");
         let drained = dec.finish(&mut out).unwrap();
         assert_eq!(drained, DrainProgress::Done { written: 2 });

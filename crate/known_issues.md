@@ -34,17 +34,16 @@ the old compiler.
 
 A short final group with a byte outside the alphabet, for example
 `QQ!` at the end of the stream, reports the subcode `UNEXPECTED_END`. It
-should report the subcode zero. The case is rare, because the decoder
-now ignores ASCII whitespace.
+should report the subcode zero.
 
 
 ## Decisions
 
-### `Base64Dec` ignores whitespace with every engine
+### `Base64Dec` does not ignore whitespace
 
-`Base64Dec` ignores whitespace for every engine. An alphabet with a
-space does not work with it. No common alphabet uses a space, so we
-document the limit and do not add an option.
+Whitespace in the input is corrupt data. The `base64` crate also
+dropped whitespace stripping. To decode MIME or PEM data, remove the
+whitespace first.
 
 ### The drivers trust byte counts
 

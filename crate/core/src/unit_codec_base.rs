@@ -96,10 +96,9 @@
 //
 // ## Input bytes that belong to no unit
 //
-// The Base64 decoder ignores whitespace. A character decoder can
-// remove a byte order mark. These bytes are consumed, but they are
-// not a part of any unit, and they make no output. The base must
-// count them correctly. It must also not scan the full input for
+// A character decoder can remove a byte order mark. These bytes are
+// consumed, but they are not a part of any unit, and they make no
+// output. The base must count them correctly. It must also not scan the full input for
 // each small output: then the total time becomes quadratic.
 //
 // ## The end of the stream inside the data
