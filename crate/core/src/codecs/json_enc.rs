@@ -18,17 +18,12 @@
 //!   [`ErrorKind::CorruptStream`] and the subcode
 //!   [`SUBCODE_INCOMPLETE_UTF8`]. The codec drops the incomplete
 //!   character, and the next `finish` call ends the stream.
-//! - After `finish`, `process` and `flush` fail with
-//!   [`ErrorKind::ContractViolation`].
-//!
-//! The codec reports an error after it writes the output from before
-//! the error. If `output` becomes full first, the call reports
-//! `OutputFilled`, and a later call reports the error with `consumed` 0.
 
 use json_escape::explicit::escape_str;
 
 use crate::unit_codec_base::{
-    utf8_start, Converted, StagedProgress, StepProgress, UnitAlignedInner, UnitCodecBase, Utf8Start,
+    error, utf8_start, Converted, StagedProgress, StepProgress, UnitAlignedInner, UnitCodecBase,
+    Utf8Start,
 };
 use crate::{
     BoundaryAwareCodecAsCodec, Codec, DrainCodec, DrainProgress, Error, ErrorKind, Progress,
@@ -39,124 +34,105 @@ pub const SUBCODE_INVALID_UTF8: usize = 1;
 /// The input ended in the middle of a UTF-8 character.
 pub const SUBCODE_INCOMPLETE_UTF8: usize = 2;
 
-// The codec has atomic units. An input unit is one UTF-8 character. An
-// output unit is the character itself, or its escape sequence, such as
-// `\n` or `\u0001`. The codec uses `UnitCodecBase` to accept input
-// and output that are split at any byte.
-
 /// The longest UTF-8 character, in bytes.
 const MAX_UTF8_CHAR_LEN: usize = 4;
 
-/// The longest output unit: an escape sequence such as `\u0001`.
+/// The longest escape sequence, such as `\u0001`.
 const MAX_ESCAPE_LEN: usize = 6;
 
-/// The inner codec of [`JsonEnc`]: it escapes whole characters.
+/// The inner codec of [`JsonEnc`]. An input unit is one UTF-8
+/// character. An output unit is the character, or its escape sequence.
 #[derive(Debug, Clone)]
 struct JsonEncInner;
 
-impl JsonEncInner {
-    /// Escape `text` into `output`, while the output fits. It defers
-    /// the character that does not fit.
-    fn escape(text: &str, output: &mut [u8]) -> Converted {
-        let mut consumed = 0;
-        let mut written = 0;
-        for chunk in escape_str(text) {
-            //
-            // Write the literal part, at least up to a character boundary
-            //
-            let literal = chunk.literal();
-            let room = output.len() - written;
-            if literal.len() > room {
-                let n = literal.floor_char_boundary(room);
-                output[written..written + n].copy_from_slice(&literal.as_bytes()[..n]);
-                return Converted {
-                    consumed: consumed + n,
-                    written: written + n,
-                    stage_next_unit: true,
-                };
-            }
-            output[written..written + literal.len()].copy_from_slice(literal.as_bytes());
-            consumed += literal.len();
-            written += literal.len();
-
-            //
-            // Write the escape sequence as a whole
-            //
-            let Some(escaped) = chunk.escaped() else {
-                continue;
+/// Escape `text` into `output`, while the output fits. Defer the
+/// character that does not fit.
+fn escape(text: &str, output: &mut [u8]) -> Converted {
+    let mut consumed = 0;
+    let mut written = 0;
+    for chunk in escape_str(text) {
+        let literal = chunk.literal();
+        let n = literal.floor_char_boundary(output.len() - written);
+        output[written..][..n].copy_from_slice(&literal.as_bytes()[..n]);
+        consumed += n;
+        written += n;
+        if n < literal.len() {
+            return Converted {
+                consumed,
+                written,
+                stage_next_unit: true,
             };
-            // `json_escape` escapes only ASCII characters: one byte.
-            if escaped.len() > output.len() - written {
-                return Converted {
-                    consumed,
-                    written,
-                    stage_next_unit: true,
-                };
-            }
-            output[written..written + escaped.len()].copy_from_slice(escaped.as_bytes());
-            written += escaped.len();
-            consumed += 1;
         }
-        Converted {
-            consumed,
-            written,
-            stage_next_unit: false,
+        let Some(escaped) = chunk.escaped() else {
+            continue;
+        };
+        if escaped.len() > output.len() - written {
+            return Converted {
+                consumed,
+                written,
+                stage_next_unit: true,
+            };
         }
+        output[written..][..escaped.len()].copy_from_slice(escaped.as_bytes());
+        written += escaped.len();
+        // `json_escape` escapes only ASCII characters: one byte.
+        consumed += 1;
     }
+    Converted {
+        consumed,
+        written,
+        stage_next_unit: false,
+    }
+}
 
-    fn invalid(consumed: usize) -> Error {
-        Error {
-            kind: ErrorKind::CorruptStream,
-            codec_subcode: SUBCODE_INVALID_UTF8,
-            consumed,
-            written: 0,
-        }
-    }
+fn invalid(consumed: usize) -> Error {
+    error(ErrorKind::CorruptStream, SUBCODE_INVALID_UTF8, consumed, 0)
 }
 
 impl UnitAlignedInner for JsonEncInner {
     fn step(&mut self, input: &[u8], output: &mut [u8]) -> Result<StepProgress, Error> {
         // Check only the input that can fit into `output`: each input
         // byte makes one or more output bytes.
-        match utf8_start(input, output.len()) {
-            Utf8Start::Text(text) => Ok(StepProgress::Converted(Self::escape(text, output))),
-            Utf8Start::Incomplete => Ok(StepProgress::Converted(Converted {
+        let converted = match utf8_start(input, output.len()) {
+            Utf8Start::Text(text) => escape(text, output),
+            Utf8Start::Incomplete => Converted {
                 consumed: 0,
                 written: 0,
                 stage_next_unit: true,
-            })),
-            Utf8Start::Invalid(n) => Err(Self::invalid(n)),
-        }
+            },
+            Utf8Start::Invalid(n) => return Err(invalid(n)),
+        };
+        Ok(StepProgress::Converted(converted))
     }
 
-    /// Escape one character.
+    /// The output of one character fits into the staging buffer, so the
+    /// call converts at least one character.
     fn step_staged(&mut self, staged: &[u8], output: &mut [u8]) -> Result<StagedProgress, Error> {
         match utf8_start(staged, MAX_UTF8_CHAR_LEN) {
             Utf8Start::Text(text) => {
-                let first = text.chars().next().map_or(0, char::len_utf8);
-                let progress = Self::escape(&text[..first], output);
+                let converted = escape(text, output);
                 Ok(StagedProgress::Done {
-                    consumed: progress.consumed,
-                    written: progress.written,
+                    consumed: converted.consumed,
+                    written: converted.written,
                 })
             }
             Utf8Start::Incomplete => Ok(StagedProgress::NeedMore),
-            Utf8Start::Invalid(n) => Err(Self::invalid(n)),
+            Utf8Start::Invalid(n) => Err(invalid(n)),
         }
     }
 
     /// Fail on an incomplete character. JSON escaping has no last
     /// bytes.
     fn end(&mut self, partial: &[u8], _output: &mut [u8]) -> Result<usize, Error> {
-        if !partial.is_empty() {
-            return Err(Error {
-                kind: ErrorKind::CorruptStream,
-                codec_subcode: SUBCODE_INCOMPLETE_UTF8,
-                consumed: 0,
-                written: 0,
-            });
+        if partial.is_empty() {
+            return Ok(0);
         }
-        Ok(0)
+        Err(error(
+            ErrorKind::CorruptStream,
+            SUBCODE_INCOMPLETE_UTF8,
+            0,
+            0,
+        ))
     }
 }
 

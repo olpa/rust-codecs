@@ -59,7 +59,8 @@ dependencies = [
 [[package]]
 name = "json-escape"
 version = "0.3.1"
-source = "git+https://github.com/olpa/json-escape?rev=f08a2f26d308738a5c48957d8eb151f1e5bdea60#f08a2f26d308738a5c48957d8eb151f1e5bdea60"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ef6fd1644b881a0cb8030578c318e14840e543876e98f7bc9215270fd55ca5db"
 dependencies = [
  "memchr",
 ]

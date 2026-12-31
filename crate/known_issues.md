@@ -18,9 +18,8 @@ Without the `compcol` feature, the crate builds with 1.87. But the
 tests use `compcol` as a dev-dependency, and Cargo cannot make a
 dev-dependency optional. So the crate declares 1.95.
 
-`json-escape` also blocks the goal. It uses edition 2024, and it comes from
-a git commit. A git dependency also blocks `cargo publish`. The plan is
-to copy the needed part of `json-escape` into the crate.
+`json-escape` also blocks the goal. It uses edition 2024. The plan is to
+copy the needed part of `json-escape` into the crate.
 
 The same work fixes a second problem: `--no-default-features
 --features json` still enables `std`. `default-features = false` on
