@@ -51,9 +51,13 @@ fn escape(text: &str, output: &mut [u8]) -> Converted {
     let mut consumed = 0;
     let mut written = 0;
     for chunk in escape_str(text) {
+        // `chunk.literal`: the leading part that needs no escaping.
+        // `chunk.escaped`: the escape sequence of the next byte, if any.
         let literal = chunk.literal();
+        // The part of `literal` that fits, cut at a character boundary:
+        // the next step must start with a whole character.
         let n = literal.floor_char_boundary(output.len() - written);
-        output[written..][..n].copy_from_slice(&literal.as_bytes()[..n]);
+        output[written..written + n].copy_from_slice(&literal.as_bytes()[..n]);
         consumed += n;
         written += n;
         if n < literal.len() {
@@ -73,7 +77,7 @@ fn escape(text: &str, output: &mut [u8]) -> Converted {
                 stage_next_unit: true,
             };
         }
-        output[written..][..escaped.len()].copy_from_slice(escaped.as_bytes());
+        output[written..written + escaped.len()].copy_from_slice(escaped.as_bytes());
         written += escaped.len();
         // `json_escape` escapes only ASCII characters: one byte.
         consumed += 1;
