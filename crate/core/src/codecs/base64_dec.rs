@@ -35,7 +35,10 @@ struct Base64DecInner<E> {
 }
 
 /// The start of the group with the bad byte, as the `base64` crate
-/// reports it. Without an offset, 0. At most `src_len`.
+/// reports it. At most `src_len`.
+///
+/// `InvalidPadding` has no offset. The `base64` crate finds bad
+/// padding only in the last group, so the bad group is the last one.
 fn bad_group_start(e: &DecodeSliceError, src_len: usize) -> Result<usize, Error> {
     let offset = match e {
         DecodeSliceError::DecodeError(
@@ -43,7 +46,9 @@ fn bad_group_start(e: &DecodeSliceError, src_len: usize) -> Result<usize, Error>
             | DecodeError::InvalidLength(offset)
             | DecodeError::InvalidLastSymbol { offset, .. },
         ) => *offset,
-        DecodeSliceError::DecodeError(DecodeError::InvalidPadding) => 0,
+        DecodeSliceError::DecodeError(DecodeError::InvalidPadding) => {
+            src_len.saturating_sub(ENCODED_GROUP)
+        }
         DecodeSliceError::OutputSliceTooSmall => {
             return Err(error(
                 ErrorKind::ContractViolation,
