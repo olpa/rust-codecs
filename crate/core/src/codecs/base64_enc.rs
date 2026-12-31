@@ -12,7 +12,7 @@ use base64::engine::Engine;
 
 use super::base64_shared::{ENCODED_GROUP, GROUP, SUBCODE_ENGINE_BUG};
 use crate::unit_codec_base::{
-    Converted, StagedProgress, StepProgress, UnitAlignedInner, UnitCodecBase,
+    error, Converted, StagedProgress, StepProgress, UnitAlignedInner, UnitCodecBase,
 };
 use crate::{
     BoundaryAwareCodecAsCodec, Codec, DrainCodec, DrainProgress, Error, ErrorKind, Progress,
@@ -28,12 +28,9 @@ impl<E: Engine> Base64EncInner<E> {
     /// Encode `src` into the start of `dst`. `dst` must have room for
     /// the result.
     fn encode(&self, src: &[u8], dst: &mut [u8]) -> Result<usize, Error> {
-        self.engine.encode_slice(src, dst).map_err(|_| Error {
-            kind: ErrorKind::ContractViolation,
-            codec_subcode: SUBCODE_ENGINE_BUG,
-            consumed: 0,
-            written: 0,
-        })
+        self.engine
+            .encode_slice(src, dst)
+            .map_err(|_| error(ErrorKind::ContractViolation, SUBCODE_ENGINE_BUG, 0, 0))
     }
 }
 
@@ -43,7 +40,7 @@ impl<E: Engine> UnitAlignedInner for Base64EncInner<E> {
     fn step(&mut self, input: &[u8], output: &mut [u8]) -> Result<StepProgress, Error> {
         let groups = (input.len() / GROUP).min(output.len() / ENCODED_GROUP);
         let consumed = groups * GROUP;
-        let written = self.encode(&input[..consumed], &mut output[..groups * ENCODED_GROUP])?;
+        let written = self.encode(&input[..consumed], output)?;
         Ok(StepProgress::Converted(Converted {
             consumed,
             written,
@@ -55,7 +52,7 @@ impl<E: Engine> UnitAlignedInner for Base64EncInner<E> {
         if staged.len() < GROUP {
             return Ok(StagedProgress::NeedMore);
         }
-        let written = self.encode(&staged[..GROUP], output)?;
+        let written = self.encode(staged, output)?;
         Ok(StagedProgress::Done {
             consumed: GROUP,
             written,

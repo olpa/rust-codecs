@@ -15,11 +15,8 @@ pub(super) const SUBCODE_UNEXPECTED_END: usize = 1;
 /// input and no setting can make a buffer too small. Only a bug can.
 pub(super) const SUBCODE_ENGINE_BUG: usize = 2;
 
-// 3 bytes (24 bits) = four 6-bit groups, always — this ratio is part
-// of the base64 algorithm itself, not a detail of any one alphabet or
-// padding config. It's also a documented requirement of every `Engine`
-// impl (see `Engine::internal_decode`'s doc: "each complete 4-byte
-// chunk of encoded data decodes to 3 bytes"), so these constants hold
-// no matter which `Engine` a caller plugs in via `with_engine`.
+// Base64 encodes 3 bytes as 4 characters. Every `Engine` must do this
+// (see `Engine::internal_decode`), so the sizes do not depend on the
+// engine.
 pub(super) const GROUP: usize = 3;
 pub(super) const ENCODED_GROUP: usize = 4;
