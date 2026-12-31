@@ -12,6 +12,7 @@
 
 use base64::engine::general_purpose::{GeneralPurpose, STANDARD};
 use base64::engine::Engine;
+use base64::{DecodeError, DecodeSliceError};
 
 use super::base64_shared::{ENCODED_GROUP, GROUP, SUBCODE_UNEXPECTED_END};
 use crate::unit_codec_base::{
@@ -34,45 +35,55 @@ struct Base64DecInner<E> {
     done: bool,
 }
 
+/// The start of the group with the bad byte, as the `base64` crate
+/// reports it. Without an offset, 0. At most `src_len`.
+fn bad_group_start(error: &DecodeSliceError, src_len: usize) -> usize {
+    let offset = match error {
+        DecodeSliceError::DecodeError(
+            DecodeError::InvalidByte(offset, _)
+            | DecodeError::InvalidLength(offset)
+            | DecodeError::InvalidLastSymbol(offset, _),
+        ) => *offset,
+        DecodeSliceError::DecodeError(DecodeError::InvalidPadding)
+        | DecodeSliceError::OutputSliceTooSmall => 0,
+    };
+    offset.min(src_len) / ENCODED_GROUP * ENCODED_GROUP
+}
+
 impl<E: Engine> Base64DecInner<E> {
     /// Decode the whole groups of `src` into `dst`, which has room for
-    /// all of them. Return the counts.
-    ///
-    /// After a group with padding, input is an error. A corrupt group
-    /// is an error.
-    fn decode_groups(&mut self, src: &[u8], dst: &mut [u8]) -> Result<(usize, usize), Error> {
-        // One call for all groups is fast. If it fails, decode the
-        // groups one by one, to find the bad bytes.
-        if let Ok(written) = self.engine.decode_slice(src, dst) {
-            self.done = written < src.len() / ENCODED_GROUP * GROUP;
-            return Ok((src.len(), written));
-        }
-        let mut consumed = 0;
-        let mut written = 0;
-        for group in src.as_chunks::<ENCODED_GROUP>().0 {
-            if self.done {
-                return Err(corrupt(consumed + 1, written));
-            }
-            let Ok(n) = self.engine.decode_slice(group, &mut dst[written..]) else {
-                return Err(corrupt(consumed + ENCODED_GROUP, written));
-            };
-            consumed += ENCODED_GROUP;
-            written += n;
-            self.done = n < GROUP;
-        }
-        Ok((consumed, written))
+    /// all of them. A group with padding ends the data.
+    fn decode_groups(&mut self, src: &[u8], dst: &mut [u8]) -> Result<usize, DecodeSliceError> {
+        let written = self.engine.decode_slice(src, dst)?;
+        self.done = written < src.len() / ENCODED_GROUP * GROUP;
+        Ok(written)
     }
 }
 
 impl<E: Engine> UnitAlignedInner for Base64DecInner<E> {
     /// Decode the whole groups that fit. Defer the group that does
-    /// not fit, or the incomplete group at the end.
+    /// not fit, the group with a bad byte, or the incomplete group at
+    /// the end.
     fn step(&mut self, input: &[u8], output: &mut [u8]) -> Result<StepProgress, Error> {
         if self.done {
             return Err(corrupt(1, 0));
         }
         let groups = (input.len() / ENCODED_GROUP).min(output.len() / GROUP);
-        let (consumed, written) = self.decode_groups(&input[..groups * ENCODED_GROUP], output)?;
+        let block = &input[..groups * ENCODED_GROUP];
+        let (consumed, written) = match self.decode_groups(block, output) {
+            Ok(written) => (block.len(), written),
+            // Decode the groups before the bad byte. The slow path
+            // decodes the group with the bad byte, and reports the
+            // exact error. If the offset is wrong, the slow path starts
+            // earlier.
+            Err(e) => {
+                let good = bad_group_start(&e, block.len());
+                match self.decode_groups(&block[..good], output) {
+                    Ok(written) => (good, written),
+                    Err(_) => (0, 0),
+                }
+            }
+        };
         if self.done && consumed < input.len() {
             return Err(corrupt(consumed + 1, written));
         }
@@ -87,8 +98,13 @@ impl<E: Engine> UnitAlignedInner for Base64DecInner<E> {
         if staged.len() < ENCODED_GROUP {
             return Ok(StagedProgress::NeedMore);
         }
-        let (consumed, written) = self.decode_groups(staged, output)?;
-        Ok(StagedProgress::Done { consumed, written })
+        let Ok(written) = self.decode_groups(staged, output) else {
+            return Err(corrupt(ENCODED_GROUP, 0));
+        };
+        Ok(StagedProgress::Done {
+            consumed: ENCODED_GROUP,
+            written,
+        })
     }
 
     /// Decode the short final group. It is valid only for an engine
